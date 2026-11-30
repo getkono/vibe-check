@@ -1,11 +1,11 @@
-# Pinned, not floating. The toolchain is an input to every verdict vibe-check
-# produces: a compiler change can change whether code builds, what clippy finds,
-# and what Miri reports. Recording an exact version is what lets a bundle be
-# replayed and lets a mismatch be *explained* rather than mysterious.
+# Floats on the latest stable release; whatever a new one breaks is fixed in this
+# repository. The toolchain is still an input to every verdict vibe-check produces,
+# so it belongs in each piece of evidence (`Provenance`'s `toolchain`): replaying a
+# bundle uses the compiler that evidence names, not whatever this file resolves to.
 #
 # This file is also a gate path — or will be. #46 enumerates it among the
 # shipped gate paths and adjudicates a pull request that edits it against the
 # merge-base policy, forcing the verdict to human review. Nothing does that yet.
 [toolchain]
-channel = "1.97.1"
+channel = "stable"
 components = ["rustfmt", "clippy", "rust-analyzer"]

@@ -3,7 +3,6 @@ name        = "vibe-check-cli"
 description = "Decides which evidence a pull request needs, sources it from the CI you already run, and adjudicates a verdict."
 version.workspace      = true
 edition.workspace      = true
-rust-version.workspace = true
 license.workspace      = true
 repository.workspace   = true
 authors.workspace      = true

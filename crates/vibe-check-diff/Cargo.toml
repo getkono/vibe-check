@@ -3,7 +3,6 @@ name        = "vibe-check-diff"
 description = "Reads a pull-request diff into the shared representation the classifier works over."
 version.workspace      = true
 edition.workspace      = true
-rust-version.workspace = true
 license.workspace      = true
 repository.workspace   = true
 authors.workspace      = true
