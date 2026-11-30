@@ -137,15 +137,13 @@ jobs:
           ref: ${{ needs.resolve.outputs.tag }}
           persist-credentials: false
 
-      # `dtolnay/rust-toolchain@stable`, which the other binary-shipping repos
-      # in this org use, would install a different compiler than every other job
-      # here. rust-toolchain.toml states why that is not a matter of taste: the
-      # toolchain is an input to every verdict.
-      - name: Install the pinned toolchain
+      # The same step every other job here uses, so a release is built by the
+      # compiler and components rust-toolchain.toml resolves to.
+      - name: Install Rust toolchain
         shell: bash
         run: |
           set -euo pipefail
-          rustup show
+          rustup toolchain install
           rustup target add "${{ matrix.target }}"
 
       - uses: Swatinem/rust-cache@v2

@@ -3,7 +3,6 @@ name        = "vibe-check-model"
 description = "Frozen vocabulary for vibe-check: identifiers, the verdict lattice, evidence, and the bundle schema."
 version.workspace      = true
 edition.workspace      = true
-rust-version.workspace = true
 license.workspace      = true
 repository.workspace   = true
 authors.workspace      = true

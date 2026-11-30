@@ -53,10 +53,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # rust-toolchain.toml pins the channel and components; `rustup show`
-      # materializes it so the pin is what actually runs.
+      # Installs the latest stable and the components rust-toolchain.toml names.
+      # `rustup show` would accept whatever stable the runner already has.
       - name: Install Rust toolchain
-        run: rustup show
+        run: rustup toolchain install
       - name: Run release-plz
         id: release-plz
         uses: release-plz/action@v0.5
@@ -131,10 +131,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # rust-toolchain.toml pins the channel and components; `rustup show`
-      # materializes it so the pin is what actually runs.
+      # Installs the latest stable and the components rust-toolchain.toml names.
+      # `rustup show` would accept whatever stable the runner already has.
       - name: Install Rust toolchain
-        run: rustup show
+        run: rustup toolchain install
       - name: Run release-plz
         uses: release-plz/action@v0.5
         with:

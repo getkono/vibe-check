@@ -3,7 +3,6 @@ name        = "vibe-check-testkit"
 description = "Test doubles and fixture builders for vibe-check."
 version.workspace      = true
 edition.workspace      = true
-rust-version.workspace = true
 license.workspace      = true
 repository.workspace   = true
 authors.workspace      = true
