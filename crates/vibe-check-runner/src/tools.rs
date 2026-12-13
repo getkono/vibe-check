@@ -135,8 +135,10 @@ pub struct Provisioner {
 ///
 /// This is the list under mise's default settings. A `.miserc.toml`, or a
 /// `MISE_OVERRIDE_CONFIG_FILENAMES`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES`,
-/// `MISE_AUTO_ENV` or `MISE_ENV_CONF_D` variable, can change which files mise
-/// reads; vibe-check does not follow them.
+/// `MISE_DEFAULT_CONFIG_FILENAME`, `MISE_DEFAULT_TOOL_VERSIONS_FILENAME`,
+/// `MISE_IGNORED_CONFIG_PATHS`, `MISE_AUTO_ENV` or `MISE_ENV_CONF_D`
+/// variable, can change which files mise reads; vibe-check does not follow
+/// them.
 pub const MISE_CONFIG_FILES: &[&str] = &[
     ".tool-versions",
     ".config/mise/conf.d/*.toml",
@@ -171,9 +173,24 @@ pub const MISE_LOCAL_CONFIG_FILES: &[&str] = &[
     ".mise.local.toml",
 ];
 
+/// Refuse a mise environment name that is not a plain file name part: one
+/// holding a path separator or `..` would address files outside the
+/// configuration directories, and one holding a glob character would be
+/// expanded by [`expand_mise_pattern`] where mise escapes it.
+fn check_mise_env(env: &str) -> Result<(), String> {
+    if env.contains(['/', '\\', '*', '?', '[', ']', '{', '}']) || env.contains("..") {
+        return Err(format!(
+            "mise environment {env:?} (from MISE_ENV, MISE_PROFILE or MISE_ENVIRONMENT) holds \
+             a path separator, `..` or a glob character; vibe-check reads no configuration \
+             file for it"
+        ));
+    }
+    Ok(())
+}
+
 /// The configuration files of the mise environment `env` (`.local` ones
 /// where `local`), lowest precedence first, as mise's `env_config_patterns`
-/// lists them.
+/// lists them. `env` has passed [`check_mise_env`].
 fn mise_env_config_files(env: &str, local: bool) -> Vec<String> {
     let env = if local {
         format!("{env}.local")
@@ -214,7 +231,8 @@ pub fn mise_environments(var: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
 
 /// What a repository directory holds, for the `*` in a mise configuration
 /// file pattern: the names of its files and of its directories, each in
-/// name order. A link counts as what it points to.
+/// name order. A link counts as what it points to; [`RepoFiles`] refuses one
+/// that points outside the repository root.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct PinDir {
     /// Regular files.
@@ -297,12 +315,16 @@ fn expand_mise_pattern(
 /// against what `files` lists.
 ///
 /// # Errors
-/// A message naming a directory that cannot be listed.
+/// A message naming a directory that cannot be listed, or a mise
+/// environment that holds a path separator, `..` or a glob character.
 pub fn mise_config_files(
     dir: &Utf8Path,
     envs: &[String],
     files: &dyn PinFiles,
 ) -> Result<Vec<Utf8PathBuf>, String> {
+    for env in envs {
+        check_mise_env(env)?;
+    }
     let env_files = |local: bool| {
         envs.iter()
             .flat_map(move |env| mise_env_config_files(env, local))
@@ -515,22 +537,61 @@ fn is_absent(e: &std::io::Error) -> bool {
     )
 }
 
+/// Most entries [`list_pin_dir`] reads from one directory; more is an error,
+/// not a truncated listing: the checkout is untrusted.
+pub const MAX_PIN_DIR_ENTRIES: usize = 1_000;
+
+/// `root/path` with every symbolic link resolved, `Ok(None)` where nothing
+/// exists there. It must stay under `base`, the canonical repository root: a
+/// link in the untrusted checkout may point anywhere on the host, and a pin
+/// read from outside it is not the repository's. `unknown` words an I/O
+/// error.
+fn resolve_inside(
+    root: &Utf8Path,
+    base: &Utf8Path,
+    path: &Utf8Path,
+    unknown: &dyn Fn(&dyn std::fmt::Display) -> String,
+) -> Result<Option<Utf8PathBuf>, String> {
+    let real = match root.join(path).canonicalize_utf8() {
+        Ok(real) => real,
+        Err(e) if is_absent(&e) => return Ok(None),
+        Err(e) => return Err(unknown(&e)),
+    };
+    if real.starts_with(base) {
+        Ok(Some(real))
+    } else {
+        Err(format!(
+            "{path}: resolves outside the repository root through a symbolic link; vibe-check \
+             reads pins only under it"
+        ))
+    }
+}
+
+/// The canonical form of the repository root `root`.
+fn canonical_root(root: &Utf8Path) -> Result<Utf8PathBuf, String> {
+    root.canonicalize_utf8()
+        .map_err(|e| format!("cannot resolve the repository root {root}: {e}"))
+}
+
 /// Read a repository file for [`resolve_fallback`]: `Ok(None)` where it does
-/// not exist, an error naming it where it cannot be read, is larger than
-/// 1 MiB, or is not UTF-8.
+/// not exist, an error naming it where it cannot be read, resolves outside
+/// the repository root through a symbolic link, is larger than 1 MiB, or is
+/// not UTF-8.
 ///
 /// # Errors
 /// As above.
 pub fn read_pin_file(root: &Utf8Path, path: &Utf8Path) -> Result<Option<String>, String> {
-    let full = root.join(path);
+    let unknown = |e: &dyn std::fmt::Display| {
+        format!("{path}: cannot be read, so the pin it holds is unknown: {e}")
+    };
+    let base = canonical_root(root)?;
+    let Some(full) = resolve_inside(root, &base, path, &unknown)? else {
+        return Ok(None);
+    };
     let meta = match full.metadata() {
         Ok(meta) => meta,
         Err(e) if is_absent(&e) => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "{path}: cannot be read, so the pin it holds is unknown: {e}"
-            ));
-        }
+        Err(e) => return Err(unknown(&e)),
     };
     if !meta.is_file() {
         return Ok(None);
@@ -547,8 +608,10 @@ pub fn read_pin_file(root: &Utf8Path, path: &Utf8Path) -> Result<Option<String>,
 
 /// List a repository directory for [`resolve_fallback`]: empty where it
 /// does not exist or is not a directory, an error naming it where it, or an
-/// entry in it, cannot be read, or an entry's name is not UTF-8. A link that
-/// leads nowhere is neither file nor directory, and mise skips it too.
+/// entry in it, cannot be read, resolves outside the repository root through
+/// a symbolic link, or an entry's name is not UTF-8, and where it holds more
+/// than [`MAX_PIN_DIR_ENTRIES`] entries. A link that leads nowhere is
+/// neither file nor directory, and mise skips it too.
 ///
 /// # Errors
 /// As above.
@@ -556,20 +619,33 @@ pub fn list_pin_dir(root: &Utf8Path, dir: &Utf8Path) -> Result<PinDir, String> {
     let unknown = |e: &dyn std::fmt::Display| {
         format!("{dir}: cannot be listed, so the mise configuration in it is unknown: {e}")
     };
-    let entries = match root.join(dir).read_dir_utf8() {
+    let base = canonical_root(root)?;
+    let Some(real) = resolve_inside(root, &base, dir, &unknown)? else {
+        return Ok(PinDir::default());
+    };
+    let entries = match real.read_dir_utf8() {
         Ok(entries) => entries,
         Err(e) if is_absent(&e) => return Ok(PinDir::default()),
         Err(e) => return Err(unknown(&e)),
     };
     let mut listing = PinDir::default();
-    for entry in entries {
+    for (count, entry) in entries.enumerate() {
+        if count >= MAX_PIN_DIR_ENTRIES {
+            return Err(format!(
+                "{dir}: holds more than {MAX_PIN_DIR_ENTRIES} entries; vibe-check reads no more, \
+                 so the mise configuration in it is unknown"
+            ));
+        }
         let entry = entry.map_err(|e| unknown(&e))?;
-        let meta = match entry.path().metadata() {
+        let name = entry.file_name().to_owned();
+        let Some(target) = resolve_inside(root, &base, &dir.join(&name), &unknown)? else {
+            continue;
+        };
+        let meta = match target.metadata() {
             Ok(meta) => meta,
             Err(e) if is_absent(&e) => continue,
             Err(e) => return Err(unknown(&e)),
         };
-        let name = entry.file_name().to_owned();
         if meta.is_dir() {
             listing.dirs.push(name);
         } else if meta.is_file() {
@@ -1867,6 +1943,95 @@ mod tests {
             read_pin_file(root, Utf8Path::new("mise/config.toml")),
             Ok(None),
             "no file can sit below a file"
+        );
+    }
+
+    #[test]
+    fn a_directory_with_too_many_entries_is_an_error_not_a_partial_listing() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(repo.path()).unwrap();
+        let conf_d = root.join("mise/conf.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+        for i in 0..MAX_PIN_DIR_ENTRIES {
+            std::fs::write(conf_d.join(format!("{i}.toml")), "").unwrap();
+        }
+        let listed = list_pin_dir(root, Utf8Path::new("mise/conf.d")).unwrap();
+        assert_eq!(
+            listed.files.len(),
+            MAX_PIN_DIR_ENTRIES,
+            "the cap itself is read"
+        );
+        std::fs::write(conf_d.join("one-more.toml"), "").unwrap();
+        let err = list_pin_dir(root, Utf8Path::new("mise/conf.d")).unwrap_err();
+        assert!(
+            err.starts_with("mise/conf.d: ")
+                && err.contains(&format!("more than {MAX_PIN_DIR_ENTRIES} entries")),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_repository_is_an_error_naming_it() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let outside = Utf8Path::from_path(outside.path()).unwrap();
+        std::fs::write(outside.join("mise.toml"), "[tools]\nbun = \"1\"\n").unwrap();
+        std::fs::create_dir(outside.join("conf.d")).unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(repo.path()).unwrap();
+        symlink(outside.join("mise.toml"), root.join("mise.toml")).unwrap();
+        symlink(outside.join("conf.d"), root.join(".mise")).unwrap();
+        std::fs::create_dir_all(root.join("mise/conf.d")).unwrap();
+        symlink(outside.join("conf.d"), root.join("mise/conf.d/away")).unwrap();
+        let outside_err = |err: &str, path: &str| {
+            assert!(
+                err.starts_with(&format!("{path}: resolves outside the repository root")),
+                "{path}: {err}"
+            );
+        };
+        outside_err(
+            &read_pin_file(root, Utf8Path::new("mise.toml")).unwrap_err(),
+            "mise.toml",
+        );
+        outside_err(
+            &list_pin_dir(root, Utf8Path::new(".mise")).unwrap_err(),
+            ".mise",
+        );
+        outside_err(
+            &list_pin_dir(root, Utf8Path::new("mise/conf.d")).unwrap_err(),
+            "mise/conf.d/away",
+        );
+        // A link that stays inside the repository reads as its target.
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/a.toml"), "x").unwrap();
+        symlink(root.join("real"), root.join(".config")).unwrap();
+        symlink("a.toml", root.join("real/b.toml")).unwrap();
+        assert_eq!(
+            list_pin_dir(root, Utf8Path::new(".config")),
+            Ok(PinDir {
+                files: vec!["a.toml".to_owned(), "b.toml".to_owned()],
+                dirs: vec![],
+            })
+        );
+        assert_eq!(
+            read_pin_file(root, Utf8Path::new(".config/b.toml")),
+            Ok(Some("x".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_mise_environment_that_is_not_a_plain_name_is_refused_by_name() {
+        for env in ["../up", "a/b", "a\\b", "*", "ci?", "[ab]", "{a,b}", ".."] {
+            let err =
+                mise_config_files(Utf8Path::new(""), &[env.to_owned()], &files(&[])).unwrap_err();
+            assert!(
+                err.contains(&format!("mise environment {env:?}")),
+                "{env}: {err}"
+            );
+        }
+        assert!(
+            mise_config_files(Utf8Path::new(""), &["ci.local".to_owned()], &files(&[])).is_ok()
         );
     }
 

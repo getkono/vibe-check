@@ -155,8 +155,15 @@ first of these that pins the package manager wins:
    innermost directory first and, within it, mise's own order, with `.local`
    and environment files above the rest. A `.miserc.toml`, or a
    `MISE_OVERRIDE_CONFIG_FILENAMES`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES`,
-   `MISE_AUTO_ENV` or `MISE_ENV_CONF_D` variable, can make mise read other
-   files. vibe-check does not follow these settings.
+   `MISE_DEFAULT_CONFIG_FILENAME`, `MISE_DEFAULT_TOOL_VERSIONS_FILENAME`,
+   `MISE_IGNORED_CONFIG_PATHS`, `MISE_AUTO_ENV` or `MISE_ENV_CONF_D`
+   variable, can make mise read other files or skip some of these.
+   vibe-check does not follow these settings.
+
+   An environment name holding `/`, `\`, `..` or a glob character (`*`, `?`,
+   `[`, `]`, `{`, `}`) is an error, as is a pin file or `conf.d` entry that a
+   symbolic link resolves outside the repository, and a `conf.d` directory
+   holding more than 1,000 entries.
 2. The `packageManager` field of the nearest `package.json` that has one, such
    as `"bun@1.3.0"` or `"pnpm@9.1.0+sha512.…"`. The `+…` hash is ignored. A
    field that names another package manager pins nothing.
