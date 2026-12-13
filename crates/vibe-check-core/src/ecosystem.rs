@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -106,11 +106,25 @@ pub fn marker_path(ecosystem: Ecosystem, dir: &Utf8Path) -> Option<Utf8PathBuf> 
 /// trees that happen to contain a manifest.
 const IGNORED_COMPONENTS: [&str; 4] = ["node_modules", "vendor", "target", ".venv"];
 
+/// Whether the go tool skips `dir` when expanding `./...`: a directory named
+/// `testdata`, or one whose name begins with `_` or `.`, anywhere on the path.
+/// A `go.mod` there is a fixture, not a module any Go check is meant to reach,
+/// so it marks nothing (see `go help packages`).
+fn go_skips(dir: &Utf8Path) -> bool {
+    dir.components().any(|c| match c {
+        Utf8Component::Normal(name) => {
+            name == "testdata" || name.starts_with('_') || name.starts_with('.')
+        }
+        _ => false,
+    })
+}
+
 /// Detect ecosystems from repository-relative tracked paths.
 ///
 /// Paths under `node_modules`, `vendor`, `target` or `.venv` are ignored, and
 /// so is anything the caller lists in `ignore_paths` (prefix match on whole
-/// components).
+/// components). A `go.mod` in a directory `./...` skips (`testdata`, or a
+/// `_`- or `.`-prefixed name) does not mark Go.
 #[must_use]
 pub fn detect<'a>(
     paths: impl IntoIterator<Item = &'a Utf8Path>,
@@ -134,6 +148,9 @@ pub fn detect<'a>(
                     Some(parent) if !parent.as_str().is_empty() => parent.to_owned(),
                     _ => Utf8PathBuf::from("."),
                 };
+                if ecosystem == Ecosystem::Go && go_skips(&dir) {
+                    continue;
+                }
                 detected.roots.entry(ecosystem).or_default().insert(dir);
             }
         }
@@ -182,5 +199,28 @@ mod tests {
             &[Utf8PathBuf::from("fixtures")],
         );
         assert_eq!(detected, Detected::default());
+    }
+
+    #[test]
+    fn go_modules_in_trees_dot_dot_dot_skips_do_not_count() {
+        let files = paths(&[
+            "go.mod",
+            "testdata/go.mod",
+            "pkg/testdata/fixture/go.mod",
+            "_examples/go.mod",
+            "internal/.cache/go.mod",
+            "svc/go.mod",
+            "testdata/package.json",
+        ]);
+        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[]);
+        assert_eq!(
+            detected.roots[&Ecosystem::Go],
+            BTreeSet::from([Utf8PathBuf::from("."), Utf8PathBuf::from("svc")])
+        );
+        assert_eq!(
+            detected.roots[&Ecosystem::Js],
+            BTreeSet::from([Utf8PathBuf::from("testdata")]),
+            "only Go's `./...` skips these trees"
+        );
     }
 }
