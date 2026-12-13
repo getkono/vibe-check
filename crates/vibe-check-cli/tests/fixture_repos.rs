@@ -262,6 +262,63 @@ fn findings_already_on_the_merge_base_are_pre_existing() {
     assert_eq!(new, ["new.txt"]);
 }
 
+/// A shellcheck stand-in that takes its files as arguments, as the real one
+/// does: a named file that is missing is exit 2, and a script containing `BAD`
+/// is a finding and exit 1.
+const SHELLCHECK_STUB: &str = r#"if [ "$1" = "--version" ]; then echo "shellcheck-stub 1.0"; exit 0; fi
+shift
+for f in "$@"; do [ -f "$f" ] || { echo "$f: does not exist" >&2; exit 2; }; done
+code=0
+for f in "$@"; do
+  if grep -q BAD "$f"; then echo "$f:1:1: warning: BAD [SC0000]"; code=1; fi
+done
+exit $code"#;
+
+const SHELLCHECK_BASELINE: &str = "version = 1
+[repo]
+commits = \"none\"
+actions = []
+shell = [\"shellcheck\"]
+toml = \"none\"
+typos = false
+deps = \"none\"
+[baseline]
+\"repo.shellcheck\" = true
+";
+
+#[test]
+fn a_file_the_pull_request_added_does_not_spoil_a_files_baseline() {
+    let mut f = Fixture::new(SHELLCHECK_BASELINE);
+    f.stubs.add("shellcheck", SHELLCHECK_STUB);
+    f.repo.write("old.sh", "BAD\n");
+    f.repo.commit("chore: an old finding on master");
+    f.repo.branch("feature");
+    f.repo.write("new.sh", "echo fine\n");
+    f.repo.commit("feat: a clean script the merge base lacks");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.shellcheck"), "pre-existing");
+
+    // A new file with a finding is still new, and blocks.
+    f.repo.write("worse.sh", "BAD\n");
+    f.repo.commit("feat: a new finding");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.shellcheck"), "fail");
+}
+
+#[test]
+fn a_files_baseline_with_no_input_on_the_merge_base_finds_nothing_pre_existing() {
+    let mut f = Fixture::new(SHELLCHECK_BASELINE);
+    f.stubs.add("shellcheck", SHELLCHECK_STUB);
+    f.repo.branch("feature");
+    f.repo.write("new.sh", "BAD\n");
+    f.repo.commit("feat: the first script, with a finding");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.shellcheck"), "fail");
+}
+
 #[test]
 fn an_unchanged_tree_is_served_from_the_cache_and_a_change_misses_it() {
     let f = Fixture::new(TYPOS_ONLY);
