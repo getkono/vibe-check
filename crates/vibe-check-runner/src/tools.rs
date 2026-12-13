@@ -175,6 +175,26 @@ impl Provisioner {
             .map(String::as_str)
     }
 
+    /// The one tool `mise exec` is told to provide for a program `tool`
+    /// provides, or `None` where the program runs directly.
+    fn mise_spec(&self, tool: Option<&str>) -> Option<String> {
+        if self.mode == Provision::Path {
+            return None;
+        }
+        let (id, def) = tool.and_then(|t| self.map.get(t).map(|d| (t, d)))?;
+        match (self.repo_key(id, def), def.kind, &def.mise, &def.pin) {
+            (Some(key), ..) => Some(key.to_owned()),
+            (None, ToolKind::Check, Some(backend), Some(pin)) => Some(format!("{backend}@{pin}")),
+            _ => None,
+        }
+    }
+
+    /// Whether a program `tool` provides runs through mise.
+    #[must_use]
+    pub fn via_mise(&self, tool: Option<&str>) -> bool {
+        self.mise_spec(tool).is_some()
+    }
+
     /// The command line for `program args` provided by `tool`.
     #[must_use]
     pub fn command(
@@ -183,30 +203,28 @@ impl Provisioner {
         program: &str,
         args: &[String],
     ) -> (String, Vec<String>) {
-        let direct = || (program.to_owned(), args.to_vec());
-        if self.mode == Provision::Path {
-            return direct();
-        }
-        let Some((id, def)) = tool.and_then(|t| self.map.get(t).map(|d| (t, d))) else {
-            return direct();
-        };
-        let spec = match (self.repo_key(id, def), def.kind, &def.mise, &def.pin) {
-            (Some(key), ..) => key.to_owned(),
-            (None, ToolKind::Check, Some(backend), Some(pin)) => format!("{backend}@{pin}"),
-            _ => return direct(),
+        let Some(spec) = self.mise_spec(tool) else {
+            return (program.to_owned(), args.to_vec());
         };
         let mut wrapped = vec!["exec".to_owned(), spec, "--".to_owned(), program.to_owned()];
         wrapped.extend(args.iter().cloned());
         ("mise".to_owned(), wrapped)
     }
 
-    /// A process plan for a command line [`Self::command`] built, run in
-    /// `cwd`: a `mise` one runs isolated from the user's mise configuration
-    /// ([`MISE_ISOLATION`]).
+    /// A process plan for a command line [`Self::command`] built for
+    /// `tool`, run in `cwd`: one routed through mise runs isolated from the
+    /// user's mise configuration ([`MISE_ISOLATION`]). A program that is
+    /// itself `mise` (a repository's own freshness command) is the
+    /// repository's to configure, and runs as it would by hand.
     #[must_use]
-    pub fn plan(&self, (program, args): (String, Vec<String>), cwd: Utf8PathBuf) -> ProcessPlan {
+    pub fn plan(
+        &self,
+        tool: Option<&str>,
+        (program, args): (String, Vec<String>),
+        cwd: Utf8PathBuf,
+    ) -> ProcessPlan {
         let mut plan = ProcessPlan::new(program, args, cwd);
-        if self.mode == Provision::Mise && plan.program == "mise" {
+        if self.via_mise(tool) {
             for (key, value) in MISE_ISOLATION {
                 plan.env.insert((*key).to_owned(), (*value).to_owned());
             }
@@ -546,15 +564,30 @@ mod tests {
     fn mise_runs_without_the_users_own_configuration() {
         let p = Provisioner::new(Provision::Mise, map(), BTreeMap::new());
         let cwd = Utf8PathBuf::from("/repo");
+        let deny = Some("cargo-deny");
         let plan = p.plan(
-            p.command(Some("cargo-deny"), "cargo", &["deny".into()]),
+            deny,
+            p.command(deny, "cargo", &["deny".into()]),
             cwd.clone(),
         );
+        assert_eq!(plan.program, "mise");
         for key in ["MISE_GLOBAL_CONFIG_FILE", "MISE_SYSTEM_CONFIG_FILE"] {
             assert_eq!(plan.env.get(key).map(String::as_str), Some(NO_MISE_CONFIG));
         }
-        let plan = p.plan(p.command(Some("cargo"), "cargo", &[]), cwd);
+        let plan = p.plan(
+            Some("cargo"),
+            p.command(Some("cargo"), "cargo", &[]),
+            cwd.clone(),
+        );
         assert!(!plan.env.contains_key("MISE_GLOBAL_CONFIG_FILE"));
+        let own = ["run".to_owned(), "gen".to_owned()];
+        let plan = p.plan(None, p.command(None, "mise", &own), cwd);
+        assert_eq!(plan.program, "mise");
+        assert!(
+            !plan.env.contains_key("MISE_GLOBAL_CONFIG_FILE"),
+            "the repository's own mise command runs as it would by hand"
+        );
+        assert!(!p.via_mise(None));
     }
 
     #[test]

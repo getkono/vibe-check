@@ -244,7 +244,9 @@ impl Engine {
         let Some(command) = self.provisioner.version_command(tool) else {
             return Err(format!("`{tool}` has no version command"));
         };
-        let mut plan = self.provisioner.plan(command, self.prepared.root.clone());
+        let mut plan = self
+            .provisioner
+            .plan(Some(tool), command, self.prepared.root.clone());
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
             Ok(out) if out.succeeded() => {
@@ -321,11 +323,10 @@ impl Engine {
                     );
                 }
             };
-            let command = self
-                .provisioner
-                .command(step.tool.as_deref(), &step.program, &args);
-            let via_mise = self.provisioner.mode == Provision::Mise && command.0 == "mise";
-            let mut plan = self.provisioner.plan(command, tree.join(&def.scope));
+            let tool = step.tool.as_deref();
+            let command = self.provisioner.command(tool, &step.program, &args);
+            let via_mise = self.provisioner.via_mise(tool);
+            let mut plan = self.provisioner.plan(tool, command, tree.join(&def.scope));
             plan.env.extend(step.env.clone());
             plan.timeout = self.options.timeout;
             let output = match self.exec.run(&plan).await {
@@ -774,7 +775,9 @@ async fn install_rust_toolchain(
     timeout: Duration,
     dir: &Utf8Path,
 ) -> Result<(), String> {
+    // Routed as `cargo` is.
     let mut plan = provisioner.plan(
+        Some("cargo"),
         provisioner.rust_toolchain_install(),
         prepared.root.join(dir),
     );
