@@ -18,10 +18,12 @@
 # second instrument reading a different source (`cargo metadata` instead of a
 # hand-parsed lock), not a wider one, and must not be read as complete.
 #
-# advisories, licenses, and sources are deliberately absent: nothing here runs
-# `cargo deny check` against them, and `check advisories` fetches the RustSec
-# database over the network on every run, which would make this gate fail on
-# upstream publication rather than on the diff in front of it.
+# `mise run lint-deny` checks bans only: `check advisories` fetches the RustSec
+# database over the network on every run, which would make that gate fail on
+# upstream publication rather than on the diff in front of it. vibe-check's own
+# gate (vibe-check.toml, the `vibe-check` job in ci.yml) runs `rust.deny`, bans,
+# licenses and sources, and `rust.advisories`, baselined so that only an
+# advisory a change introduces blocks; the [licenses] section below is for it.
 #
 # `check bans` is not itself network-free, whatever the name suggests. It builds
 # its graph from `cargo metadata` rather than reading Cargo.lock as text, so it
@@ -47,4 +49,22 @@ deny = [
   { crate = "ratatui-termion", reason = "a ratatui 0.30 sibling published from the ratatui/ratatui workspace (the termion terminal backend); same reasoning as ratatui-core" },
   { crate = "ratatui-termwiz", reason = "a ratatui 0.30 sibling published from the ratatui/ratatui workspace (the termwiz terminal backend); same reasoning as ratatui-core" },
   { crate = "ratatui-layout", reason = "a ratatui sibling published from the ratatui/ratatui workspace; a workspace member rather than a default member, which is why the first pass over `default-members` missed it — the same way the next one will be missed" },
+]
+
+# The licenses the dependency graph carries today, every one compatible with
+# shipping an MIT binary. A dependency under any other license fails
+# `rust.deny` until someone decides to add it here.
+[licenses]
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
 ]
