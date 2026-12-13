@@ -377,6 +377,10 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// everything else has finished.
 pub const WORKTREE_WRITER: &str = "worktree";
 
+/// Where `rust.coverage` writes its lcov report, relative to the scope it
+/// runs in. dist/run.sh reads the same path for the action's output.
+const COVERAGE_LCOV: &str = "target/lcov.info";
+
 /// A fully described check, ready to run.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct CheckDef {
@@ -896,13 +900,28 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     Step::cargo("cargo-llvm-cov", &["llvm-cov", "--workspace"])
                 }
             };
+            // `--failure-mode all`: a test that kills a child process while
+            // it writes its profile leaves a `.profraw` that cannot be merged,
+            // and by default that one profile fails the check after every
+            // test passed. It still fails when no profile merges.
+            //
+            // The lcov report is kept, for CI to upload, at a path relative
+            // to the scope: `target/` exists once cargo-llvm-cov has built
+            // into `target/llvm-cov-target`, and cargo-llvm-cov does not
+            // create the report's parent directory itself. The action
+            // publishes it as its `coverage-lcov` output (dist/run.sh).
             let def = b.add(
                 "rust.coverage",
                 "line coverage threshold",
-                vec![
-                    step.lits(features)
-                        .lits(&["--fail-under-lines", &percent.to_string()]),
-                ],
+                vec![step.lits(features).lits(&[
+                    "--failure-mode",
+                    "all",
+                    "--lcov",
+                    "--output-path",
+                    COVERAGE_LCOV,
+                    "--fail-under-lines",
+                    &percent.to_string(),
+                ])],
                 all_files(),
             );
             def.exclusive = Some("cargo".to_owned());
@@ -2363,7 +2382,7 @@ command = ["cargo", "run", "--", "schema"]
         assert_eq!(
             def.steps[0].display(),
             "cargo llvm-cov nextest --workspace --no-tests=pass --locked --all-features \
-             --fail-under-lines 80"
+             --failure-mode all --lcov --output-path target/lcov.info --fail-under-lines 80"
         );
         assert_eq!(def.steps[0].with, ["cargo-nextest"]);
         assert_eq!(def.tools(), ["cargo-llvm-cov", "cargo-nextest"]);
@@ -2375,7 +2394,8 @@ command = ["cargo", "run", "--", "schema"]
             );
             assert_eq!(
                 def.steps[0].display(),
-                "cargo llvm-cov --workspace --locked --fail-under-lines 80",
+                "cargo llvm-cov --workspace --locked --failure-mode all --lcov \
+                 --output-path target/lcov.info --fail-under-lines 80",
                 "{test}"
             );
             assert_eq!(def.tools(), ["cargo-llvm-cov"], "{test}");
