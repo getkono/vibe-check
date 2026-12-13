@@ -8,7 +8,10 @@
 //!
 //! The manifests are the pull request's own content, so they are read with
 //! a size cap, the member globs are walked with a cap on what they visit, and
-//! a member path that leaves the workspace root is refused. A manifest that
+//! a member path that leaves the workspace root is refused: in its text (`..`
+//! or absolute), and on disk, where a symbolic link anywhere along a
+//! manifest's path or a literal glob component's path must resolve under the
+//! root. The walk itself never follows a link it lists. A manifest that
 //! cannot be read or parsed is an error naming it, never a member without a
 //! `rust-version`: that would quietly drop it from the check. And a workspace
 //! where no member declares one is an error too, because excluding every
@@ -71,7 +74,10 @@ pub fn exclude_without_rust_version(root: &Utf8Path) -> Result<Vec<String>, Stri
 /// Every member of the workspace rooted at `root`: the root package, if
 /// any, and each `workspace.members` entry not under a `workspace.exclude`.
 fn members(root: &Utf8Path) -> Result<Vec<Member>, String> {
-    let root_manifest = read_manifest(root, Utf8Path::new("Cargo.toml"))?;
+    let base = root
+        .canonicalize_utf8()
+        .map_err(|e| format!("cannot resolve the workspace root {root}: {e}"))?;
+    let root_manifest = read_manifest(root, &base, Utf8Path::new("Cargo.toml"))?;
     let workspace = table(&root_manifest, "workspace", "Cargo.toml")?;
     let inherited = match workspace {
         Some(ws) => match table(ws, "package", "Cargo.toml")? {
@@ -99,7 +105,7 @@ fn members(root: &Utf8Path) -> Result<Vec<Member>, String> {
     for pattern in strings(workspace, "members")? {
         let path = relative(&pattern)?;
         if is_glob(&pattern) {
-            for dir in glob(root, &path, &mut visited)? {
+            for dir in glob(root, &base, &path, &mut visited)? {
                 let excluded = excluded.iter().any(|e| dir.starts_with(e));
                 if !excluded && root.join(&dir).join("Cargo.toml").is_file() {
                     dirs.insert(dir);
@@ -118,7 +124,7 @@ fn members(root: &Utf8Path) -> Result<Vec<Member>, String> {
     dirs.remove(Utf8Path::new(""));
     for dir in dirs {
         let manifest = dir.join("Cargo.toml");
-        let parsed = read_manifest(root, &manifest)?;
+        let parsed = read_manifest(root, &base, &manifest)?;
         out.push(member(&parsed, manifest.as_str(), inherited)?);
     }
     Ok(out)
@@ -161,10 +167,11 @@ fn member(manifest: &toml::Table, path: &str, inherited: bool) -> Result<Member,
     })
 }
 
-/// Read and parse `root/path`, refusing one over [`MANIFEST_CAP`].
-fn read_manifest(root: &Utf8Path, path: &Utf8Path) -> Result<toml::Table, String> {
-    let file =
-        std::fs::File::open(root.join(path)).map_err(|e| format!("cannot read {path}: {e}"))?;
+/// Read and parse `root/path`, refusing one over [`MANIFEST_CAP`] and one
+/// that resolves outside `base`, the canonical root.
+fn read_manifest(root: &Utf8Path, base: &Utf8Path, path: &Utf8Path) -> Result<toml::Table, String> {
+    let real = inside(root, base, path)?;
+    let file = std::fs::File::open(real).map_err(|e| format!("cannot read {path}: {e}"))?;
     let mut text = String::new();
     file.take(MANIFEST_CAP + 1)
         .read_to_string(&mut text)
@@ -228,6 +235,24 @@ fn relative(path: &str) -> Result<Utf8PathBuf, String> {
     Ok(out)
 }
 
+/// `root/path` with every symbolic link resolved, which must stay under
+/// `base`, the canonical root: a link in the checkout may point anywhere on
+/// the host, and the manifests are untrusted.
+fn inside(root: &Utf8Path, base: &Utf8Path, path: &Utf8Path) -> Result<Utf8PathBuf, String> {
+    let real = root
+        .join(path)
+        .canonicalize_utf8()
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if real.starts_with(base) {
+        Ok(real)
+    } else {
+        Err(format!(
+            "workspace path `{path}` resolves outside the workspace root through a symbolic \
+             link; vibe-check reads only members under it"
+        ))
+    }
+}
+
 fn is_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?', '['])
 }
@@ -237,6 +262,7 @@ fn is_glob(pattern: &str) -> bool {
 /// a character class is refused rather than guessed at.
 fn glob(
     root: &Utf8Path,
+    base: &Utf8Path,
     pattern: &Utf8Path,
     visited: &mut usize,
 ) -> Result<BTreeSet<Utf8PathBuf>, String> {
@@ -258,8 +284,16 @@ fn glob(
                         next.insert(dir.join(name));
                     }
                 }
-            } else if root.join(dir).join(part).is_dir() {
-                next.insert(dir.join(part));
+            } else {
+                // A literal component is followed even through a link, so
+                // where it resolves is checked before anything under it is
+                // listed; one that does not exist matches nothing.
+                let path = dir.join(part);
+                if root.join(&path).symlink_metadata().is_ok()
+                    && inside(root, base, &path)?.is_dir()
+                {
+                    next.insert(path);
+                }
             }
         }
         current = next;
@@ -548,6 +582,168 @@ mod tests {
         let err =
             excludes(&[("Cargo.toml", "[workspace]\nmembers = [\"crates/[ab]\"]\n")]).unwrap_err();
         assert!(err.contains("character class"), "{err}");
+    }
+
+    #[test]
+    fn more_members_than_the_cap_is_an_error() {
+        let list = (0..=VISIT_CAP)
+            .map(|i| format!("\"m{i}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let root = format!("[workspace]\nmembers = [{list}]\n");
+        let err = excludes(&[("Cargo.toml", &root)]).unwrap_err();
+        assert!(
+            err.contains(&format!("more than {VISIT_CAP} members")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_glob_visiting_more_entries_than_the_cap_is_an_error() {
+        let dir = tree(&[("Cargo.toml", "[workspace]\nmembers = [\"big/*\"]\n")]);
+        let big = dir.path().join("big");
+        std::fs::create_dir(&big).unwrap();
+        for i in 0..=VISIT_CAP {
+            std::fs::write(big.join(i.to_string()), "").unwrap();
+        }
+        let err =
+            exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap()).unwrap_err();
+        assert!(
+            err.contains(&format!("visit more than {VISIT_CAP} entries")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_recursive_glob_stops_at_the_depth_cap() {
+        let at_cap = format!("nested/{}", vec!["d"; DEPTH_CAP].join("/"));
+        let past_cap = format!("{at_cap}/d");
+        let (a, edge, deep) = (versioned("a"), unversioned("edge"), unversioned("deep"));
+        let got = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"nested/**\"]\n"),
+            ("nested/a/Cargo.toml", &a),
+            (&format!("{at_cap}/Cargo.toml"), &edge),
+            (&format!("{past_cap}/Cargo.toml"), &deep),
+        ]);
+        assert_eq!(got.unwrap(), ["--exclude", "edge"]);
+    }
+
+    #[test]
+    fn a_recursive_glob_does_not_walk_git_or_target() {
+        let (a, t, g) = (versioned("a"), unversioned("t"), unversioned("g"));
+        let got = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"**\"]\n"),
+            ("a/Cargo.toml", &a),
+            ("target/t/Cargo.toml", &t),
+            (".git/g/Cargo.toml", &g),
+        ]);
+        assert_eq!(got.unwrap(), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_glob_does_not_walk_a_symlinked_directory() {
+        let (a, b) = (versioned("a"), unversioned("b"));
+        let dir = tree(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/a/Cargo.toml", &a),
+            ("elsewhere/b/Cargo.toml", &b),
+        ]);
+        std::os::unix::fs::symlink(
+            dir.path().join("elsewhere/b"),
+            dir.path().join("crates/link"),
+        )
+        .unwrap();
+        let got = exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap());
+        assert_eq!(got.unwrap(), Vec::<String>::new());
+    }
+
+    /// A workspace whose `link` is a symbolic link to `target`, and the
+    /// result of reading it.
+    #[cfg(unix)]
+    fn linked(
+        files: &[(&str, &str)],
+        link: &str,
+        target: &Utf8Path,
+    ) -> Result<Vec<String>, String> {
+        let dir = tree(files);
+        let at = dir.path().join(link);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, at).unwrap();
+        exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_resolve_outside_the_root_through_a_link_are_refused() {
+        let a = versioned("a");
+        let outside = tree(&[("x/Cargo.toml", &unversioned("x"))]);
+        let x = Utf8Path::from_path(outside.path()).unwrap().join("x");
+
+        // A literal member that is a link to a directory outside.
+        let err = linked(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"m\"]\n"),
+                ("a/Cargo.toml", &a),
+            ],
+            "m",
+            &x,
+        )
+        .unwrap_err();
+        assert!(err.contains("`m/Cargo.toml` resolves outside"), "{err}");
+
+        // A literal glob component that is a link: refused before it is listed.
+        let err = linked(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"link/*\"]\n"),
+                ("a/Cargo.toml", &a),
+            ],
+            "link",
+            &x,
+        )
+        .unwrap_err();
+        assert!(err.contains("`link` resolves outside"), "{err}");
+
+        // A member manifest that is itself a link to a file outside.
+        let err = linked(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"m\"]\n"),
+                ("a/Cargo.toml", &a),
+            ],
+            "m/Cargo.toml",
+            &x.join("Cargo.toml"),
+        )
+        .unwrap_err();
+        assert!(err.contains("`m/Cargo.toml` resolves outside"), "{err}");
+
+        // The same, found by a glob rather than listed.
+        let err = linked(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+                ("crates/a/Cargo.toml", &a),
+            ],
+            "crates/m/Cargo.toml",
+            &x.join("Cargo.toml"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("`crates/m/Cargo.toml` resolves outside"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_stays_under_the_root_is_read() {
+        let (a, b) = (versioned("a"), unversioned("b"));
+        let dir = tree(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"alias\"]\n"),
+            ("a/Cargo.toml", &a),
+            ("real/b/Cargo.toml", &b),
+        ]);
+        std::os::unix::fs::symlink(dir.path().join("real/b"), dir.path().join("alias")).unwrap();
+        let got = exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap());
+        assert_eq!(got.unwrap(), ["--exclude", "b"]);
     }
 
     #[test]
