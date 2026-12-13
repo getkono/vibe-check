@@ -54,6 +54,7 @@ const EXE: &str = "mise ERROR Failed to install aqua:EmbarkStudios/cargo-deny: o
 fn mise(state: &Utf8Path) -> String {
     format!(
         r#"echo "mise $* [$MISE_GLOBAL_CONFIG_FILE] [$MISE_SYSTEM_CONFIG_FILE] [$MISE_CEILING_PATHS]" >> {state}/log
+echo "$(pwd -P) $(cd "$MISE_CEILING_PATHS" && pwd -P)" >> {state}/ceilings
 [ "$1" = exec ] || exit 2
 if grep -q '^locked = true' mise.toml && [ "$MISE_LOCKFILE" = false ] && [ "$MISE_LOCKED" != false ]; then
   echo 'mise ERROR locked mode requires lockfile to be enabled' >&2
@@ -110,12 +111,14 @@ impl Fixture {
         let stubs = ToolStubs::new();
         stubs.add("mise", &mise(&dir));
         // On its test run, cargo rewrites the file named in `touch`, as a
-        // tool's own `postinstall` could, which mise cannot turn off.
+        // tool's own `postinstall` could, which mise cannot turn off. Its
+        // `deny` fails where the state directory holds `deny-fail`.
         stubs.add(
             "cargo",
             &format!(
                 "[ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\" && exit 0\n\
                  [ \"$1\" = test ] && [ -e {dir}/touch ] && echo changed >> \"$(cat {dir}/touch)\"\n\
+                 [ \"$1\" = deny ] && [ -e {dir}/deny-fail ] && exit 1\n\
                  exit 0"
             ),
         );
@@ -143,9 +146,15 @@ impl Fixture {
     }
 
     fn run_with(&self, cache: ResultCache) -> Report {
+        self.run_against(cache, None)
+    }
+
+    /// A run, comparing against `base` where it is given.
+    fn run_against(&self, cache: ResultCache, base: Option<String>) -> Report {
         let prepared = prepare::prepare(&Request {
             root: self.repo.root().to_owned(),
             select: vec!["rust".to_owned()],
+            base,
             env: BTreeMap::new(),
             ..Request::default()
         })
@@ -206,6 +215,53 @@ fn a_pin_no_check_needs_touches_no_rust_check() {
             "mise read the user's own configuration, or one above the repository: {line}"
         );
     }
+}
+
+#[test]
+fn a_baseline_run_stops_mise_above_the_merge_base_checkout() {
+    let mut f = Fixture::new(MISE_TOML);
+    let base = f.repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{CONFIG}[baseline]\n\"rust.deny\" = true\n"),
+    );
+    f.repo.write("src/lib.rs", "pub fn g() {}\n");
+    f.repo.commit("feat: head");
+    std::fs::write(f.state().join("deny-fail"), "").unwrap();
+    let report = f.run_against(ResultCache::new(None), Some(base));
+
+    let deny = report
+        .results
+        .iter()
+        .find(|r| r.id == "rust.deny")
+        .unwrap_or_else(|| panic!("{report:#?}"));
+    assert!(
+        !deny.summary.contains("baseline unavailable"),
+        "the merge base never ran: {}",
+        deny.summary
+    );
+    let head = f.repo.root().canonicalize_utf8().unwrap();
+    let lines = std::fs::read_to_string(f.state().join("ceilings")).unwrap();
+    let mut in_base = 0;
+    for line in lines.lines() {
+        let (cwd, ceiling) = line
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("no ceiling: {line}"));
+        let cwd = Utf8Path::new(cwd);
+        // Every check here is scoped at the root, so it runs in its tree's root.
+        assert_eq!(
+            Some(Utf8Path::new(ceiling)),
+            cwd.parent(),
+            "mise could read configuration above the tree it ran in: {line}"
+        );
+        if !cwd.starts_with(&head) {
+            in_base += 1;
+        }
+    }
+    assert!(
+        in_base > 0,
+        "no command ran in the merge base: {lines} {report:#?}"
+    );
 }
 
 #[test]
