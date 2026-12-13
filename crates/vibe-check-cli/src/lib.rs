@@ -414,7 +414,22 @@ fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
     let fixtures = fixture_paths(&everything, &excluded);
     let ignored: Vec<Utf8PathBuf> = fixtures.iter().cloned().collect();
     let detected = detect(tracked.iter().map(Utf8PathBuf::as_path), &ignored, &[]);
-    let text = init::config_for(&detected, &fixtures);
+    // Each JS unit's `package.json` is tracked (detection found it there), so
+    // a read failure is an error, not a missing fallback.
+    let mut package_json = BTreeMap::new();
+    for unit in init::js_units(&detected) {
+        let manifest = root.join(&unit).join("package.json");
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| internal(format!("cannot read {manifest}: {e}")))?;
+        package_json.insert(unit, text);
+    }
+    let units: Vec<Utf8PathBuf> = package_json.keys().cloned().collect();
+    let js = init::choose_js_package_manager(
+        tracked.iter().map(Utf8PathBuf::as_path),
+        &units,
+        &package_json,
+    );
+    let text = init::config_for(&detected, &fixtures, &js);
     // The file written must be one this build accepts.
     Config::parse(&text).map_err(internal)?;
     let config_path = root.join(config::FILE_NAME);
@@ -450,6 +465,9 @@ fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+    }
+    for note in &js.notes {
+        let _ = write!(message, "\nnote: {note}");
     }
     print(&message);
     Ok(exit::EXIT_OK)
