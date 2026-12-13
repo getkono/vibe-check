@@ -1,0 +1,5 @@
+.github/workflows/ci.yml:6 [zizmor/artipacked] credential persistence through GitHub Actions artifacts: does not set persist-credentials: false
+.github/workflows/ci.yml:3 [zizmor/excessive-permissions] overly broad permissions: default permissions used due to no permissions: block
+.github/workflows/ci.yml:1 [zizmor/dangerous-triggers] use of fundamentally insecure workflow trigger: pull_request_target is almost always used insecurely
+.github/workflows/ci.yml:7 [zizmor/template-injection] code injection via template expansion: may expand into attacker-controllable code
+.github/workflows/ci.yml:6 [zizmor/unpinned-uses] unpinned action reference: action is not pinned to a hash (required by blanket policy)

@@ -5,15 +5,156 @@
 //! after [`MAX_FINDINGS`]. A parser that cannot read its input yields no
 //! findings, never an invented pass — the exit code still decides.
 //!
-//! Tool-specific parsers (clippy JSON, nextest, cargo-deny, ruff, golangci,
-//! biome, typos, dependable) plug in here as further [`OutputFormat`]s.
+//! Every parser chooses what goes into a finding's fingerprint (see
+//! [`vibe_check_core::result::fingerprint`]): the path, the rule and the
+//! message, never a line number, a version or a commit hash, so the same
+//! problem on the merge base and on the head is recognised as one problem.
+//!
+//! Generic line formats live here; tool-specific ones live in `parse/cargo.rs`
+//! (rustc, clippy, rustdoc, nextest, libtest, cargo-deny) and `parse/repo.rs`
+//! (taplo, convco, dependable).
+
+use std::collections::BTreeSet;
 
 use camino::Utf8Path;
 use vibe_check_core::catalogue::OutputFormat;
 use vibe_check_core::result::Finding;
 
+mod cargo;
+mod repo;
+
 /// Findings kept per check.
 pub const MAX_FINDINGS: usize = 5000;
+
+/// What every parser needs to build a finding.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ctx<'a> {
+    /// The catalogue id, which every fingerprint includes.
+    pub check: &'a str,
+    /// The tree the check ran in, stripped from absolute paths.
+    pub root: &'a Utf8Path,
+    /// The check's scope, joined to relative paths.
+    pub scope: &'a Utf8Path,
+}
+
+impl Ctx<'_> {
+    /// `path` made repository-relative.
+    #[must_use]
+    pub fn path(&self, path: &str) -> String {
+        normalize(path, self.root, self.scope)
+    }
+
+    /// A finding for this check.
+    #[must_use]
+    pub fn finding(
+        &self,
+        path: Option<&str>,
+        line: Option<u32>,
+        rule: Option<String>,
+        message: String,
+    ) -> Finding {
+        Finding::new(self.check, path.map(|p| self.path(p)), line, rule, message)
+    }
+}
+
+/// Collects findings up to [`MAX_FINDINGS`], optionally dropping repeats.
+#[derive(Debug, Default)]
+pub(crate) struct Sink {
+    out: Vec<Finding>,
+    seen: Option<BTreeSet<(String, Option<u32>)>>,
+}
+
+impl Sink {
+    /// A sink that keeps every finding.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A sink that drops a finding with the fingerprint and line of one it
+    /// already holds: cargo reports a library's diagnostic once per target
+    /// that compiles it, and nextest repeats every failure in its summary.
+    #[must_use]
+    pub fn dedup() -> Self {
+        Self {
+            out: Vec::new(),
+            seen: Some(BTreeSet::new()),
+        }
+    }
+
+    /// Add a finding. Returns `false` once the sink is full.
+    pub fn push(&mut self, finding: Finding) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        if let Some(seen) = &mut self.seen
+            && !seen.insert((finding.fingerprint.clone(), finding.line))
+        {
+            return true;
+        }
+        self.out.push(finding);
+        !self.is_full()
+    }
+
+    /// Whether [`MAX_FINDINGS`] have been kept.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.out.len() >= MAX_FINDINGS
+    }
+
+    /// The findings, in the order they were reported.
+    #[must_use]
+    pub fn into_findings(self) -> Vec<Finding> {
+        self.out
+    }
+}
+
+/// Remove ANSI escape sequences, which some tools emit even into a pipe.
+#[must_use]
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            // CSI: parameters, then one final byte in `@`..=`~`.
+            Some('[') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // A two-character escape, such as the `ESC ( B` charset reset.
+            Some('(' | ')') => {
+                chars.next();
+                chars.next();
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// A trailing ` [rule]` (shellcheck's `[SC2086]`, actionlint's
+/// `[expression]`), split off the message.
+fn split_rule(message: &str) -> (&str, Option<String>) {
+    if let Some(body) = message.strip_suffix(']')
+        && let Some((text, rule)) = body.rsplit_once(" [")
+        && !rule.is_empty()
+        && !rule.contains(char::is_whitespace)
+    {
+        return (text.trim_end(), Some(rule.to_owned()));
+    }
+    (message, None)
+}
 
 /// Make a path repository-relative: strip `./`, and the scope or root prefix
 /// from an absolute path.
@@ -65,21 +206,17 @@ pub fn findings(
     stdout: &[u8],
     stderr: &[u8],
 ) -> Vec<Finding> {
+    let ctx = Ctx { check, root, scope };
     let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
     let mut out = Vec::new();
     match format {
         OutputFormat::ExitCode => {}
         OutputFormat::Located => {
-            let stderr = String::from_utf8_lossy(stderr);
             for line in stdout.lines().chain(stderr.lines()) {
                 if let Some((path, line_no, message)) = located_line(line) {
-                    out.push(Finding::new(
-                        check,
-                        Some(normalize(path, root, scope)),
-                        Some(line_no),
-                        None,
-                        message.to_owned(),
-                    ));
+                    let (message, rule) = split_rule(message);
+                    out.push(ctx.finding(Some(path), Some(line_no), rule, message.to_owned()));
                 }
                 if out.len() >= MAX_FINDINGS {
                     break;
@@ -88,21 +225,44 @@ pub fn findings(
         }
         OutputFormat::PathList => {
             for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                out.push(Finding::new(
-                    check,
-                    Some(normalize(line, root, scope)),
-                    None,
-                    None,
-                    "not formatted".to_owned(),
-                ));
+                out.push(ctx.finding(Some(line), None, None, "not formatted".to_owned()));
                 if out.len() >= MAX_FINDINGS {
                     break;
                 }
             }
         }
         OutputFormat::Sarif => sarif(check, root, scope, &stdout, &mut out),
+        OutputFormat::CargoJson => out = cargo::diagnostics(&ctx, &stdout),
+        OutputFormat::RustTests => out = cargo::failed_tests(&ctx, &stdout, &stderr),
+        OutputFormat::CargoDeny => out = cargo::deny(&ctx, &stdout, &stderr),
+        OutputFormat::Taplo => out = repo::taplo(&ctx, &stdout, &stderr),
+        OutputFormat::Convco => out = repo::convco(&ctx, &stdout, &stderr),
+        OutputFormat::Dependable => out = repo::dependable(&ctx, &stdout),
     }
     out
+}
+
+/// Whether `stdout` is a document `format` can be read from at all, so that
+/// no findings means the tool found nothing rather than that its output was
+/// unreadable. Only SARIF is one document that can be malformed; a line
+/// format with no matching line is a clean run.
+#[must_use]
+pub fn readable(format: OutputFormat, stdout: &[u8]) -> bool {
+    match format {
+        OutputFormat::Sarif => serde_json::from_slice::<serde_json::Value>(stdout)
+            .is_ok_and(|doc| doc.get("runs").is_some_and(serde_json::Value::is_array)),
+        _ => true,
+    }
+}
+
+/// A failed check's output as a human reads it: cargo's JSON stream becomes
+/// the diagnostics rustc rendered, and anything else is returned unchanged.
+#[must_use]
+pub fn readable_stdout(format: OutputFormat, stdout: &[u8]) -> Vec<u8> {
+    match format {
+        OutputFormat::CargoJson => cargo::rendered(&String::from_utf8_lossy(stdout)).into_bytes(),
+        _ => stdout.to_vec(),
+    }
 }
 
 fn sarif(check: &str, root: &Utf8Path, scope: &Utf8Path, text: &str, out: &mut Vec<Finding>) {
@@ -166,18 +326,46 @@ mod tests {
              Found 2 errors.\n\
              /repo/c.rs:1:1: absolute\n",
         );
-        let summary: Vec<(String, u32, String)> = found
+        let summary: Vec<(String, u32, Option<String>, String)> = found
             .iter()
-            .map(|f| (f.path.clone().unwrap(), f.line.unwrap(), f.message.clone()))
+            .map(|f| {
+                (
+                    f.path.clone().unwrap(),
+                    f.line.unwrap(),
+                    f.rule.clone(),
+                    f.message.clone(),
+                )
+            })
             .collect();
         assert_eq!(
             summary,
             [
-                ("src/a.sh".into(), 3, "warning: quote this [SC2086]".into()),
-                ("b.py".into(), 10, "E501 line too long".into()),
-                ("c.rs".into(), 1, "absolute".into()),
+                (
+                    "src/a.sh".into(),
+                    3,
+                    Some("SC2086".into()),
+                    "warning: quote this".into()
+                ),
+                ("b.py".into(), 10, None, "E501 line too long".into()),
+                ("c.rs".into(), 1, None, "absolute".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_trailing_bracket_is_a_rule_only_when_it_is_one_word() {
+        assert_eq!(
+            split_rule("msg [SC2086]"),
+            ("msg", Some("SC2086".to_owned()))
+        );
+        assert_eq!(split_rule("see [the docs]"), ("see [the docs]", None));
+        assert_eq!(split_rule("x[0]"), ("x[0]", None));
+        assert_eq!(split_rule("empty []"), ("empty []", None));
+    }
+
+    #[test]
+    fn ansi_sequences_are_stripped() {
+        assert_eq!(strip_ansi("\u{1b}[31m-a\u{1b}(B\u{1b}[m b"), "-a b");
     }
 
     #[test]
@@ -198,6 +386,15 @@ mod tests {
         assert_eq!(found[0].rule.as_deref(), Some("excessive-permissions"));
         assert_eq!(found[0].line, Some(7));
         assert!(parse(OutputFormat::Sarif, ".", "not json").is_empty());
+    }
+
+    #[test]
+    fn only_a_sarif_document_with_runs_is_readable() {
+        assert!(readable(OutputFormat::Sarif, br#"{"runs":[]}"#));
+        assert!(!readable(OutputFormat::Sarif, br#"{"runs":[{"results":["#));
+        assert!(!readable(OutputFormat::Sarif, b""));
+        assert!(!readable(OutputFormat::Sarif, br#"{"version":"2.1.0"}"#));
+        assert!(readable(OutputFormat::PathList, b""));
     }
 
     #[test]

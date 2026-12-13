@@ -1,0 +1,2 @@
+-:- [banned] winapi: crate 'winapi' is explicitly banned
+-:- [unlicensed] demo: demo is unlicensed

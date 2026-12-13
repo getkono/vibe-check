@@ -1,0 +1,40 @@
+warning: unused dependency `time`
+ --> Cargo.toml:8:1
+  |
+8 | time = "=0.1.45"
+  | ^^^^^^^^^^^^^^^^
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `time`
+warning: `demo` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+────────────
+ Nextest run ID e16b0dd4-ba03-4637-8eb0-6ed86ecdcdec with nextest profile: default
+    Starting 2 tests across 1 binary
+        FAIL [   0.007s] (1/2) demo tests::fails
+  stdout ───
+
+    running 1 test
+    test tests::fails ... FAILED
+
+    failures:
+
+    failures:
+        tests::fails
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'tests::fails' (2550563) panicked at src/lib.rs:18:18:
+    assertion `left == right` failed
+      left: 3
+     right: 4
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure: 1 test still running
+        PASS [   0.013s] (2/2) demo tests::passes
+────────────
+     Summary [   0.016s] 2 tests run: 1 passed, 1 failed, 0 skipped
+        FAIL [   0.007s] (1/2) demo tests::fails
+error: test run failed

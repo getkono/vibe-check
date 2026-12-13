@@ -1,0 +1,1 @@
+src/lib.rs:6 [clippy::len_zero] length comparison to zero
