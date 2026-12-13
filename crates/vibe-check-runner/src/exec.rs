@@ -34,8 +34,9 @@
 //! A test suite that runs `git commit` reads the developer's global git
 //! config, and with `commit.gpgsign=true` git needs a signing agent. The
 //! agent's socket (`SSH_AUTH_SOCK`, `GNUPGHOME`, `GPG_TTY`) is deliberately not
-//! inherited: a check runs pull-request code, and a forwarded agent lets that
-//! code sign or authenticate as the developer. Instead every plan sets
+//! inherited, and reaches a check only when the configuration names it in
+//! `env.pass-secrets`: a check runs pull-request code, and a forwarded agent
+//! lets that code sign or authenticate as the developer. Instead every plan sets
 //! [`GIT_SIGNING_OFF`] through git's `GIT_CONFIG_COUNT` channel, which
 //! outranks every config file, so `commit.gpgsign` and `tag.gpgsign` are off
 //! and a local run agrees with CI and with plain `cargo test`. An explicit

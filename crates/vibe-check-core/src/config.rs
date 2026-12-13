@@ -172,11 +172,12 @@ pub const ENV_RESERVED_PREFIXES: &[&str] = &[
 ];
 
 /// Name fragments that mark a variable as a likely credential, matched
-/// without regard to case.
+/// anywhere in the name without regard to case.
 pub const ENV_SECRET_MARKERS: &[&str] = &[
     "AUTH",
     "COOKIE",
     "CREDENTIAL",
+    "DATABASE_URL",
     "KEY",
     "PASSWD",
     "PASSWORD",
@@ -184,7 +185,14 @@ pub const ENV_SECRET_MARKERS: &[&str] = &[
     "SECRET",
     "SESSION",
     "TOKEN",
+    "WEBHOOK",
 ];
+
+/// Short words that mark a variable as a likely credential only as a whole
+/// `_`-separated segment after the first (`GH_PAT`, `DB_PASS`, `SENTRY_DSN`),
+/// so `PATH`, `COMPASS` and the shell's own `PWD` are not caught. Matched
+/// without regard to case.
+pub const ENV_SECRET_SEGMENTS: &[&str] = &["CREDS", "DSN", "PASS", "PAT", "PWD"];
 
 /// Whether `[env]` may not name `name`, because vibe-check sets or relies on
 /// it. Compared without regard to case: Windows variable names are.
@@ -201,6 +209,10 @@ pub fn env_reserved(name: &str) -> bool {
 pub fn env_looks_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     ENV_SECRET_MARKERS.iter().any(|m| upper.contains(m))
+        || upper
+            .split('_')
+            .skip(1)
+            .any(|segment| ENV_SECRET_SEGMENTS.contains(&segment))
         || upper.starts_with("GPG")
         || upper.starts_with("GNUPG")
         || upper.starts_with("SSH_")
@@ -1328,6 +1340,41 @@ until = 2027-01-15
             assert!(
                 env(&format!("pass-secrets = [\"{name}\"]\n")).is_ok(),
                 "{name} is allowed on purpose"
+            );
+        }
+    }
+
+    #[test]
+    fn env_looks_secret_catches_common_credential_names_by_segment() {
+        for name in [
+            "GH_PAT",
+            "gh_pat",
+            "DB_PASS",
+            "SMTP_PASS_FILE",
+            "DB_PWD",
+            "AWS_CREDS",
+            "SENTRY_DSN",
+            "DATABASE_URL",
+            "TEST_DATABASE_URL",
+            "SLACK_WEBHOOK_URL",
+            "DISCORD_WEBHOOK",
+        ] {
+            assert!(env_looks_secret(name), "{name} looks like a credential");
+        }
+        for name in [
+            "PATH",
+            "PKG_CONFIG_PATH",
+            "COMPASS",
+            "BYPASS_CACHE",
+            "PATTERN",
+            "PWD",
+            "PWDX",
+            "DSNX",
+            "FFMPEG_DIR",
+        ] {
+            assert!(
+                !env_looks_secret(name),
+                "{name} is matched on whole segments only"
             );
         }
     }

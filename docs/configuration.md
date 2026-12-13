@@ -76,8 +76,8 @@ until = 2027-01-15
   to the merge base is listed in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
-  `GNUPGHOME`, `GPG_TTY`) is never passed, since a check runs pull-request
-  code, and git commit and tag signing is turned off through `GIT_CONFIG_*`,
+  `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
+  since a check runs pull-request code, and git commit and tag signing is turned off through `GIT_CONFIG_*`,
   so tests that run `git commit` pass locally under a global
   `commit.gpgsign = true`. A build that needs more of the job's environment
   names it in [`[env]`](#env).
@@ -346,7 +346,7 @@ pass = ["PKG_CONFIG_PATH", "FFMPEG_DIR"]
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `env.pass` | list of strings | `[]` | Variable names passed from the environment vibe-check runs in to every check's commands, when set. A name that looks like a credential (it contains `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `SESSION` or `COOKIE` in any case, or starts with `SSH_`, `GPG` or `GNUPG`) is refused, and vibe-check exits 2. |
+| `env.pass` | list of strings | `[]` | Variable names passed from the environment vibe-check runs in to every check's commands, when set. A name that looks like a credential (it contains `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `SESSION`, `COOKIE`, `WEBHOOK` or `DATABASE_URL` in any case; has `PAT`, `PASS`, `PWD`, `CREDS` or `DSN` as a whole `_`-separated part after the first, as in `GH_PAT` but not `PATH` or `PWD`; or starts with `SSH_`, `GPG` or `GNUPG`) is refused, and vibe-check exits 2. |
 | `env.pass-secrets` | list of strings | `[]` | Names that look like credentials, passed through anyway. Listing one here says on purpose that pull-request code may read it. |
 
 Only names are configured; each value comes from the environment of the run.
@@ -367,6 +367,12 @@ regard to case.
 A check runs the pull request's code, and the file is read from the pull
 request's head, so a name added to either list relative to the merge base is
 reported as [weakening](#rules).
+
+The allowlist is not a security boundary against pull-request code. A check
+runs that code as the same user, so it can read its parent's environment
+anyway (through `/proc` on Linux, for example). Keep secrets out of the
+environment of the job that runs vibe-check altogether; `env.pass-secrets` is
+for a credential the checks are meant to use, not a way to hide one.
 
 ## Baselines
 
