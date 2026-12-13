@@ -598,10 +598,11 @@ fn an_untouched_scope_is_served_from_the_cache() {
         assert_eq!(outcome, want, "{id}");
     }
 
-    // A change in `web` re-runs the checks that read it. Format and lint in
-    // the other scopes read only their own files, so they stay cached;
-    // installs, type checks and tests read the whole repository (a path
-    // dependency may point anywhere), so they run again.
+    // A change in `web` re-runs the checks that read it. gofmt in the other
+    // scope reads only its own Go files, so it stays cached; installs, type
+    // checks and tests read the whole repository (a path dependency may
+    // point anywhere), and so does ruff (an `extend` may name any path), so
+    // they run again.
     let index = std::fs::read_to_string(f.repo.root().join("web/src/index.ts")).unwrap();
     f.repo.write(
         "web/src/index.ts",
@@ -614,10 +615,7 @@ fn an_untouched_scope_is_served_from_the_cache() {
         .filter(|(_, o)| o == "cached")
         .map(|(id, _)| id)
         .collect();
-    assert_eq!(
-        cached,
-        ["go.fmt@api", "python.format@tools", "python.lint@tools"]
-    );
+    assert_eq!(cached, ["go.fmt@api"]);
     assert_eq!(result(&third, "js.biome@web")["outcome"], "pass");
 }
 

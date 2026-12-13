@@ -248,13 +248,20 @@ pub enum PassWhen {
 }
 
 /// What a check reads, for the result cache key and for "touched by the
-/// pull request".
+/// pull request". It must cover every file the tool can read, or a cached
+/// pass outlives a change that fails it (see [`crate::cache`]).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Inputs {
     /// Tracked files under the check's scope that match, plus the named
     /// files in each directory above the scope (a workspace-root
-    /// `Cargo.lock`, a `rustfmt.toml` the tool finds by walking up).
+    /// `Cargo.lock`, a `.shellcheckrc` the tool finds by walking up).
+    ///
+    /// Only for a tool whose file set is fixed: one given its files as
+    /// arguments ([`Arg::Files`]), or one that reads a fixed set of
+    /// extensions whatever the project configures. The files matched by
+    /// `dirs` and `extensions` are the ones [`Arg::Files`] passes; `names`
+    /// are configuration the tool finds itself, hashed and never passed.
     Files {
         /// Only files under one of these directories (relative to the scope);
         /// empty means anywhere in the scope.
@@ -267,7 +274,10 @@ pub enum Inputs {
     /// Every tracked file in the repository, whatever the check's scope.
     /// Compiling and testing can read anything: a path dependency or a JS
     /// `file:` dependency outside the scope, a workspace-root lockfile,
-    /// `.cargo/config.toml`, `include_str!`, fixtures, build scripts.
+    /// `.cargo/config.toml`, `include_str!`, fixtures, build scripts. So can
+    /// a tool whose file set and configuration the project chooses: biome's
+    /// `extends` and ruff's `extend` name any path, and biome's project
+    /// rules read sibling packages' modules.
     Repository,
     /// The commits between the merge base and head.
     CommitRange,
@@ -285,14 +295,6 @@ impl Inputs {
         }
     }
 
-    fn under(dirs: &[&str], extensions: &[&str]) -> Self {
-        Self::Files {
-            dirs: dirs.iter().map(|s| (*s).to_owned()).collect(),
-            extensions: extensions.iter().map(|s| (*s).to_owned()).collect(),
-            names: Vec::new(),
-        }
-    }
-
     /// Whether a repository-relative path is an input of a check in `scope`.
     ///
     /// Outside the scope, a file matches only when it is one of the named
@@ -301,13 +303,14 @@ impl Inputs {
     /// is not. Commit-range and uncacheable inputs match no file.
     #[must_use]
     pub fn matches(&self, scope: &Utf8Path, path: &Utf8Path) -> bool {
-        let Self::Files {
-            dirs,
-            extensions,
-            names,
-        } = self
-        else {
-            return matches!(self, Self::Repository);
+        let (dirs, extensions, names) = match self {
+            Self::Files {
+                dirs,
+                extensions,
+                names,
+            } => (dirs, extensions, names),
+            Self::Repository => return true,
+            Self::CommitRange | Self::Uncacheable => return false,
         };
         let relative = if scope == "." {
             path
@@ -330,6 +333,29 @@ impl Inputs {
                 .file_name()
                 .is_some_and(|name| names.iter().any(|n| n == name))
             || names.iter().any(|n| relative == n)
+    }
+
+    /// Whether a repository-relative path is one [`Arg::Files`] passes to a
+    /// check in `scope`: an input the tool works on, as opposed to the
+    /// configuration it finds itself. For [`Inputs::Files`] that is a file
+    /// in the scope matched by `dirs` and `extensions`, never one matched
+    /// only by `names` (shellcheck given `.shellcheckrc` would lint it as a
+    /// script); for any other kind it is every input. Every operand is an
+    /// input.
+    #[must_use]
+    pub fn operand(&self, scope: &Utf8Path, path: &Utf8Path) -> bool {
+        if !self.matches(scope, path) {
+            return false;
+        }
+        let Self::Files { extensions, .. } = self else {
+            return true;
+        };
+        let in_scope = scope == "." || path.starts_with(scope);
+        in_scope
+            && (extensions.is_empty()
+                || path
+                    .extension()
+                    .is_some_and(|ext| extensions.iter().any(|e| e == ext)))
     }
 }
 
@@ -646,7 +672,10 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 "rust.fmt",
                 "rustfmt formatting",
                 vec![Step::new(tool, "cargo", cargo).lits(&["--check", "--", "--files-with-diff"])],
-                Inputs::files(&["rs"], &["rustfmt.toml", ".rustfmt.toml"]),
+                // `--all` also formats the local path dependencies, wherever
+                // they sit, and rustfmt reads each package's edition from its
+                // `Cargo.toml` and a `rustfmt.toml` above any of them.
+                all_files(),
             );
             def.output = OutputFormat::Rustfmt;
             def.fix = vec![Step::new(tool, "cargo", cargo)];
@@ -890,21 +919,6 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
     }
 }
 
-fn js_inputs() -> Inputs {
-    Inputs::files(
-        &[
-            "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "jsonc", "css",
-        ],
-        &[
-            "package.json",
-            "bun.lock",
-            "bun.lockb",
-            "pnpm-lock.yaml",
-            "package-lock.json",
-        ],
-    )
-}
-
 fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(js) = &config.js else { return };
     // Each unit runs under the choices in effect for it, a `[[js.scope]]`'s
@@ -948,7 +962,14 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
                 "js.biome",
                 "biome format and lint",
                 vec![Step::new("biome", "biome", CI)],
-                js_inputs(),
+                // Biome checks whatever its `files.includes` reaches (JSON,
+                // YAML, CSS, GraphQL, Markdown as well as JS and TS), so no
+                // extension list covers it, and in a scope it still reads
+                // outside it: the configuration and ignore files above, an
+                // `extends` naming any path or a workspace package, and the
+                // sibling packages' modules its project rules resolve. It is
+                // still run in, and given, the scope alone.
+                all_files(),
             );
             def.output = OutputFormat::Biome;
             def.fix = vec![Step::new("biome", "biome", FIX)];
@@ -1008,12 +1029,12 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
 
 fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(py) = &config.python else { return };
-    let inputs = || {
-        Inputs::files(
-            &["py", "pyi"],
-            &["pyproject.toml", "uv.lock", ".python-version", "ruff.toml"],
-        )
-    };
+    // ruff checks what its `include` and `extend-include` reach (notebooks
+    // and `pyproject.toml` by default, anything a project adds), and in a
+    // scope it still reads outside it: the configuration above, the ignore
+    // files it honours, and an `extend` naming any path. So it keys on the
+    // repository, while it runs in the scope alone.
+    let inputs = all_files;
     for scope in scopes(&py.scope) {
         let sync_id = instance_id("python.sync", &scope);
         let mut b = Builder {
@@ -1118,6 +1139,9 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
 
 fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(go) = &config.go else { return };
+    // gofmt has no configuration and reads `.go` files alone, so its
+    // extension list is complete. golangci-lint compiles, so it reads the
+    // repository.
     let inputs = || {
         Inputs::files(
             &["go"],
@@ -1236,7 +1260,15 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                         "actionlint",
                         &["-oneline", "-no-color"],
                     )],
-                    Inputs::under(&[".github/workflows"], &["yml", "yaml"]),
+                    // Besides the workflows: its `.github/actionlint.yaml`,
+                    // the `action.yml` of each local action a workflow uses
+                    // (anywhere in the repository), and the `.shellcheckrc`
+                    // the shellcheck it runs on `run:` scripts reads.
+                    Inputs::Files {
+                        dirs: Vec::new(),
+                        extensions: vec!["yml".to_owned(), "yaml".to_owned()],
+                        names: vec![".shellcheckrc".to_owned()],
+                    },
                 );
                 def.output = OutputFormat::Located;
             }
@@ -1249,10 +1281,13 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                         "zizmor",
                         &["--format", "sarif", "--offline", "."],
                     )],
+                    // Workflows, `dependabot.yml`, its `zizmor.yml`, and every
+                    // composite action's `action.yml`, wherever it sits; it
+                    // skips what `.gitignore` lists.
                     Inputs::Files {
-                        dirs: vec![".github".to_owned()],
+                        dirs: Vec::new(),
                         extensions: vec!["yml".to_owned(), "yaml".to_owned()],
-                        names: vec!["action.yml".to_owned(), "action.yaml".to_owned()],
+                        names: vec![".gitignore".to_owned()],
                     },
                 );
                 def.output = OutputFormat::Sarif;
@@ -1272,7 +1307,9 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                     "repo.shellcheck",
                     "shellcheck on shell scripts",
                     vec![Step::new("shellcheck", "shellcheck", &["--format=gcc"]).arg(Arg::Files)],
-                    Inputs::files(&["sh", "bash"], &[]),
+                    // It is given the scripts, and finds `.shellcheckrc`
+                    // by walking up from each one.
+                    Inputs::files(&["sh", "bash"], &[".shellcheckrc"]),
                 );
                 def.output = OutputFormat::Located;
             }
@@ -1281,7 +1318,9 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                     "repo.shfmt",
                     "shfmt formatting",
                     vec![Step::new("shfmt", "shfmt", &["-l"]).arg(Arg::Files)],
-                    Inputs::files(&["sh", "bash"], &[]),
+                    // It is given the scripts, and takes its indentation and
+                    // dialect from `.editorconfig`.
+                    Inputs::files(&["sh", "bash"], &[".editorconfig"]),
                 );
                 def.output = OutputFormat::PathList;
                 def.pass_when = PassWhen::ExitZeroAndNoFindings;
@@ -1294,6 +1333,8 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             "repo.taplo",
             "taplo TOML formatting",
             vec![Step::new("taplo", "taplo", &["fmt", "--check"]).arg(Arg::Files)],
+            // It is given the TOML files, and its own configuration
+            // (`taplo.toml`, `.taplo.toml`) is TOML too.
             Inputs::files(&["toml"], &[]),
         );
         def.output = OutputFormat::Taplo;
@@ -2080,7 +2121,11 @@ command = ["cargo", "run", "--", "schema"]
         assert!(inputs.matches(Utf8Path::new("a"), Utf8Path::new("a/Cargo.lock")));
         assert!(!inputs.matches(Utf8Path::new("a"), Utf8Path::new("b/src/lib.rs")));
         assert!(!inputs.matches(Utf8Path::new("."), Utf8Path::new("README.md")));
-        let workflows = Inputs::under(&[".github/workflows"], &["yml"]);
+        let workflows = Inputs::Files {
+            dirs: vec![".github/workflows".to_owned()],
+            extensions: vec!["yml".to_owned()],
+            names: Vec::new(),
+        };
         assert!(workflows.matches(
             Utf8Path::new("."),
             Utf8Path::new(".github/workflows/ci.yml")
@@ -2147,11 +2192,129 @@ command = ["cargo", "run", "--", "schema"]
                 );
             }
         }
+        // `cargo fmt --all` formats local path dependencies wherever they
+        // sit, and reads each package's edition from its manifest.
         let fmt = defs.iter().find(|d| d.check == "rust.fmt").unwrap();
-        assert!(
-            !fmt.inputs
-                .matches(scope, Utf8Path::new("shared/src/lib.rs"))
-        );
+        for outside in ["shared/src/lib.rs", "shared/Cargo.toml"] {
+            assert!(
+                fmt.inputs.matches(scope, Utf8Path::new(outside)),
+                "{outside}"
+            );
+        }
+    }
+
+    /// Every check, in a scope where one exists, and the instance built for
+    /// it.
+    fn scoped(check: &str) -> CheckDef {
+        let config = Config::parse(
+            "version = 1\n\
+             [js]\n[[js.scope]]\npath = \"web\"\n\
+             [python]\n[[python.scope]]\npath = \"tools\"\n\
+             [repo]\nactions = [\"actionlint\", \"zizmor\"]\n\
+             shell = [\"shellcheck\", \"shfmt\"]\n",
+        )
+        .unwrap();
+        build(&config)
+            .into_iter()
+            .find(|d| d.check == check)
+            .unwrap_or_else(|| panic!("{check} is planned"))
+    }
+
+    #[test]
+    fn configurable_tools_read_the_whole_repository_from_a_scope() {
+        // Biome formats YAML and Markdown, ruff checks what `include`
+        // names: no extension list is complete for either. In a scope, each
+        // still reads outside it: an `extends` or `extend` naming any path,
+        // and the sibling packages biome's project rules resolve.
+        for (check, paths) in [
+            (
+                "js.biome",
+                &[
+                    "web/.github/ci.yml",
+                    "web/README.md",
+                    "web/a.graphql",
+                    "biome.json",
+                    ".gitignore",
+                    "bun.lock",
+                    "config/biome-base.json",
+                    "packages/ui/src/index.ts",
+                ][..],
+            ),
+            (
+                "python.format",
+                &[
+                    "tools/nb.ipynb",
+                    "pyproject.toml",
+                    ".ruff.toml",
+                    "config/ruff-base.toml",
+                ][..],
+            ),
+            (
+                "python.lint",
+                &[
+                    "tools/nb.ipynb",
+                    "ruff.toml",
+                    "config/ruff-base.toml",
+                    "shared/x.py",
+                ][..],
+            ),
+        ] {
+            let def = scoped(check);
+            assert_ne!(def.scope, ".", "{check} is scoped");
+            assert_eq!(def.inputs, Inputs::Repository, "{check}");
+            for path in paths {
+                assert!(
+                    def.inputs.matches(&def.scope, Utf8Path::new(path)),
+                    "{check} reads {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_checks_read_every_yaml_file_and_shell_checks_their_rc_files() {
+        let root = Utf8Path::new(".");
+        for check in ["repo.actionlint", "repo.zizmor"] {
+            let def = scoped(check);
+            for path in [
+                ".github/workflows/ci.yml",
+                "action.yml",
+                "actions/setup/action.yaml",
+                ".github/actionlint.yaml",
+                ".github/zizmor.yml",
+            ] {
+                assert!(
+                    def.inputs.matches(root, Utf8Path::new(path)),
+                    "{check} reads {path}"
+                );
+            }
+        }
+        for (check, rc) in [
+            ("repo.shellcheck", ".shellcheckrc"),
+            ("repo.shfmt", ".editorconfig"),
+        ] {
+            let def = scoped(check);
+            assert!(
+                def.inputs.matches(root, Utf8Path::new(rc)),
+                "{check} reads {rc}"
+            );
+            assert!(
+                !def.inputs.operand(root, Utf8Path::new(rc)),
+                "{check} is not given {rc} as a script"
+            );
+            assert!(def.inputs.operand(root, Utf8Path::new("bin/x.sh")));
+        }
+    }
+
+    #[test]
+    fn operands_are_the_inputs_the_tool_works_on() {
+        let inputs = Inputs::files(&["sh"], &[".shellcheckrc"]);
+        let scope = Utf8Path::new("a");
+        assert!(inputs.operand(scope, Utf8Path::new("a/x.sh")));
+        assert!(!inputs.operand(scope, Utf8Path::new("a/.shellcheckrc")));
+        assert!(inputs.matches(scope, Utf8Path::new(".shellcheckrc")));
+        assert!(!inputs.operand(scope, Utf8Path::new(".shellcheckrc")));
+        assert!(!inputs.operand(scope, Utf8Path::new("b/x.sh")));
     }
 
     fn fmt_def(fmt: &str) -> Option<CheckDef> {
