@@ -15,15 +15,17 @@ only `ignore-paths` decides, so edit the list if `init` guessed wrong.
 or the nearest directory above it: `bun.lock` or `bun.lockb` for bun,
 `pnpm-lock.yaml` for pnpm, `package-lock.json` for npm. A scope with none
 falls back to the `packageManager` field of its `package.json`, and only then
-to `"bun"`. The key holds one value for every scope, so when scopes disagree
-`init` writes the most common choice and says so in its output and in a comment
-above the key.
+to `"bun"`. When scopes disagree, `init` writes the most common choice to
+`js.package-manager`, gives each scope that uses another its own
+`package-manager`, and says so in its output and in a comment above the key.
 
-`init` writes `js.test = "script"` only when every JS scope's `package.json`
-has a `test` script; the placeholder `npm init` writes
-(`echo "Error: no test specified" && exit 1`) counts as none. Otherwise it
-writes `"none"`, names the scopes without one in its output and in a comment
-above the key, and leaves it to you to add the script and switch it back.
+`init` writes `js.test = "script"` when any JS scope's `package.json` has a
+`test` script; the placeholder `npm init` writes
+(`echo "Error: no test specified" && exit 1`) counts as none. Each scope
+without one gets its own `test = "none"`, and when no scope has one `js.test`
+is `"none"`. Either way `init` names the scopes without one in its output and
+in a comment above the key, and leaves it to you to add the script and switch
+it back.
 
 ```toml
 version = 1
