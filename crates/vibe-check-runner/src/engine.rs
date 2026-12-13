@@ -27,10 +27,18 @@
 //!    did not provide, is an error, never the tool map's version in its
 //!    place. tsc has no tool-map entry and always runs this way, so a scope
 //!    whose install did not provide it errors naming `js.install`. The
-//!    version each tool reported is in the result and in the cache key. A baseline run of such a check runs the head's entry, with
-//!    the head's `node_modules` linked into the merge-base checkout, which
-//!    has none; no installer runs there.
-//! 7. Inputs unchanged since a cached pass → cached.
+//!    version each tool reported is in the result and in the cache key. A
+//!    baseline run of such a check runs the head's entry, with the head's
+//!    `node_modules` linked into the merge-base checkout, which has none;
+//!    no installer runs there.
+//! 7. Inputs unchanged since a cached pass → cached. A check that runs the
+//!    project's install of its tool asks the cache before looking for the
+//!    installed entry (step 6 comes after this one for it): a checkout
+//!    whose install was itself served from the cache has no
+//!    `node_modules`. Its pass is stored under that key, which names the
+//!    package but not its version, and under one that adds the version the
+//!    entry reported, and only by a run that ran the entry. Every tracked
+//!    file is among its inputs, the lockfile that pinned that version too.
 //! 8. Run `--fix` steps if asked, then the check's steps. A step that failed
 //!    because a tool could not be provisioned is an error, not a failure, and
 //!    so is a step whose tool says it ignored part of its configuration
@@ -459,6 +467,24 @@ fn project_reason(def: &CheckDef, project: &ProjectTool) -> (String, String) {
     }
 }
 
+/// `def` routed to the project's own install of its tool: its steps, fix
+/// steps and solution steps (where it has its own) run the entry at `bin`.
+fn route(def: &CheckDef, project: &ProjectTool, bin: &str) -> CheckDef {
+    let mut routed = def.clone();
+    routed.steps = project.steps(bin);
+    routed.fix = project.fix_steps(bin);
+    if !project.solution.is_empty() {
+        routed.solution_steps = project.solution_steps(bin);
+    }
+    routed
+}
+
+/// `result` naming the version each tool reported.
+fn with_tools(mut result: CheckResult, versions: &[(String, String)]) -> CheckResult {
+    result.tools = versions.iter().cloned().collect();
+    result
+}
+
 /// Why a merge-base run says nothing about which head findings are new, if
 /// it does not: it errored, or it failed without a finding read from it
 /// while the head has findings (a base that cannot build, say, because a
@@ -571,20 +597,16 @@ impl Engine {
         }
     }
 
-    /// `def` routed to the project's own install of its tool, where the
-    /// scope's `package.json` declares the package that provides it
-    /// ([`ProjectTool`]): its steps and fix steps run the installed
-    /// `node_modules/.bin` entry by its resolved path ([`installed_bin`]),
-    /// which is returned beside it, and so do its solution steps where it
-    /// has its own. A required project tool (tsc) is routed whether
-    /// declared or not. `None` where the check has no project tool or the
-    /// package is not declared, and the check runs the tool map's.
+    /// The project tool `def` runs from the project's own install
+    /// ([`ProjectTool`]): where the scope's `package.json` declares the
+    /// package that provides it, and always for a required one (tsc).
+    /// `None` where the check has no project tool or the package is not
+    /// declared, and the check runs the tool map's. Read from tracked files
+    /// alone, so it is known before the install's entry is looked for.
     ///
     /// # Errors
-    /// Where the `package.json` cannot be read ([`declares_package`]), or
-    /// it declares the package and no installed entry for it resolves: the
-    /// install was to provide it, and no other version runs instead.
-    fn project_route(&self, def: &CheckDef) -> Result<Option<(CheckDef, Utf8PathBuf)>, String> {
+    /// Where the `package.json` cannot be read ([`declares_package`]).
+    fn project_tool<'d>(&self, def: &'d CheckDef) -> Result<Option<&'d ProjectTool>, String> {
         let Some(project) = &def.project_tool else {
             return Ok(None);
         };
@@ -594,8 +616,18 @@ impl Engine {
         {
             return Ok(None);
         }
+        Ok(Some(project))
+    }
+
+    /// The installed `node_modules/.bin` entry of `project`, by its
+    /// resolved path ([`installed_bin`]).
+    ///
+    /// # Errors
+    /// Where none resolves: the install was to provide it, and no other
+    /// version runs instead.
+    fn project_bin(&self, def: &CheckDef, project: &ProjectTool) -> Result<Utf8PathBuf, String> {
         let (why, instead) = project_reason(def, project);
-        let bin = installed_bin(root, &def.scope, &project.bin)
+        installed_bin(&self.prepared.root, &def.scope, &project.bin)
             .map_err(|e| format!("{why}, but its installed entry cannot be run: {e}"))?
             .ok_or_else(|| {
                 format!(
@@ -605,14 +637,7 @@ impl Engine {
                     def.scope,
                     instance_id("js.install", &def.scope),
                 )
-            })?;
-        let mut routed = def.clone();
-        routed.steps = project.steps(bin.as_str());
-        routed.fix = project.fix_steps(bin.as_str());
-        if !project.solution.is_empty() {
-            routed.solution_steps = project.solution_steps(bin.as_str());
-        }
-        Ok(Some((routed, bin)))
+            })
     }
 
     /// The version the project's own install of a tool at `bin` reports,
@@ -1045,18 +1070,20 @@ impl Engine {
         if let Err(why) = project::find(def, &self.prepared.root) {
             return make(Outcome::Error, why);
         }
-        // After the prerequisites: the project's install is what provides
-        // its own tool.
-        let routed = match self.project_route(def) {
-            Ok(routed) => routed,
+        let project = match self.project_tool(def) {
+            Ok(project) => project,
             Err(why) => return make(Outcome::Error, why),
         };
-        let is_routed = routed.is_some();
         // The cache key hashes the planned definition: the routed one names
         // the entry by its absolute path, which moves with the checkout. The
         // route is in the key through the versions, which name the package.
         let planned_def = def;
-        let def = routed.as_ref().map_or(def, |(routed, _)| routed);
+        // Until the cache has been asked, a routed check is its steps with
+        // the entry at its unresolved path: a checkout whose install was
+        // served from the cache has no `node_modules`, and needs none to
+        // serve this check's pass from it too.
+        let shown = project.map(|project| route(def, project, &project.shown_bin()));
+        let def = shown.as_ref().unwrap_or(def);
 
         let steps_tools: Vec<&str> = if self.options.fix {
             def.tools()
@@ -1073,60 +1100,99 @@ impl Engine {
                 Err(e) => return make(Outcome::Error, e),
             }
         }
-        if let Some((_, bin)) = &routed
-            && let Some(project) = &def.project_tool
-        {
-            match self.project_version(def, project, bin).await {
-                Ok(version) => versions.push((project.package.clone(), version)),
-                Err(e) => return make(Outcome::Error, e),
-            }
-        }
         // From here on every result names the version each tool reported.
-        let tools: BTreeMap<String, String> = versions.iter().cloned().collect();
-        let make = |outcome, summary: String| {
-            let mut result = make(outcome, summary);
-            result.tools.clone_from(&tools);
-            result
+        let made = |outcome, summary: String, versions: &[(String, String)]| {
+            with_tools(make(outcome, summary), versions)
         };
 
         let inputs = self.input_files(def);
         let files = Self::operands(def, &inputs);
         if def.steps.iter().any(|s| s.args.contains(&Arg::Files)) && files.is_empty() {
-            return make(Outcome::Pass, "no matching files".to_owned());
+            return made(Outcome::Pass, "no matching files".to_owned(), &versions);
         }
 
-        let key = if self.options.fix {
-            None
-        } else {
-            let (hashed, range) = match def.inputs {
-                Inputs::Files { .. } | Inputs::Repository => (self.hash_files(&inputs), None),
-                Inputs::CommitRange => (
-                    Vec::new(),
-                    self.prepared
-                        .merge_base
-                        .clone()
-                        .zip(self.head_sha().map(str::to_owned)),
-                ),
-                Inputs::Uncacheable => (Vec::new(), None),
-            };
+        let hashed = (!self.options.fix).then(|| match def.inputs {
+            Inputs::Files { .. } | Inputs::Repository => (self.hash_files(&inputs), None),
+            Inputs::CommitRange => (
+                Vec::new(),
+                self.prepared
+                    .merge_base
+                    .clone()
+                    .zip(self.head_sha().map(str::to_owned)),
+            ),
+            Inputs::Uncacheable => (Vec::new(), None),
+        });
+        let key_for = |tool_versions: Vec<(String, String)>| {
+            let (files, range) = hashed.clone()?;
             cache::key(
                 planned_def,
                 &KeyInputs {
-                    tool_versions: versions,
-                    files: hashed,
+                    tool_versions,
+                    files,
                     range,
                     env: self.key_env.clone(),
                 },
             )
         };
-        if let Some(key) = &key
-            && self.cache.get(key).is_some()
-        {
+        let cached =
+            |key: &Option<String>| key.as_ref().is_some_and(|k| self.cache.get(k).is_some());
+        // A routed check's pass is stored under two keys: this one, which a
+        // run can compute before the install's entry exists, and the one
+        // below, which adds the version the installed entry reported. Both
+        // are stored only by a run that ran the entry on these inputs, every
+        // tracked file among them, the lockfile that pinned it included.
+        let mut keys = Vec::new();
+        if let Some(project) = project {
+            let mut unresolved = versions.clone();
+            unresolved.push((project.package.clone(), "unresolved".to_owned()));
+            let key = key_for(unresolved);
+            // The cached pass names the version its run's entry reported.
+            if let Some(stored) = key.as_ref().and_then(|k| self.cache.get(k)) {
+                let mut shown = versions.clone();
+                shown.extend(
+                    stored
+                        .tools
+                        .get(&project.package)
+                        .map(|v| (project.package.clone(), v.clone())),
+                );
+                return made(
+                    Outcome::Cached,
+                    "inputs unchanged since a cached pass".to_owned(),
+                    &shown,
+                );
+            }
+            keys.extend(key);
+        }
+
+        // Past the cache: the project's install is what provides its own
+        // tool, and the check runs the entry it installed.
+        let routed = match project {
+            Some(project) => {
+                let bin = match self.project_bin(planned_def, project) {
+                    Ok(bin) => bin,
+                    Err(why) => return made(Outcome::Error, why, &versions),
+                };
+                let routed = route(planned_def, project, bin.as_str());
+                match self.project_version(&routed, project, &bin).await {
+                    Ok(version) => versions.push((project.package.clone(), version)),
+                    Err(e) => return made(Outcome::Error, e, &versions),
+                }
+                Some(routed)
+            }
+            None => None,
+        };
+        let is_routed = routed.is_some();
+        let def = routed.as_ref().unwrap_or(def);
+        let make = |outcome, summary: String| made(outcome, summary, &versions);
+
+        let key = key_for(versions.clone());
+        if cached(&key) {
             return make(
                 Outcome::Cached,
                 "inputs unchanged since a cached pass".to_owned(),
             );
         }
+        keys.extend(key);
 
         if self.options.fix && !def.fix.is_empty() {
             let fixed = self.run_steps(def, true, &self.prepared.root, &files).await;
@@ -1152,10 +1218,10 @@ impl Engine {
             result.outcome = Outcome::Waived;
             result.waiver = Some(waiver.clone());
         }
-        if let Some(key) = key
-            && let Ok(mut pending) = self.pending.lock()
-        {
-            pending.push((key, result.clone()));
+        if let Ok(mut pending) = self.pending.lock() {
+            for key in keys {
+                pending.push((key, result.clone()));
+            }
         }
         result
     }

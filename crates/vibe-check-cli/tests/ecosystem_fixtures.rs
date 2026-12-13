@@ -433,7 +433,11 @@ fn a_tsc_the_install_did_not_provide_is_an_error_naming_the_install_not_the_one_
          did not provide it. No other tsc is run in its place: declare typescript in the \
          scope's package.json so that its install provides it"
     );
-    assert!(tsc.get("tools").is_none(), "{tsc}");
+    // bun, which would run it, was probed; no tsc ran.
+    assert_eq!(
+        tools(tsc),
+        BTreeMap::from([("bun".to_owned(), "1.0.0-stub".to_owned())])
+    );
 }
 
 /// A solution-style `tsconfig.json`, as `tsc --init` and Vite write it, over
@@ -661,6 +665,55 @@ fn an_untouched_scope_is_served_from_the_cache() {
     assert_eq!(result(&third, "js.biome@web")["outcome"], "pass");
 }
 
+#[test]
+fn a_fresh_checkout_serves_project_tools_from_the_cache_and_installs_once_the_tree_changes() {
+    let mut f = Fixture::new("js");
+    declare_biome(&mut f);
+    f.repo.write(".gitignore", "node_modules/\n");
+    f.repo.commit("chore: ignore node_modules");
+    let installs = || {
+        std::fs::read_to_string(f.stubs.dir().join("installs.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let (code, first) = f.run(&[]);
+    assert_eq!(code, 0, "{first}");
+    assert!(outcomes(&first).values().all(|o| o == "pass"), "{first}");
+    assert_eq!(installs(), 1);
+
+    // A fresh checkout with the result cache restored, as in CI: no
+    // `node_modules`, and the install is served from the cache, so it
+    // provides none. The project's tools are served from the cache too,
+    // naming the version their run's entry reported.
+    std::fs::remove_dir_all(f.repo.root().join("node_modules")).unwrap();
+    let (code, second) = f.run(&[]);
+    assert_eq!(code, 0, "{second}");
+    assert!(
+        outcomes(&second).values().all(|o| o == "cached"),
+        "{second}"
+    );
+    assert_eq!(installs(), 1);
+    assert!(!f.repo.root().join("node_modules").exists());
+    let tsc = result(&second, "js.typecheck");
+    assert_eq!(tsc["tools"]["typescript"], "Version 5.9.3", "{tsc}");
+    let biome = result(&second, "js.biome");
+    assert_eq!(biome["tools"]["@biomejs/biome"], PROJECT_BIOME, "{biome}");
+
+    // A change: the install runs, and each tool runs its installed entry.
+    let index = std::fs::read_to_string(f.repo.root().join("src/index.ts")).unwrap();
+    f.repo
+        .write("src/index.ts", format!("{index}export const one = 1;\n"));
+    let (code, third) = f.run(&[]);
+    assert_eq!(code, 0, "{third}");
+    assert!(outcomes(&third).values().all(|o| o == "pass"), "{third}");
+    assert_eq!(installs(), 2);
+    let tsc = result(&third, "js.typecheck");
+    assert_eq!(tsc["tools"]["typescript"], "Version 5.9.3", "{tsc}");
+    let biome = result(&third, "js.biome");
+    assert_eq!(biome["tools"]["@biomejs/biome"], PROJECT_BIOME, "{biome}");
+}
+
 /// `src/index.ts` with a `debugger` statement biome reports.
 const DEBUGGER_TS: &str =
     "export function add(a: number, b: number): number {\n\tdebugger;\n\treturn a + b;\n}\n";
@@ -855,7 +908,11 @@ fn a_declared_biome_the_install_did_not_provide_is_an_error_not_the_tool_maps() 
          in `.` or a directory above it: `js.install` did not provide it. The project's \
          lockfile pins its version, so the tool map's is not run in its place"
     );
-    assert!(biome.get("tools").is_none(), "{biome}");
+    // bun, which would run it, was probed; no biome ran.
+    assert_eq!(
+        tools(biome),
+        BTreeMap::from([("bun".to_owned(), "1.0.0-stub".to_owned())])
+    );
 }
 
 #[test]

@@ -235,6 +235,11 @@ directory above the scope.
   `@biomejs/biome` for your install, `biome` for the tool map's.
 - A [baseline](#baselines) run uses the same file, with the merge-base
   checkout's `node_modules` linked to the head's. Nothing is installed there.
+- The result cache is asked first, so on a fresh checkout where `js.install`
+  itself was served from the cache (and so installed nothing), an unchanged
+  repository serves this check's pass from the cache too, naming the version
+  that ran then. The lockfile that pinned that version is among the inputs,
+  so a changed one runs the install and the check again.
 
 tsc has no tool-map version: `js.typecheck` always runs the
 `node_modules/.bin/tsc` that `js.install` installed, found and run the same
