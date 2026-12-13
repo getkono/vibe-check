@@ -14,7 +14,7 @@
 //! version: versions come from the tool map compiled into vibe-check, and a
 //! repository's own `mise.toml` pin wins over it.
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use jiff::civil::Date;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -552,13 +552,8 @@ impl Config {
                 }
             }
         }
-        for (ecosystem, scopes) in [
-            ("rust", self.rust.as_ref().map(|c| &c.scope)),
-            ("js", self.js.as_ref().map(|c| &c.scope)),
-            ("python", self.python.as_ref().map(|c| &c.scope)),
-            ("go", self.go.as_ref().map(|c| &c.scope)),
-        ] {
-            for scope in scopes.into_iter().flatten() {
+        for ecosystem in Ecosystem::LANGUAGES {
+            for scope in self.scopes(ecosystem).unwrap_or_default() {
                 if scope.path.is_absolute() || scope.path.components().any(|c| c.as_str() == "..") {
                     return Err(ConfigError::Invalid(format!(
                         "{ecosystem}.scope path `{}` must be repository-relative and \
@@ -581,6 +576,42 @@ impl Config {
             Ecosystem::Go => self.go.is_some(),
             Ecosystem::Repo => true,
         }
+    }
+
+    /// The `[[<ecosystem>.scope]]` entries of a language section, in file
+    /// order; `None` when the section is absent or the ecosystem has no scopes
+    /// (`repo`). An empty list means the root.
+    #[must_use]
+    pub fn scopes(&self, ecosystem: Ecosystem) -> Option<&[Scope]> {
+        match ecosystem {
+            Ecosystem::Rust => self.rust.as_ref().map(|c| c.scope.as_slice()),
+            Ecosystem::Js => self.js.as_ref().map(|c| c.scope.as_slice()),
+            Ecosystem::Python => self.python.as_ref().map(|c| c.scope.as_slice()),
+            Ecosystem::Go => self.go.as_ref().map(|c| c.scope.as_slice()),
+            Ecosystem::Repo => None,
+        }
+    }
+
+    /// Whether a repository-relative directory lies inside one of the
+    /// ecosystem's scopes: the scope directory itself or anything below it,
+    /// compared by whole components (`svc` does not cover `svc-b`). With no
+    /// scope listed the section covers the root, and so the whole tree; with
+    /// no section it covers nothing.
+    #[must_use]
+    pub fn covers(&self, ecosystem: Ecosystem, dir: &Utf8Path) -> bool {
+        fn parts(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
+            path.components()
+                .filter(|c| !matches!(c, Utf8Component::CurDir))
+                .collect()
+        }
+        let Some(scopes) = self.scopes(ecosystem) else {
+            return false;
+        };
+        if scopes.is_empty() {
+            return true;
+        }
+        let dir = parts(dir);
+        scopes.iter().any(|s| dir.starts_with(&parts(&s.path)))
     }
 
     /// The JSON Schema of this file, pretty-printed.
@@ -686,6 +717,25 @@ until = 2027-01-15
             Config::parse("version = 1\n[[waive]]\ncheck = \"x\"\nreason = \"r\"\n").is_err(),
             "`until` is required: a waiver with no end date is a permanent hole"
         );
+    }
+
+    #[test]
+    fn scopes_cover_their_directory_and_below_only() {
+        let config =
+            Config::parse("version = 1\n[go]\n[[go.scope]]\npath = \"svc-a\"\n[rust]\n").unwrap();
+        let covers = |e: Ecosystem, dir: &str| config.covers(e, Utf8Path::new(dir));
+        assert!(covers(Ecosystem::Go, "svc-a"));
+        assert!(covers(Ecosystem::Go, "./svc-a"));
+        assert!(covers(Ecosystem::Go, "svc-a/tools"));
+        assert!(!covers(Ecosystem::Go, "svc-b"));
+        assert!(!covers(Ecosystem::Go, "svc-ab"), "whole components only");
+        assert!(!covers(Ecosystem::Go, "."));
+        assert!(covers(Ecosystem::Rust, "."), "no scope means the root");
+        assert!(
+            covers(Ecosystem::Rust, "crates/a"),
+            "the root covers the tree"
+        );
+        assert!(!covers(Ecosystem::Js, "."), "no section covers nothing");
     }
 
     #[test]
