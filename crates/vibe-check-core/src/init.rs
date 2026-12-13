@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
-use crate::config::{PackageManager, VERSION};
+use crate::config::{JsTest, PackageManager, VERSION};
 use crate::ecosystem::{Detected, Ecosystem};
 
 /// Every package manager, in the order a tie between them is broken.
@@ -67,8 +67,84 @@ pub fn js_units(detected: &Detected) -> Vec<Utf8PathBuf> {
     }
 }
 
-/// The package manager `init` writes for `[js]`, and what it has to say
-/// about how it chose.
+/// The `test` script `npm init` writes, which fails on purpose. A package
+/// carrying it has no tests.
+const NPM_PLACEHOLDER_TEST: &str = "Error: no test specified";
+
+/// Whether a `package.json`, from its text, has a `test` script that
+/// `js.test` can run. `false` when the text does not parse, has no
+/// `scripts.test` string, or that string is blank or the placeholder
+/// `npm init` writes (`echo "Error: no test specified" && exit 1`).
+///
+/// Decided per package, so a caller can choose `js.test` for each scope.
+#[must_use]
+pub fn has_test_script(package_json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(package_json) else {
+        return false;
+    };
+    value
+        .get("scripts")
+        .and_then(|s| s.get("test"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|script| !script.trim().is_empty() && !script.contains(NPM_PLACEHOLDER_TEST))
+}
+
+/// The `js.test` value `init` writes, and why when it is not the default.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct JsTestChoice {
+    /// The value written to `js.test`.
+    pub test: JsTest,
+    /// Why `test` is `"none"`, written as a comment above the key and
+    /// printed by `init`. `None` when every unit has a test script.
+    pub note: Option<String>,
+}
+
+/// Choose `js.test` for the JS units `init` configures (see [`js_units`]),
+/// with `package_json` the text of each unit's manifest keyed by unit
+/// directory. A unit with no entry there counts as having no test script.
+///
+/// `js.test` is one value for every scope, and `"script"` runs `<pm> run
+/// test` in each, which fails where there is no `test` script. So it is
+/// `"script"` only when every unit has one (see [`has_test_script`]), and
+/// otherwise `"none"`, with a note naming the units without one.
+#[must_use]
+pub fn choose_js_test(
+    units: &[Utf8PathBuf],
+    package_json: &BTreeMap<Utf8PathBuf, String>,
+) -> JsTestChoice {
+    let missing: Vec<String> = units
+        .iter()
+        .filter(|unit| {
+            !package_json
+                .get(*unit)
+                .is_some_and(|text| has_test_script(text))
+        })
+        .map(|unit| manifest(unit))
+        .collect();
+    if missing.is_empty() {
+        return JsTestChoice::default();
+    }
+    let with = units.len() - missing.len();
+    let mut note = format!(
+        "js.test is \"none\" because {} has no `test` script (the `npm init` placeholder \
+         counts as none)",
+        missing.join(", ")
+    );
+    if with > 0 {
+        let _ = write!(
+            note,
+            "; the key is one value for every scope, so the {with} that have one do not run \
+             theirs either"
+        );
+    }
+    note.push_str(". Add a `test` script and set test = \"script\" to run it");
+    JsTestChoice {
+        test: JsTest::None,
+        note: Some(note),
+    }
+}
+
+/// What `init` writes for `[js]`, and what it has to say about how it chose.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct JsChoice {
     /// The value written to `js.package-manager`.
@@ -76,6 +152,9 @@ pub struct JsChoice {
     /// Notes for the user: scopes that disagree, or several lockfiles in one
     /// directory. Empty when the evidence was unambiguous.
     pub notes: Vec<String>,
+    /// The value written to `js.test`. [`choose_js_package_manager`] leaves
+    /// it at the default; `init` sets it from [`choose_js_test`].
+    pub test: JsTestChoice,
 }
 
 /// `dir` and each directory above it, innermost first, ending at `.`.
@@ -200,6 +279,7 @@ pub fn choose_js_package_manager<'a>(
     JsChoice {
         package_manager,
         notes,
+        test: JsTestChoice::default(),
     }
 }
 
@@ -275,8 +355,9 @@ pub fn cargo_workspace_excludes(manifest: &str) -> Vec<Utf8PathBuf> {
 /// `fixtures` (see [`crate::ecosystem::fixture_paths`]) in `ignore-paths`.
 /// `detected` is expected to have been detected with `fixtures` ignored, so
 /// that no fixture is also scoped. `js` is the package manager chosen by
-/// [`choose_js_package_manager`]; its notes are written as comments above the
-/// key.
+/// [`choose_js_package_manager`], whose notes are written as comments above
+/// that key, and the test choice from [`choose_js_test`], whose note is
+/// written as a comment above `test`.
 #[must_use]
 pub fn config_for(detected: &Detected, fixtures: &BTreeSet<Utf8PathBuf>, js: &JsChoice) -> String {
     let mut out = format!(
@@ -311,9 +392,21 @@ pub fn config_for(detected: &Detected, fixtures: &BTreeSet<Utf8PathBuf>, js: &Js
         }
         let _ = write!(
             out,
-            "package-manager = \"{}\"\ncheck = \"biome\"\ntypecheck = \"tsc\"\n\
-             test = \"script\"\n",
+            "package-manager = \"{}\"\ncheck = \"biome\"\ntypecheck = \"tsc\"\n",
             package_manager_name(js.package_manager)
+        );
+        if let Some(note) = &js.test.note {
+            for line in note.lines() {
+                let _ = writeln!(out, "# note: {line}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "test = \"{}\"",
+            match js.test.test {
+                JsTest::Script => "script",
+                JsTest::None => "none",
+            }
         );
         scopes(&mut out, "js", detected, Ecosystem::Js);
     }
@@ -558,7 +651,7 @@ mod tests {
                 root,
                 JsChoice {
                     package_manager: pm,
-                    notes: vec![]
+                    ..JsChoice::default()
                 },
                 "{lockfile}"
             );
@@ -677,6 +770,84 @@ mod tests {
             field.notes
         );
         assert_eq!(choice(&files, &[]).package_manager, PackageManager::Bun);
+    }
+
+    #[test]
+    fn only_a_real_test_script_counts() {
+        for text in [
+            r#"{"scripts": {"test": "vitest run"}}"#,
+            r#"{"scripts": {"test": "bun test"}}"#,
+        ] {
+            assert!(has_test_script(text), "{text}");
+        }
+        for text in [
+            "{}",
+            "not json",
+            r#"{"scripts": {}}"#,
+            r#"{"scripts": {"build": "tsc"}}"#,
+            r#"{"scripts": {"test": ""}}"#,
+            r#"{"scripts": {"test": "  "}}"#,
+            r#"{"scripts": {"test": 3}}"#,
+            r#"{"scripts": {"test": "echo \"Error: no test specified\" && exit 1"}}"#,
+        ] {
+            assert!(!has_test_script(text), "{text}");
+        }
+    }
+
+    /// The test choice for units whose manifests are `package_json`.
+    fn test_choice(package_json: &[(&str, &str)]) -> JsTestChoice {
+        let manifests: BTreeMap<Utf8PathBuf, String> = package_json
+            .iter()
+            .map(|(dir, text)| (Utf8PathBuf::from(*dir), (*text).to_owned()))
+            .collect();
+        let units: Vec<Utf8PathBuf> = manifests.keys().cloned().collect();
+        choose_js_test(&units, &manifests)
+    }
+
+    #[test]
+    fn js_test_is_script_only_when_every_unit_has_a_test_script() {
+        let script = r#"{"scripts": {"test": "vitest run"}}"#;
+        assert_eq!(
+            test_choice(&[("web", script), ("app", script)]),
+            JsTestChoice::default()
+        );
+
+        let root = test_choice(&[(".", "{}")]);
+        assert_eq!(root.test, JsTest::None);
+        let note = root.note.unwrap();
+        assert!(note.contains("package.json has no `test` script"), "{note}");
+        assert!(!note.contains("one value for every scope"), "{note}");
+
+        let mixed = test_choice(&[("web", script), ("app", r#"{"scripts": {}}"#)]);
+        assert_eq!(mixed.test, JsTest::None);
+        let note = mixed.note.unwrap();
+        assert!(note.contains("app/package.json has no"), "{note}");
+        assert!(!note.contains("web/package.json"), "{note}");
+        assert!(note.contains("the 1 that have one"), "{note}");
+
+        let unread = choose_js_test(&[Utf8PathBuf::from("web")], &BTreeMap::new());
+        assert_eq!(unread.test, JsTest::None, "a unit with no manifest text");
+    }
+
+    #[test]
+    fn a_none_test_choice_is_written_with_its_reason() {
+        let found = detected(&["package.json"]);
+        let js = JsChoice {
+            test: test_choice(&[(".", "{}")]),
+            ..JsChoice::default()
+        };
+        let text = config_for(&found, &BTreeSet::new(), &js);
+        assert!(
+            text.contains("# note: js.test is \"none\" because package.json has no `test` script"),
+            "{text}"
+        );
+        assert!(text.contains("\ntest = \"none\"\n"), "{text}");
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.js.unwrap().test, JsTest::None);
+
+        let script = config_for(&found, &BTreeSet::new(), &JsChoice::default());
+        assert!(script.contains("\ntest = \"script\"\n"), "{script}");
+        assert!(!script.contains("# note"), "{script}");
     }
 
     #[test]
