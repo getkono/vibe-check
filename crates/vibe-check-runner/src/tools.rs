@@ -459,14 +459,10 @@ pub fn resolve_fallback(
     for dir in &chain {
         for path in mise_config_files(dir, envs, files)? {
             let Some(text) = read(&path)? else { continue };
-            let keys = if path.file_name() == Some(".tool-versions") {
-                tool_versions_keys(&path, &text)?
-            } else {
-                repo_mise_pins(&[(path.clone(), text)])?
-                    .into_values()
-                    .collect()
-            };
-            if let Some(key) = keys.into_iter().find(|k| names_tool(k)) {
+            if let Some(key) = mise_file_keys(&path, &text)?
+                .into_iter()
+                .find(|k| names_tool(k))
+            {
                 return Ok(FallbackPin::Mise(key));
             }
         }
@@ -859,38 +855,84 @@ fn is_mise_tool_key(key: &str) -> bool {
     }
 }
 
-/// The tools the repository's own mise configuration pins: each tool's name
-/// to the `[tools]` key it is pinned under, the first file's key winning.
+/// The tool keys one mise configuration file pins: a `.tool-versions`
+/// file's tool names ([`tool_versions_keys`]), or a TOML file's `[tools]`
+/// keys.
 ///
 /// # Errors
-/// A message naming the file, for a file that is not valid TOML, or for a
-/// `[tools]` key that is not a mise tool spec (`NAME` or `BACKEND:NAME`, not
-/// starting with `-`). Neither is ever skipped: skipping would leave the
-/// file's tools unpinned and change what a check runs.
+/// As [`repo_mise_pins`].
+fn mise_file_keys(path: &Utf8Path, text: &str) -> Result<Vec<String>, String> {
+    if path.file_name() == Some(".tool-versions") {
+        return tool_versions_keys(path, text);
+    }
+    let doc = toml::from_str::<toml::Table>(text).map_err(|e| {
+        format!(
+            "{path}: not valid TOML, so the tools it pins cannot be read: {}",
+            e.message()
+        )
+    })?;
+    let mut keys = Vec::new();
+    if let Some(toml::Value::Table(tools)) = doc.get("tools") {
+        for key in tools.keys() {
+            if !is_mise_tool_key(key) {
+                return Err(format!(
+                    "{path}: [tools] key {key:?} is not a mise tool spec \
+                     (NAME or BACKEND:NAME, not starting with `-`); vibe-check \
+                     will not pass it to `mise exec`"
+                ));
+            }
+            keys.push(key.clone());
+        }
+    }
+    Ok(keys)
+}
+
+/// The tools the repository's own mise configuration pins: each tool's name
+/// to the key it is pinned under, the first file's key winning, so `files`
+/// lists the file of highest precedence first. A file named
+/// `.tool-versions` is read as one; any other as TOML.
+///
+/// # Errors
+/// A message naming the file, for a TOML file that is not valid TOML, or for
+/// a `[tools]` key or `.tool-versions` tool that is not a mise tool spec
+/// (`NAME` or `BACKEND:NAME`, not starting with `-`). Neither is ever
+/// skipped: skipping would leave the file's tools unpinned and change what a
+/// check runs.
 pub fn repo_mise_pins(files: &[(Utf8PathBuf, String)]) -> Result<BTreeMap<String, String>, String> {
     let mut pins = BTreeMap::new();
     for (path, text) in files {
-        let doc = toml::from_str::<toml::Table>(text).map_err(|e| {
-            format!(
-                "{path}: not valid TOML, so the tools it pins cannot be read: {}",
-                e.message()
-            )
-        })?;
-        if let Some(toml::Value::Table(tools)) = doc.get("tools") {
-            for key in tools.keys() {
-                if !is_mise_tool_key(key) {
-                    return Err(format!(
-                        "{path}: [tools] key {key:?} is not a mise tool spec \
-                         (NAME or BACKEND:NAME, not starting with `-`); vibe-check \
-                         will not pass it to `mise exec`"
-                    ));
-                }
-                pins.entry(mise_key_name(key).to_owned())
-                    .or_insert_with(|| key.clone());
-            }
+        for key in mise_file_keys(path, text)? {
+            pins.entry(mise_key_name(&key).to_owned()).or_insert(key);
         }
     }
     Ok(pins)
+}
+
+/// The tools the repository root's own mise configuration pins
+/// ([`repo_mise_pins`]), for check tools and toolchains: every file mise
+/// reads at the root under the mise environments `envs`
+/// ([`mise_config_files`]), so each tool's key is the one from the file mise
+/// itself takes the version from. Files are read through `files`, whose
+/// [`RepoFiles`] bounds each file's size and a directory's entries and
+/// refuses a link out of the repository.
+///
+/// # Errors
+/// A message naming the file or directory, where one cannot be read or
+/// listed, or a file cannot be parsed ([`repo_mise_pins`]), or a message
+/// naming a mise environment that holds a path separator, `..` or a glob
+/// character. None is skipped: the tool map's version would run in place of
+/// the one the repository pins.
+pub fn root_mise_pins(
+    envs: &[String],
+    files: &dyn PinFiles,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut read = Vec::new();
+    for path in mise_config_files(Utf8Path::new(""), envs, files)? {
+        if let Some(text) = files.read(&path)? {
+            read.push((path, text));
+        }
+    }
+    repo_mise_pins(&read)
 }
 
 /// `MISE_CEILING_PATHS` for a command run in the checkout rooted at `tree`
@@ -1023,16 +1065,19 @@ impl Provisioner {
         &self.map
     }
 
-    /// The `[tools]` key the repository pins `id` under, if it does.
+    /// The `[tools]` key the repository pins `id` under, if it does. The
+    /// aliases are the names mise resolves to the same tool, including the
+    /// asdf plugin names (`nodejs`, `golang`) a `.tool-versions` file uses.
     fn repo_key(&self, id: &str, def: &ToolDef) -> Option<&str> {
-        let alias = match id {
-            "cargo" | "cargo-nightly" => Some("rust"),
-            "npm" => Some("node"),
-            _ => None,
+        let aliases: &[&str] = match id {
+            "cargo" | "cargo-nightly" => &["rust"],
+            "npm" => &["node", "nodejs"],
+            "go" => &["golang"],
+            _ => &[],
         };
-        [Some(id), Some(def.bin.as_str()), alias]
+        [id, def.bin.as_str()]
             .into_iter()
-            .flatten()
+            .chain(aliases.iter().copied())
             .find_map(|name| self.repo_pins.get(name))
             .map(String::as_str)
     }
@@ -2307,6 +2352,111 @@ mod tests {
         assert!(err.contains("conf.d: cannot be listed"), "{err}");
     }
 
+    /// The key [`root_mise_pins`] names for `tool`, reading `entries` under
+    /// `envs`.
+    fn root_pin(tool: &str, envs: &[&str], entries: &[(&str, &str)]) -> Option<String> {
+        let envs: Vec<String> = envs.iter().map(|e| (*e).to_owned()).collect();
+        root_mise_pins(&envs, &files(entries))
+            .unwrap()
+            .get(tool)
+            .cloned()
+    }
+
+    #[test]
+    fn every_mise_configuration_file_at_the_root_pins_a_check_tool() {
+        let env_files = mise_env_config_files("dev", false)
+            .into_iter()
+            .chain(mise_env_config_files("dev", true));
+        let patterns = MISE_CONFIG_FILES
+            .iter()
+            .chain(MISE_LOCAL_CONFIG_FILES)
+            .map(|p| (*p).to_owned())
+            .chain(env_files);
+        for pattern in patterns {
+            let file = concrete(&pattern);
+            let text = if file == ".tool-versions" {
+                "# pins\nrust 1.90.0\naqua:EmbarkStudios/cargo-deny 0.22.3 # comment\n"
+            } else {
+                "[tools]\nrust = \"1.90.0\"\n\"aqua:EmbarkStudios/cargo-deny\" = \"0.22.3\"\n"
+            };
+            assert_eq!(
+                root_pin("cargo-deny", &["dev"], &[(&file, text)]).as_deref(),
+                Some("aqua:EmbarkStudios/cargo-deny"),
+                "{file}"
+            );
+            assert_eq!(
+                root_pin("rust", &["dev"], &[(&file, text)]).as_deref(),
+                Some("rust"),
+                "{file}"
+            );
+            assert_eq!(
+                root_pin("cargo-deny", &["dev"], &[(&format!("web/{file}"), text)]),
+                None,
+                "web/{file} is a scope's, not the root's"
+            );
+        }
+        assert_eq!(
+            root_pin(
+                "cargo-deny",
+                &[],
+                &[("mise.dev.toml", "[tools]\ncargo-deny = \"1\"\n")]
+            ),
+            None,
+            "an environment not selected pins nothing"
+        );
+    }
+
+    #[test]
+    fn the_root_file_of_highest_precedence_names_a_check_tool_key() {
+        let key = |p: &str| format!("aqua:{}/cargo-deny", p.replace('/', "_"));
+        let entries: Vec<(String, String)> = [
+            ".tool-versions",
+            ".config/mise/conf.d/a.toml",
+            ".config/mise/config.toml",
+            "mise.toml",
+            ".mise.toml",
+            "mise.dev.toml",
+            "mise.local.toml",
+            "mise.dev.local.toml",
+        ]
+        .iter()
+        .map(|p| {
+            let text = if p.ends_with(".tool-versions") {
+                format!("{} 1\n", key(p))
+            } else {
+                format!("[tools]\n\"{}\" = \"1\"\n", key(p))
+            };
+            ((*p).to_owned(), text)
+        })
+        .collect();
+        for top in 0..entries.len() {
+            let present: Vec<(&str, &str)> = entries[..=top]
+                .iter()
+                .map(|(p, t)| (p.as_str(), t.as_str()))
+                .collect();
+            assert_eq!(
+                root_pin("cargo-deny", &["dev"], &present),
+                Some(key(&entries[top].0)),
+                "{:?}",
+                &entries[..=top]
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_pin_that_cannot_be_read_is_an_error_naming_its_file() {
+        for (path, text) in [
+            (".config/mise/config.toml", "[tools\n"),
+            (".tool-versions", "-Cevil 1\n"),
+            ("mise.local.toml", "[tools]\n\"-Cevil\" = \"1\"\n"),
+        ] {
+            let err = root_mise_pins(&[], &files(&[(path, text)])).unwrap_err();
+            assert!(err.starts_with(&format!("{path}: ")), "{path}: {err}");
+        }
+        let err = root_mise_pins(&["../x".to_owned()], &files(&[])).unwrap_err();
+        assert!(err.contains("\"../x\""), "{err}");
+    }
+
     #[test]
     fn a_repository_directory_lists_its_files_and_folders_in_name_order() {
         let repo = tempfile::tempdir().unwrap();
@@ -2652,6 +2802,24 @@ mod tests {
                 &["exec", "rust", "--", "cargo", "+nightly"].map(str::to_owned)[..]
             )
         );
+    }
+
+    #[test]
+    fn asdf_plugin_names_in_tool_versions_pin_go_and_node() {
+        let pins = repo_mise_pins(&[(
+            ".tool-versions".into(),
+            "golang 1.21.0\nnodejs 18\n".to_owned(),
+        )])
+        .unwrap();
+        let p = provisioner(Provision::Mise, pins);
+        for (tool, key, program) in [("go", "golang", "go"), ("npm", "nodejs", "npm")] {
+            let (run, args) = p.command(root(), Some(tool), program, &[]);
+            assert_eq!(
+                (run.as_str(), &args[..]),
+                ("mise", &["exec", key, "--", program].map(str::to_owned)[..]),
+                "{tool}"
+            );
+        }
     }
 
     #[test]

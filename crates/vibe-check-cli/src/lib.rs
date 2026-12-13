@@ -142,20 +142,13 @@ fn provisioner(
             }
         }
     };
-    let mut mise_files: Vec<(Utf8PathBuf, String)> = Vec::new();
-    for name in ["mise.toml", ".mise.toml"] {
-        let path = prepared.root.join(name);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => mise_files.push((path, text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(Failure::Usage(format!(
-                    "{path}: cannot be read, so the tools it pins are unknown: {e}"
-                )));
-            }
-        }
-    }
-    let pins = tools::repo_mise_pins(&mise_files).map_err(Failure::Usage)?;
+    let envs = tools::mise_environments(&|key| env.get(key).cloned());
+    let files = tools::RepoFiles {
+        root: &prepared.root,
+    };
+    // Read under `--tools path` too, so a pin file that cannot be read is
+    // refused the same way whatever provides the tools.
+    let pins = tools::root_mise_pins(&envs, &files).map_err(Failure::Usage)?;
     let uses = prepared.planned.iter().flat_map(|planned| {
         planned
             .def
@@ -163,16 +156,9 @@ fn provisioner(
             .into_iter()
             .map(|tool| (planned.def.scope.clone(), tool.to_owned()))
     });
-    let envs = tools::mise_environments(&|key| env.get(key).cloned());
     Ok(Provisioner::new(mode, map, pins, &prepared.root)
         .map_err(Failure::Usage)?
-        .resolve_fallbacks(
-            uses,
-            &envs,
-            &tools::RepoFiles {
-                root: &prepared.root,
-            },
-        ))
+        .resolve_fallbacks(uses, &envs, &files))
 }
 
 fn default_jobs() -> usize {
@@ -401,8 +387,11 @@ fn render_tools(format: ToolsFormat) -> Result<String, Failure> {
             out.push_str("\n## Tools\n\n");
             out.push_str(
                 "Check tools are provisioned through mise at the version below, unless the \
-                 repository's own `mise.toml` pins the same tool. Toolchains come from their \
-                 native installer, driven by the repository's pin files. Fallback toolchains \
+                 repository's own mise configuration at its root (`mise.toml`, \
+                 `.tool-versions` or any other file mise reads there; see \
+                 [configuration](configuration.md#rules)) pins the same tool. Toolchains \
+                 come from their native installer, driven by the repository's pin files. \
+                 Fallback toolchains \
                  run through mise at the version the repository pins for the scope (its mise \
                  configuration, `packageManager` field or `.bun-version`; see \
                  [configuration](configuration.md#package-manager-versions)), and otherwise \

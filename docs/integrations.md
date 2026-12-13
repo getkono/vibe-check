@@ -7,7 +7,7 @@ embedded tool map and the check catalogue.
 
 ## Tools
 
-Check tools are provisioned through mise at the version below, unless the repository's own `mise.toml` pins the same tool. Toolchains come from their native installer, driven by the repository's pin files. Fallback toolchains run through mise at the version the repository pins for the scope (its mise configuration, `packageManager` field or `.bun-version`; see [configuration](configuration.md#package-manager-versions)), and otherwise at the version below.
+Check tools are provisioned through mise at the version below, unless the repository's own mise configuration at its root (`mise.toml`, `.tool-versions` or any other file mise reads there; see [configuration](configuration.md#rules)) pins the same tool. Toolchains come from their native installer, driven by the repository's pin files. Fallback toolchains run through mise at the version the repository pins for the scope (its mise configuration, `packageManager` field or `.bun-version`; see [configuration](configuration.md#package-manager-versions)), and otherwise at the version below.
 
 | Tool | Kind | Source | Version | Used by |
 |---|---|---|---|---|

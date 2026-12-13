@@ -1,6 +1,7 @@
 //! A JS package manager the repository pins runs at that version in each
 //! scope, through mise, and a pin that cannot be read is an error naming its
-//! file, never a run of another version.
+//! file, never a run of another version. So does a check tool or toolchain
+//! the root's mise configuration pins.
 //!
 //! The `mise` stub logs each `mise exec` with the directory it ran in, then
 //! runs the command; the `bun` stub reports a version and succeeds.
@@ -192,4 +193,69 @@ fn every_mise_configuration_file_on_disk_names_the_pin() {
         "core:bun@1.4.5",
         "an environment not selected pins nothing"
     );
+}
+
+/// A check tool or toolchain pinned in any mise configuration file at the
+/// root, `.tool-versions` included, read from the checkout on disk, names
+/// the key mise is told to provide in place of the tool map's pin; one that
+/// cannot be read is an error naming it.
+#[test]
+fn every_mise_configuration_file_at_the_root_pins_a_check_tool() {
+    let repo = TestRepo::init();
+    repo.write(
+        ".config/mise/config.toml",
+        "[tools]\n\"aqua:EmbarkStudios/cargo-deny\" = \"0.20.0\"\n",
+    );
+    repo.write(".tool-versions", "shellcheck 0.11.0\nrust 1.90.0\n");
+    repo.write("mise.toml", "[tools]\nrust = \"1.89.0\"\n");
+    repo.write(".mise.toml", "[tools]\n\"core:rust\" = \"1.91.0\"\n");
+    let root = repo.root().to_owned();
+    let pins = tools::root_mise_pins(&[], &tools::RepoFiles { root: &root }).unwrap();
+    let p = Provisioner::new(Provision::Mise, ToolMap::builtin().unwrap(), pins, &root).unwrap();
+    let spec = |tool: &str, program: &str| {
+        p.command(Utf8Path::new("."), Some(tool), program, &[])
+            .1
+            .get(1)
+            .cloned()
+    };
+    assert_eq!(
+        spec("cargo-deny", "cargo").as_deref(),
+        Some("aqua:EmbarkStudios/cargo-deny")
+    );
+    assert_eq!(
+        spec("shellcheck", "shellcheck").as_deref(),
+        Some("shellcheck")
+    );
+    assert_eq!(
+        spec("cargo", "cargo").as_deref(),
+        Some("core:rust"),
+        ".mise.toml outranks mise.toml and .tool-versions"
+    );
+    assert_eq!(
+        spec("actionlint", "actionlint").as_deref(),
+        Some("aqua:rhysd/actionlint@1.7.12"),
+        "a tool the repository does not pin runs at the tool map's version"
+    );
+
+    repo.write(".config/mise/conf.d/ci.toml", "[tools\n");
+    let err = tools::root_mise_pins(&[], &tools::RepoFiles { root: &root }).unwrap_err();
+    assert!(
+        err.starts_with(".config/mise/conf.d/ci.toml: "),
+        "an unparsable pin file is an error, not the tool map's version: {err}"
+    );
+}
+
+/// A root pin file that a symbolic link resolves outside the repository is
+/// an error, never read.
+#[test]
+fn a_root_pin_file_linked_outside_the_repository_is_refused() {
+    let repo = TestRepo::init();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("tool-versions");
+    std::fs::write(&target, "shellcheck 0.11.0\n").unwrap();
+    let root = repo.root().to_owned();
+    std::os::unix::fs::symlink(&target, root.join(".tool-versions")).unwrap();
+    let err = tools::root_mise_pins(&[], &tools::RepoFiles { root: &root }).unwrap_err();
+    assert!(err.starts_with(".tool-versions: "), "{err}");
+    assert!(err.contains("outside the repository root"), "{err}");
 }
