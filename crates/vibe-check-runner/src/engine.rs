@@ -8,11 +8,11 @@
 //! 4. A tool is unavailable → error, with how to install it.
 //! 5. Inputs unchanged since a cached pass → cached.
 //! 6. Run `--fix` steps if asked, then the check's steps.
-//! 7. A failure with baseline on → re-run on the merge base; findings that
-//!    exist there (as many copies as there) are pre-existing, and if all are,
-//!    the result is too — unless either output was truncated or the base did
-//!    not fail at the same step with the same exit code, which keeps it
-//!    blocking.
+//! 7. A failure with baseline on → re-run on the merge base, over only the
+//!    input files the merge base has; findings that exist there (as many
+//!    copies as there) are pre-existing, and if all are, the result is too —
+//!    unless either output was truncated or the base did not fail at the same
+//!    step with the same exit code, which keeps it blocking.
 //! 8. A blocking result with a live waiver → waived.
 //!
 //! Checks run concurrently up to `jobs`, except that checks sharing an
@@ -21,7 +21,7 @@
 //! others, and a check waits for its prerequisites. Results are sorted by id, so completion order
 //! never reaches the report.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -423,7 +423,34 @@ impl Engine {
                 return;
             }
         };
-        let files: Vec<Utf8PathBuf> = self.input_files(def);
+        // The head's input list names files the pull request added; passed to
+        // the base run they are missing there, so the tool fails differently
+        // and the two runs can never compare. Keep only files the merge base has.
+        let listed = {
+            let tree = tree.clone();
+            tokio::task::spawn_blocking(move || git::tracked_files(&tree))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|listed| listed.map_err(|e| e.to_string()))
+        };
+        let at_base: BTreeSet<Utf8PathBuf> = match listed {
+            Ok(files) => files.into_iter().collect(),
+            Err(e) => {
+                result.summary = format!("{}; baseline unavailable: {e}", result.summary);
+                return;
+            }
+        };
+        let files: Vec<Utf8PathBuf> = self
+            .input_files(def)
+            .into_iter()
+            .filter(|f| at_base.contains(f))
+            .collect();
+        if files.is_empty() && def.steps.iter().any(|s| s.args.contains(&Arg::Files)) {
+            // None of the files it reads exist on the merge base, so no finding
+            // can already be there: every one is new.
+            result.apply_baseline(&BTreeMap::new(), None);
+            return;
+        }
         let base = self.run_steps(def, &def.steps, &tree, &files).await;
         match base.outcome {
             Outcome::Error => {
