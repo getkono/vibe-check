@@ -1,11 +1,9 @@
-# Pinned, not floating. The toolchain is an input to every verdict vibe-check
-# produces: a compiler change can change whether code builds, what clippy finds,
-# and what Miri reports. Recording an exact version is what lets a bundle be
-# replayed and lets a mismatch be *explained* rather than mysterious.
-#
-# This file is also a gate path — or will be. #46 enumerates it among the
-# shipped gate paths and adjudicates a pull request that edits it against the
-# merge-base policy, forcing the verdict to human review. Nothing does that yet.
+# Floating, not pinned. Contributors and CI build on the current stable
+# release, so a new compiler's lints and fixes arrive when Rust ships them
+# rather than when someone remembers to bump a pin. The other end of the range
+# is still held: `rust-version` in Cargo.toml is the floor, and the `msrv` job
+# in `.github/workflows/ci.yml` builds the workspace at exactly that floor on
+# every run, so a change that reaches past it fails there.
 [toolchain]
-channel = "1.97.1"
+channel = "stable"
 components = ["rustfmt", "clippy", "rust-analyzer"]

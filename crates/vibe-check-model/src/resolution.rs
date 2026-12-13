@@ -675,7 +675,8 @@ impl CapabilityResolution {
     ///
     /// - **`clippy.toml`**, which bans the types `std::time::SystemTime` and
     ///   `std::time::Instant` and the methods `jiff::Timestamp::now`,
-    ///   `jiff::Zoned::now` and `jiff::tz::TimeZone::system`/`try_system`
+    ///   `jiff::ZonedDateTime::now` and
+    ///   `jiff::tz::TimeZone::system`/`try_system`/`try_system_with_tz_env`
     ///   workspace-wide. Escaping one is an `#[allow]` with a comment, which
     ///   is visible in review.
     /// - **`vibe-check-host`'s `clock` module**, the single sanctioned
@@ -974,7 +975,7 @@ mod tests {
     /// one is a time of day that straddles a zone boundary.
     fn decision_at(year: i16, month: i8, day: i8) -> DecisionTime {
         let at: Timestamp = Date::constant(year, month, day)
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .expect("a valid civil date at midnight UTC")
             .timestamp();
         DecisionTime::from_committer_date(at)

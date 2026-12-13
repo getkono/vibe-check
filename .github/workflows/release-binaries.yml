@@ -61,7 +61,7 @@ jobs:
       # the common case, so this step is allowed to fail.
       - name: Fetch what Release-plz recorded
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dispatch
           path: release-dispatch
@@ -129,7 +129,7 @@ jobs:
           - {os: windows-latest, target: x86_64-pc-windows-msvc, use_cross: false}
     steps:
       - name: Checkout the released tag
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # NOT the default. `workflow_run` runs on the default branch, so
           # without this the release would ship master's HEAD under the tag's
@@ -137,18 +137,17 @@ jobs:
           ref: ${{ needs.resolve.outputs.tag }}
           persist-credentials: false
 
-      # `dtolnay/rust-toolchain@stable`, which the other binary-shipping repos
-      # in this org use, would install a different compiler than every other job
-      # here. rust-toolchain.toml states why that is not a matter of taste: the
-      # toolchain is an input to every verdict.
-      - name: Install the pinned toolchain
+      # `rustup show` materializes rust-toolchain.toml, so the release builds
+      # with the same channel and components as every other job here rather
+      # than whatever a separate toolchain action would choose.
+      - name: Install the toolchain
         shell: bash
         run: |
           set -euo pipefail
           rustup show
           rustup target add "${{ matrix.target }}"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Distinct from ci.yml's `quality`, which holds debug and test
           # artifacts for the host triple only.
@@ -156,7 +155,7 @@ jobs:
 
       - name: Install cross
         if: matrix.use_cross
-        uses: taiki-e/install-action@cross
+        uses: taiki-e/install-action@5c92de939df798feecd7a4d96d905a55e5a9b29a # cross
 
       - name: Build
         shell: bash
@@ -202,7 +201,7 @@ jobs:
           ls -l "${stage}.tar.gz"
 
       - name: Upload the archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vibe-check-${{ matrix.target }}
           path: vibe-check-${{ needs.resolve.outputs.version }}-${{ matrix.target }}.tar.gz
@@ -219,7 +218,7 @@ jobs:
       # and runs nothing built from it.
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
           path: assets
@@ -254,7 +253,7 @@ jobs:
           gh release upload "$TAG" assets/vibe-check-*.tar.gz assets/SHA256SUMS --clobber
 
       - name: Hand the digests to the promotion job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sha256sums
           path: assets/SHA256SUMS
@@ -270,7 +269,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout master
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: master
           # Needed to read the previous alias's lock file for the
@@ -281,7 +280,7 @@ jobs:
           # never checks out the released tag and never runs anything built
           # from it.
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sha256sums
           path: incoming

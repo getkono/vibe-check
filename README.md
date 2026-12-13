@@ -165,7 +165,7 @@ your trouble is a program that exits `1`.
 
 ## Building it
 
-The toolchain is pinned in `rust-toolchain.toml`; `rustup` will fetch it.
+`rust-toolchain.toml` selects current stable; `rustup` will fetch it.
 
 ```console
 $ git clone https://github.com/getkono/vibe-check
