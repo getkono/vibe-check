@@ -22,21 +22,24 @@ use vibe_check_testkit::{TestRepo, ToolStubs};
 /// unless in build mode (`-b`), which checks every referenced project.
 /// `bun install` installs only biome, as `node_modules/.bin/biome` (the
 /// `project-biome` stub), and only where `package.json` declares
-/// `@biomejs/biome` and no `biome-not-installed` marker is in the scope;
-/// `bun x --no-install biome` runs that install, and fails as bun does
-/// where there is none.
+/// `@biomejs/biome` and no `biome-not-installed` marker is in the scope.
+/// Each install appends the directory it ran in to `installs.log` beside
+/// the stub. `bun --no-install FILE ARGS` runs FILE, as bun runs a
+/// `node_modules/.bin` script; `bun x --no-install biome`, which a run must
+/// never use, would fall back to the `biome` on `PATH`, as bun does.
 const BUN: &str = r#"case "$1" in
   --version) echo "1.0.0-stub" ;;
   install)
+    pwd >> "$(dirname "$0")/installs.log"
     if grep -q '"@biomejs/biome"' package.json && [ ! -e biome-not-installed ]; then
       mkdir -p node_modules/.bin && cp "$(command -v project-biome)" node_modules/.bin/biome
     fi
     exit 0 ;;
+  --no-install) shift; exec "$@" ;;
   x)
     if [ "$2" = --no-install ] && [ "$3" = biome ]; then
-      [ -x node_modules/.bin/biome ] || { echo 'error: could not determine executable to run for package biome' >&2; exit 1; }
       shift 3
-      exec node_modules/.bin/biome "$@"
+      exec biome "$@"
     fi
     dirs=src
     case " $* " in
@@ -758,6 +761,14 @@ fn biome_runs_from_the_tool_map_unless_the_package_declares_it() {
     );
 
     declare_biome(&mut f);
+    // The project's install passes, and a second run hits the cache.
+    for outcome in ["pass", "cached"] {
+        let (code, report) = f.run(&["--check", "js.biome"]);
+        assert_eq!(code, 0, "{report}");
+        let biome = result(&report, "js.biome");
+        assert_eq!(biome["outcome"], outcome, "{biome}");
+        assert_eq!(tools(biome)["@biomejs/biome"], PROJECT_BIOME);
+    }
     f.repo.write("src/index.ts", DEBUGGER_TS);
     f.repo.commit("feat: a debugger statement");
     let (code, report) = f.run(&["--no-cache"]);
@@ -789,21 +800,42 @@ fn a_declared_biome_the_install_did_not_provide_is_an_error_not_the_tool_maps() 
     declare_biome(&mut f);
     f.repo.write("biome-not-installed", "");
     f.repo.commit("test: an install that leaves biome out");
+    // The tool map's biome stub is on PATH, where a package manager's exec
+    // would find it.
+    assert!(f.stubs.dir().join("biome").is_file());
     let (code, report) = f.run(&["--no-cache"]);
     assert_eq!(code, 1, "{report}");
     assert_eq!(result(&report, "js.install")["outcome"], "pass");
     let biome = result(&report, "js.biome");
     assert_eq!(biome["outcome"], "error", "{biome}");
     let summary = biome["summary"].as_str().unwrap();
+    assert_eq!(
+        summary,
+        "`package.json` declares @biomejs/biome, but no `node_modules/.bin/biome` is installed \
+         in `.` or a directory above it: `js.install` did not provide it. The project's \
+         lockfile pins its version, so the tool map's is not run in its place"
+    );
+    assert!(biome.get("tools").is_none(), "{biome}");
+}
+
+#[test]
+fn a_declared_biome_linked_out_of_node_modules_is_an_error() {
+    let mut f = Fixture::new("js");
+    declare_biome(&mut f);
+    f.repo.write("biome-not-installed", "");
+    f.repo.commit("test: an install that leaves biome out");
+    let bin = f.repo.root().join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(f.stubs.dir().join("biome"), bin.join("biome")).unwrap();
+    let (_, report) = f.run(&["--no-cache", "--check", "js.biome"]);
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "error", "{biome}");
+    let summary = biome["summary"].as_str().unwrap();
     assert!(
         summary.starts_with(
-            "`package.json` declares @biomejs/biome, but `bun x --no-install biome --version` \
-             could not run the project's install of it (error: could not determine executable"
+            "`package.json` declares @biomejs/biome, but its installed entry cannot be run: \
+             node_modules/.bin/biome: resolves outside the repository's node_modules"
         ),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("the tool map's is not run in its place"),
         "{summary}"
     );
 }
@@ -852,4 +884,15 @@ fn a_declared_biome_finding_on_the_merge_base_is_pre_existing_through_the_heads_
     // Removing the merge-base checkout removed the link, not the head's
     // install it pointed to.
     assert!(f.repo.root().join("node_modules/.bin/biome").is_file());
+    // Only `js.install` installed, once, in the head: the merge-base run
+    // installed nothing.
+    let installs = std::fs::read_to_string(f.stubs.dir().join("installs.log")).unwrap();
+    let head = f.repo.root().canonicalize_utf8().unwrap();
+    assert_eq!(
+        installs
+            .lines()
+            .map(|dir| Utf8Path::new(dir).canonicalize_utf8().unwrap())
+            .collect::<Vec<_>>(),
+        [head]
+    );
 }

@@ -18,13 +18,17 @@
 //!    that tool alone ([`Provisioner`]), so a pin no check needs cannot fail
 //!    a check, and a tool that could not be provisioned is never a pass or a
 //!    failure. A check whose tool the scope's package declares as a
-//!    dependency ([`ProjectTool`]) runs the project's own install of it,
-//!    through the package manager's no-install exec, at the version its
-//!    lockfile pins; a `package.json` that cannot be read, or a declared
-//!    tool the install did not provide, is an error, never the tool map's
-//!    version in its place. The version each tool reported is in the
-//!    result and in the cache key. A baseline run of such a check uses the
-//!    head's install, linked into the merge-base checkout, which has none.
+//!    dependency ([`ProjectTool`]) runs the project's own install of it, at
+//!    the version its lockfile pins: the installed `node_modules/.bin`
+//!    entry, resolved inside the repository's `node_modules` and run by
+//!    that path. Never the package manager's exec, which falls back to
+//!    `PATH` (bun, pnpm), installs first (pnpm) or asks the registry (npm).
+//!    A `package.json` that cannot be read, or a declared tool the install
+//!    did not provide, is an error, never the tool map's version in its
+//!    place. The version each tool reported is in the result and in the
+//!    cache key. A baseline run of such a check runs the head's entry, with
+//!    the head's `node_modules` linked into the merge-base checkout, which
+//!    has none; no installer runs there.
 //! 7. Inputs unchanged since a cached pass → cached.
 //! 8. Run `--fix` steps if asked, then the check's steps. A step that failed
 //!    because a tool could not be provisioned is an error, not a failure, and
@@ -78,7 +82,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::{OnceCell, Semaphore};
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
-    Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, Step, WORKTREE_WRITER,
+    Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, Step, WORKTREE_WRITER, instance_id,
 };
 use vibe_check_core::ecosystem::Ecosystem;
 use vibe_check_core::plan::PlannedCheck;
@@ -94,8 +98,8 @@ use crate::prepare::Prepared;
 use crate::project::{self, ProjectFile};
 use crate::store::ResultCache;
 use crate::tools::{
-    NIGHTLY_TOOL, Provision, Provisioner, RepoFiles, declares_package, error_excerpt, package_json,
-    provisioning_failure, rust_toolchain_dir, which,
+    NIGHTLY_TOOL, Provision, Provisioner, RepoFiles, declares_package, error_excerpt,
+    installed_bin, package_json, provisioning_failure, rust_toolchain_dir, which,
 };
 
 /// Report format version.
@@ -494,40 +498,59 @@ impl Engine {
 
     /// `def` routed to the project's own install of its tool, where the
     /// scope's `package.json` declares the package that provides it
-    /// ([`ProjectTool`]): its steps and fix steps are the project's. `None`
-    /// where the check has no project tool or the package is not declared,
-    /// and the check runs the tool map's.
+    /// ([`ProjectTool`]): its steps and fix steps run the installed
+    /// `node_modules/.bin` entry by its resolved path ([`installed_bin`]),
+    /// which is returned beside it. `None` where the check has no project
+    /// tool or the package is not declared, and the check runs the tool
+    /// map's.
     ///
     /// # Errors
-    /// Where the `package.json` cannot be read ([`declares_package`]).
-    fn project_route(&self, def: &CheckDef) -> Result<Option<CheckDef>, String> {
+    /// Where the `package.json` cannot be read ([`declares_package`]), or
+    /// it declares the package and no installed entry for it resolves: the
+    /// install was to provide it, and no other version runs instead.
+    fn project_route(&self, def: &CheckDef) -> Result<Option<(CheckDef, Utf8PathBuf)>, String> {
         let Some(project) = &def.project_tool else {
             return Ok(None);
         };
-        let files = RepoFiles {
-            root: &self.prepared.root,
-        };
-        if !declares_package(&files, &def.scope, &project.package)? {
+        let root = &self.prepared.root;
+        if !declares_package(&RepoFiles { root }, &def.scope, &project.package)? {
             return Ok(None);
         }
+        let declared = format!(
+            "`{}` declares {}",
+            package_json(&def.scope),
+            project.package
+        );
+        let bin = installed_bin(root, &def.scope, &project.bin)
+            .map_err(|e| format!("{declared}, but its installed entry cannot be run: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "{declared}, but no `{}` is installed in `{}` or a directory above it: \
+                     `{}` did not provide it. The project's lockfile pins its version, so \
+                     the tool map's is not run in its place",
+                    project.shown_bin(),
+                    def.scope,
+                    instance_id("js.install", &def.scope),
+                )
+            })?;
         let mut routed = def.clone();
-        routed.steps.clone_from(&project.steps);
-        routed.fix.clone_from(&project.fix);
-        Ok(Some(routed))
+        routed.steps = project.steps(bin.as_str());
+        routed.fix = project.fix_steps(bin.as_str());
+        Ok(Some((routed, bin)))
     }
 
-    /// The version the project's own install of a tool reports, through the
-    /// package manager's no-install exec, run in the check's scope.
+    /// The version the project's own install of a tool at `bin` reports,
+    /// run in the check's scope.
     ///
     /// # Errors
-    /// Where the exec fails or prints nothing: the package is declared, so
-    /// the install was to provide it, and no other version runs instead.
+    /// Where it fails or prints nothing: no other version runs instead.
     async fn project_version(
         &self,
         def: &CheckDef,
         project: &ProjectTool,
+        bin: &Utf8Path,
     ) -> Result<String, String> {
-        let step = &project.version;
+        let step = project.version_step(bin.as_str());
         let scope = def.scope.as_path();
         let tool = step.tool.as_deref();
         let declared = format!("`{}` declares {}", package_json(scope), project.package);
@@ -542,12 +565,11 @@ impl Engine {
         if let Some(e) = self.provisioner.pin_error(scope, tool) {
             return Err(e.to_owned());
         }
-        let args = self.expand(def, step, &self.prepared.root, None, &[], None)?;
+        let args = self.expand(def, &step, &self.prepared.root, None, &[], None)?;
         let command = self.provisioner.command(scope, tool, &step.program, &args);
         let mut plan = self
             .provisioner
             .plan(&self.prepared.root, scope, tool, command, scope)?;
-        plan.env.extend(step.env.clone());
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
             Ok(out) if out.succeeded() => {
@@ -943,7 +965,11 @@ impl Engine {
             Err(why) => return make(Outcome::Error, why),
         };
         let is_routed = routed.is_some();
-        let def = routed.as_ref().unwrap_or(def);
+        // The cache key hashes the planned definition: the routed one names
+        // the entry by its absolute path, which moves with the checkout. The
+        // route is in the key through the versions, which name the package.
+        let planned_def = def;
+        let def = routed.as_ref().map_or(def, |(routed, _)| routed);
 
         let steps_tools: Vec<&str> = if self.options.fix {
             def.tools()
@@ -960,8 +986,10 @@ impl Engine {
                 Err(e) => return make(Outcome::Error, e),
             }
         }
-        if is_routed && let Some(project) = &def.project_tool {
-            match self.project_version(def, project).await {
+        if let Some((_, bin)) = &routed
+            && let Some(project) = &def.project_tool
+        {
+            match self.project_version(def, project, bin).await {
                 Ok(version) => versions.push((project.package.clone(), version)),
                 Err(e) => return make(Outcome::Error, e),
             }
@@ -994,7 +1022,7 @@ impl Engine {
                 Inputs::Uncacheable => (Vec::new(), None),
             };
             cache::key(
-                def,
+                planned_def,
                 &KeyInputs {
                     tool_versions: versions,
                     files: hashed,

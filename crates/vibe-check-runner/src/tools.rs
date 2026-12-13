@@ -661,6 +661,59 @@ pub fn declares_package(
     Ok(false)
 }
 
+/// The project's installed `node_modules/.bin/<bin>` for the
+/// repository-relative directory `scope`, with every symbolic link
+/// resolved: the scope's own, else the nearest in a directory above it up to
+/// the repository root, where a workspace install hoists it. `Ok(None)`
+/// where none is there.
+///
+/// It is run by this path, never looked up on `PATH`, so nothing but the
+/// project's install can stand in for it.
+///
+/// # Errors
+/// A message naming the entry, where it cannot be resolved, resolves
+/// outside a `node_modules` directory under the repository root (a link in
+/// the untrusted checkout may point anywhere on the host), or is not a file.
+pub fn installed_bin(
+    root: &Utf8Path,
+    scope: &Utf8Path,
+    bin: &str,
+) -> Result<Option<Utf8PathBuf>, String> {
+    let base = canonical_root(root)?;
+    let mut dir = Some(if scope == "." {
+        Utf8Path::new("")
+    } else {
+        scope
+    });
+    while let Some(here) = dir {
+        let entry = here.join("node_modules").join(".bin").join(bin);
+        let unknown = |e: &dyn std::fmt::Display| format!("{entry}: cannot be resolved: {e}");
+        let real = match root.join(&entry).canonicalize_utf8() {
+            Ok(real) => real,
+            Err(e) if is_absent(&e) => {
+                dir = here.parent();
+                continue;
+            }
+            Err(e) => return Err(unknown(&e)),
+        };
+        let inside = real
+            .strip_prefix(&base)
+            .is_ok_and(|rel| rel.components().any(|c| c.as_str() == "node_modules"));
+        if !inside {
+            return Err(format!(
+                "{entry}: resolves outside the repository's node_modules through a symbolic \
+                 link, to {real}; vibe-check runs only the project's own install"
+            ));
+        }
+        return match real.metadata() {
+            Ok(meta) if meta.is_file() => Ok(Some(real)),
+            Ok(_) => Err(format!("{entry}: not a file")),
+            Err(e) => Err(unknown(&e)),
+        };
+    }
+    Ok(None)
+}
+
 /// List a repository directory for [`resolve_fallback`]: empty where it
 /// does not exist or is not a directory, an error naming it where it, or an
 /// entry in it, cannot be read, resolves outside the repository root through
@@ -2699,5 +2752,75 @@ mod tests {
         assert_eq!(which("tool", Some(&path)), Some(root.join("tool")));
         assert_eq!(which("data", Some(&path)), None);
         assert_eq!(which("tool", None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_bin_is_the_scopes_or_a_hoisted_one_and_never_outside_node_modules() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path())
+            .unwrap()
+            .canonicalize_utf8()
+            .unwrap();
+        let mkdir = |p: &str| std::fs::create_dir_all(root.join(p)).unwrap();
+        let resolve = |scope: &str| installed_bin(&root, Utf8Path::new(scope), "biome");
+        mkdir("web/app");
+        assert_eq!(resolve("web/app"), Ok(None));
+        assert_eq!(resolve("."), Ok(None));
+
+        // npm and bun link it to the package's script; the hoisted one at
+        // the root serves a scope that has none of its own.
+        mkdir("node_modules/@biomejs/biome/bin");
+        mkdir("node_modules/.bin");
+        let script = root.join("node_modules/@biomejs/biome/bin/biome");
+        std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+        symlink(
+            "../@biomejs/biome/bin/biome",
+            root.join("node_modules/.bin/biome"),
+        )
+        .unwrap();
+        assert_eq!(resolve("."), Ok(Some(script.clone())));
+        assert_eq!(resolve("web/app"), Ok(Some(script)));
+
+        // The scope's own wins over the hoisted one (pnpm writes a wrapper).
+        mkdir("web/node_modules/.bin");
+        std::fs::write(root.join("web/node_modules/.bin/biome"), "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve("web/app"),
+            Ok(Some(root.join("web/node_modules/.bin/biome")))
+        );
+
+        // A link out of node_modules, in the repository or out of it, is an
+        // error, not a fall back to another one.
+        std::fs::write(root.join("web/biome"), "#!/bin/sh\n").unwrap();
+        mkdir("web/app/node_modules/.bin");
+        symlink(
+            "../../../biome",
+            root.join("web/app/node_modules/.bin/biome"),
+        )
+        .unwrap();
+        let e = resolve("web/app").unwrap_err();
+        assert!(
+            e.starts_with(
+                "web/app/node_modules/.bin/biome: resolves outside the repository's node_modules"
+            ),
+            "{e}"
+        );
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("biome"), "#!/bin/sh\n").unwrap();
+        std::fs::remove_file(root.join("web/app/node_modules/.bin/biome")).unwrap();
+        symlink(
+            outside.path().join("biome"),
+            root.join("web/app/node_modules/.bin/biome"),
+        )
+        .unwrap();
+        assert!(resolve("web/app").unwrap_err().contains("resolves outside"));
+        std::fs::remove_file(root.join("web/app/node_modules/.bin/biome")).unwrap();
+        mkdir("web/app/node_modules/.bin/biome");
+        assert_eq!(
+            resolve("web/app"),
+            Err("web/app/node_modules/.bin/biome: not a file".to_owned())
+        );
     }
 }

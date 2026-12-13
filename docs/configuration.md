@@ -195,20 +195,27 @@ pin is read and the package manager runs from PATH.
 A check tool your package declares as a dependency is pinned by your lockfile,
 and that pin wins over the tool map. Where the scope's own `package.json`
 lists `@biomejs/biome` under `dependencies`, `devDependencies` or
-`optionalDependencies`, `js.biome` runs the binary `js.install` installed,
-through the scope's package manager without installing anything:
-`bun x --no-install biome`, `pnpm exec biome` or `npm exec --no -- biome`.
-Otherwise it runs the tool map's biome. `peerDependencies` does not count,
-and neither does a `package.json` in a directory above the scope.
+`optionalDependencies`, `js.biome` runs the `node_modules/.bin/biome` that
+`js.install` installed: the scope's own, else the nearest in a directory
+above it up to the repository root, where a workspace install hoists it. It
+runs that file by its path, never through the package manager's exec, which
+can run another `biome` from `PATH` or install first. Under bun it runs as
+`bun --no-install node_modules/.bin/biome`; under npm and pnpm the entry runs
+itself and needs `node` on `PATH`. Otherwise it runs the tool map's biome.
+`peerDependencies` does not count, and neither does a `package.json` in a
+directory above the scope.
 
 - A `package.json` that cannot be read or parsed, or whose dependency table
   is not an object, is an error: whether the package pins biome is unknown.
-- A declared biome that the install did not provide (the no-install exec
-  cannot run it) is an error. The tool map's biome never runs in its place.
-- The result's `tools` names the version that ran: `@biomejs/biome` for your
-  install, `biome` for the tool map's.
-- A [baseline](#baselines) run uses the same install: the merge-base
-  checkout's `node_modules` links to the head's.
+- A declared biome with no installed `node_modules/.bin/biome`, one that
+  resolves through a symbolic link to anywhere but a `node_modules` directory
+  in the repository, or one that cannot report its version, is an error; a
+  missing one names `js.install`. The tool map's biome never runs in its
+  place.
+- The result's `tools` names the version that ran, read from that same file:
+  `@biomejs/biome` for your install, `biome` for the tool map's.
+- A [baseline](#baselines) run uses the same file, with the merge-base
+  checkout's `node_modules` linked to the head's. Nothing is installed there.
 
 tsc already runs from your install (`js.typecheck` runs `tsc` through the
 package manager), and `js.test` runs your own test script, so the version of
