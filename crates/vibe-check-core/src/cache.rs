@@ -98,6 +98,60 @@ mod tests {
         assert_ne!(Some(base), key(&narrower, &inputs("a")));
     }
 
+    /// The key over a tracked tree, with its files selected the way the
+    /// engine selects them: every tracked path the check's inputs match.
+    fn key_over(def: &CheckDef, tree: &[(&str, &str)]) -> Option<String> {
+        let files = tree
+            .iter()
+            .filter(|(path, _)| def.inputs.matches(&def.scope, camino::Utf8Path::new(path)))
+            .map(|(path, hash)| ((*path).into(), (*hash).to_owned()))
+            .collect();
+        key(
+            def,
+            &KeyInputs {
+                files,
+                ..KeyInputs::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_scoped_key_moves_with_inputs_outside_the_scope() {
+        let config = "version = 1\n[rust]\n[[rust.scope]]\npath = \"crates/a\"\n";
+        let tree = [
+            ("Cargo.lock", "1"),
+            (".cargo/config.toml", "1"),
+            ("rustfmt.toml", "1"),
+            ("shared/src/lib.rs", "1"),
+            ("crates/a/src/lib.rs", "1"),
+            ("crates/b/src/lib.rs", "1"),
+        ];
+        let changed = |path: &str| {
+            let mut changed = tree;
+            for entry in &mut changed {
+                if entry.0 == path {
+                    entry.1 = "2";
+                }
+            }
+            changed
+        };
+
+        let clippy = def("rust.clippy", config);
+        let base = key_over(&clippy, &tree);
+        for outside in ["Cargo.lock", ".cargo/config.toml", "shared/src/lib.rs"] {
+            assert_ne!(base, key_over(&clippy, &changed(outside)), "{outside}");
+        }
+
+        let fmt = def("rust.fmt", config);
+        let base = key_over(&fmt, &tree);
+        assert_ne!(base, key_over(&fmt, &changed("rustfmt.toml")));
+        assert_eq!(
+            base,
+            key_over(&fmt, &changed("crates/b/src/lib.rs")),
+            "another scope's sources are not formatting inputs"
+        );
+    }
+
     #[test]
     fn advisory_checks_are_never_cached() {
         let advisories = def("rust.advisories", "version = 1\n[rust]\n");

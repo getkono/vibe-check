@@ -221,9 +221,10 @@ pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
                 .copied()
                 .unwrap_or(def.baseline_default);
             let touched = match (&def.inputs, request.changed) {
-                (catalogue::Inputs::Files { .. }, Some(changed)) => {
-                    Some(changed.iter().any(|p| def.inputs.matches(&def.scope, p)))
-                }
+                (
+                    catalogue::Inputs::Files { .. } | catalogue::Inputs::Repository,
+                    Some(changed),
+                ) => Some(changed.iter().any(|p| def.inputs.matches(&def.scope, p))),
                 (catalogue::Inputs::CommitRange, Some(_)) => Some(true),
                 _ => None,
             };
@@ -445,7 +446,36 @@ mod tests {
         assert_eq!(
             touched("rust.clippy"),
             Some(true),
-            "a compile check reads every file in its scope"
+            "a compile check reads every tracked file"
+        );
+    }
+
+    #[test]
+    fn a_scoped_check_is_touched_by_the_inputs_it_reads_outside_its_scope() {
+        let config =
+            Config::parse("version = 1\n[rust]\n[[rust.scope]]\npath = \"crates/a\"\n").unwrap();
+        let touched = |path: &str, id: &str| {
+            let changed = BTreeSet::from([Utf8PathBuf::from(path)]);
+            plan(PlanRequest {
+                config: &config,
+                detected: &detected(&["crates/a/Cargo.toml"]),
+                changed: Some(&changed),
+                select: &["rust.fmt".to_owned(), "rust.clippy".to_owned()],
+            })
+            .unwrap()
+            .into_iter()
+            .find(|p| p.def.check == id)
+            .unwrap()
+            .touched
+        };
+        for outside in ["Cargo.lock", ".cargo/config.toml", "shared/src/lib.rs"] {
+            assert_eq!(touched(outside, "rust.clippy"), Some(true), "{outside}");
+        }
+        assert_eq!(touched("rustfmt.toml", "rust.fmt"), Some(true));
+        assert_eq!(
+            touched("shared/src/lib.rs", "rust.fmt"),
+            Some(false),
+            "formatting reads only the scope's own sources"
         );
     }
 }

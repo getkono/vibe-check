@@ -165,7 +165,9 @@ pub enum PassWhen {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Inputs {
-    /// Tracked files under the check's scope that match.
+    /// Tracked files under the check's scope that match, plus the named
+    /// files in each directory above the scope (a workspace-root
+    /// `Cargo.lock`, a `rustfmt.toml` the tool finds by walking up).
     Files {
         /// Only files under one of these directories (relative to the scope);
         /// empty means anywhere in the scope.
@@ -175,6 +177,11 @@ pub enum Inputs {
         /// Exact file names, or scope-relative paths.
         names: Vec<String>,
     },
+    /// Every tracked file in the repository, whatever the check's scope.
+    /// Compiling and testing can read anything: a path dependency or a JS
+    /// `file:` dependency outside the scope, a workspace-root lockfile,
+    /// `.cargo/config.toml`, `include_str!`, fixtures, build scripts.
+    Repository,
     /// The commits between the merge base and head.
     CommitRange,
     /// Results depend on something outside the repository (an advisory
@@ -201,7 +208,10 @@ impl Inputs {
 
     /// Whether a repository-relative path is an input of a check in `scope`.
     ///
-    /// Commit-range and uncacheable inputs match no file.
+    /// Outside the scope, a file matches only when it is one of the named
+    /// files in a directory the scope sits under: `Cargo.lock` at the root
+    /// is an input of a check scoped to `crates/a`, `src/lib.rs` at the root
+    /// is not. Commit-range and uncacheable inputs match no file.
     #[must_use]
     pub fn matches(&self, scope: &Utf8Path, path: &Utf8Path) -> bool {
         let Self::Files {
@@ -210,14 +220,14 @@ impl Inputs {
             names,
         } = self
         else {
-            return false;
+            return matches!(self, Self::Repository);
         };
         let relative = if scope == "." {
             path
         } else {
             match path.strip_prefix(scope) {
                 Ok(rest) => rest,
-                Err(_) => return false,
+                Err(_) => return named_above(scope, names, path),
             }
         };
         if !dirs.is_empty() && !dirs.iter().any(|d| relative.starts_with(d)) {
@@ -234,6 +244,18 @@ impl Inputs {
                 .is_some_and(|name| names.iter().any(|n| n == name))
             || names.iter().any(|n| relative == n)
     }
+}
+
+/// Whether `path` is one of `names` placed directly in a directory above
+/// `scope`, the repository root included. Tools find these by walking up from
+/// where they run (a workspace's `Cargo.lock`, `rustfmt.toml`, a JS
+/// workspace's lockfile), so they shape the result of a check that never sees
+/// the rest of that directory.
+fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
+    scope.ancestors().skip(1).any(|dir| {
+        path.strip_prefix(dir)
+            .is_ok_and(|rest| names.iter().any(|n| rest == n))
+    })
 }
 
 /// The exclusive group of checks that rewrite tracked files (a freshness
@@ -363,21 +385,13 @@ fn scopes(list: &[Scope]) -> Vec<Utf8PathBuf> {
     }
 }
 
-/// Everything in the scope. Compiling and testing can read any file
-/// (`include_str!`, fixtures, build scripts), so a narrower set would let a
-/// cached pass survive a change that breaks the build.
+/// Everything in the repository. Compiling and testing can read any file,
+/// in the scope or outside it (path dependencies, a workspace-root lockfile,
+/// `.cargo/config.toml`, `include_str!`, fixtures, build scripts), so a
+/// narrower set would let a cached pass survive a change that breaks the
+/// build.
 fn all_files() -> Inputs {
-    Inputs::Files {
-        dirs: Vec::new(),
-        extensions: Vec::new(),
-        names: Vec::new(),
-    }
-}
-
-fn manifest_inputs(extra: &[&str]) -> Inputs {
-    let mut names = vec!["Cargo.toml", "Cargo.lock", "deny.toml"];
-    names.extend_from_slice(extra);
-    Inputs::files(&[], &names)
+    Inputs::Repository
 }
 
 fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
@@ -505,7 +519,9 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                         "deny", "--format", "json", "check", "bans", "licenses", "sources",
                     ],
                 )],
-                manifest_inputs(&[]),
+                // Path dependencies outside the scope carry licenses, sources
+                // and bans of their own.
+                all_files(),
             );
             def.output = OutputFormat::CargoDeny;
         }
@@ -643,7 +659,9 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             "js.install",
             "frozen-lockfile install",
             vec![Step::new(pm, pm, install)],
-            js_inputs(),
+            // `file:` and workspace dependencies, and the lifecycle scripts
+            // an install runs, reach outside the scope.
+            all_files(),
         );
         def.exclusive = Some(format!("js-install:{}", def.scope));
         if js.check == JsCheck::Biome {
@@ -696,7 +714,9 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
             "python.sync",
             "uv sync --locked",
             vec![Step::new("uv", "uv", &["sync", "--locked"])],
-            inputs(),
+            // Path dependencies and the project's own build backend reach
+            // outside the scope.
+            all_files(),
         );
         if py.check == PythonCheck::Ruff {
             let def = b.add(
@@ -1267,5 +1287,70 @@ command = ["cargo", "run", "--", "schema"]
         ));
         assert!(!workflows.matches(Utf8Path::new("."), Utf8Path::new("ci.yml")));
         assert!(!Inputs::Uncacheable.matches(Utf8Path::new("."), Utf8Path::new("x")));
+    }
+
+    #[test]
+    fn named_inputs_above_a_scope_match() {
+        let inputs = Inputs::files(&["rs"], &["Cargo.lock", ".cargo/config.toml"]);
+        let scope = Utf8Path::new("crates/a");
+        for above in [
+            "Cargo.lock",
+            ".cargo/config.toml",
+            "crates/Cargo.lock",
+            "crates/.cargo/config.toml",
+        ] {
+            assert!(inputs.matches(scope, Utf8Path::new(above)), "{above}");
+        }
+        for unrelated in [
+            "src/lib.rs",
+            "crates/b/Cargo.lock",
+            "crates/b/.cargo/config.toml",
+            "other/Cargo.lock",
+            "crates/a-sibling/Cargo.lock",
+        ] {
+            assert!(
+                !inputs.matches(scope, Utf8Path::new(unrelated)),
+                "{unrelated}"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_and_test_checks_read_the_whole_repository() {
+        let mut config = Config::parse(
+            "version = 1\n\
+             [rust]\ntest = \"cargo\"\n[[rust.scope]]\npath = \"crates/a\"\n\
+             [js]\n[[js.scope]]\npath = \"crates/a\"\n\
+             [python]\n[[python.scope]]\npath = \"crates/a\"\n",
+        )
+        .unwrap();
+        config.rust.as_mut().unwrap().deny = true;
+        let defs = build(&config);
+        let scope = Utf8Path::new("crates/a");
+        for check in [
+            "rust.clippy",
+            "rust.test",
+            "rust.docs",
+            "rust.deny",
+            "js.install",
+            "python.sync",
+        ] {
+            let def = defs
+                .iter()
+                .find(|d| d.check == check)
+                .unwrap_or_else(|| panic!("{check} is planned"));
+            assert_eq!(def.inputs, Inputs::Repository, "{check}");
+            for outside in ["shared/src/lib.rs", "Cargo.lock", ".cargo/config.toml"] {
+                assert!(
+                    def.inputs.matches(scope, Utf8Path::new(outside)),
+                    "{check} reads {outside}"
+                );
+            }
+        }
+        let fmt = defs.iter().find(|d| d.check == "rust.fmt").unwrap();
+        assert!(
+            !fmt.inputs
+                .matches(scope, Utf8Path::new("shared/src/lib.rs"))
+        );
     }
 }
