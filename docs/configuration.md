@@ -57,15 +57,25 @@ until = 2027-01-15
 - **Choices, not commands.** Each check is picked from a fixed set of options.
   You never write a command line or a tool version. Tool versions come from the
   tool map built into vibe-check ([integrations](integrations.md)); a version
-  pinned in your own `mise.toml` wins, and so does a check tool your package
-  declares as a dependency, at the version its lockfile pins
-  ([Tools your package declares](#tools-your-package-declares)). The version
-  each tool reported is in the result's `tools` in the JSON report, and a
-  new version misses the result cache. Every key in its `[tools]` table must
-  be a mise tool spec (`NAME` or `BACKEND:NAME`, never starting with `-`), or
-  vibe-check exits 2 naming the key. mise configuration outside the
-  repository, in your home directory or any directory above the repository
-  root, is not applied to checks.
+  pinned in your own mise configuration at the repository root wins, and so
+  does a check tool your package declares as a dependency, at the version its
+  lockfile pins
+  ([Tools your package declares](#tools-your-package-declares)), which wins
+  over a mise pin of the same tool. The root's mise configuration is every
+  file mise itself reads there, listed in
+  [Package manager versions](#package-manager-versions): `.tool-versions`,
+  `mise.toml`, `.mise.toml`, the `.config/mise` and `conf.d` files, the
+  `.local` files and the `MISE_ENV` files, the one mise takes the version
+  from winning. The version each tool reported is in the result's `tools` in
+  the JSON report, and a new version misses the result cache. Every key in a
+  `[tools]` table, and every tool in `.tool-versions`, must be a mise tool
+  spec (`NAME` or `BACKEND:NAME`, never starting with `-`), or vibe-check
+  exits 2 naming the file. So does a pin file that cannot be read or parsed,
+  is larger than 1 MiB or is linked outside the repository, a `conf.d`
+  directory holding more than 1,000 entries, and a `MISE_ENV` holding `/`,
+  `\`, `..` or a glob character, with or without mise on PATH. mise
+  configuration outside the repository, in your home directory or any
+  directory above the repository root, is not applied to checks.
 - **A detected ecosystem needs a section.** If the repository tracks a
   `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` and the matching
   section is missing, vibe-check exits 2 and points at `vibe-check init`. Use

@@ -267,6 +267,22 @@ fn a_mise_tools_key_read_as_a_flag_is_a_usage_error_naming_it() {
 }
 
 #[test]
+fn a_root_pin_in_any_mise_file_that_cannot_be_read_is_a_usage_error_naming_it() {
+    for (path, text) in [
+        (".tool-versions", "-Cclean/rust 1.90\n"),
+        (".config/mise/conf.d/ci.toml", "[tools\n"),
+    ] {
+        let mut f = Fixture::new(TYPOS_ONLY);
+        f.repo.write(path, text);
+        f.repo.commit("chore: mise");
+        let out = f.run(&["--no-cache"]);
+        assert_eq!(code(&out), 2, "{path}: {}{}", stdout(&out), stderr(&out));
+        assert!(stderr(&out).contains(path), "{}", stderr(&out));
+        assert!(!stdout(&out).contains("PASS"), "{}", stdout(&out));
+    }
+}
+
+#[test]
 fn a_live_waiver_waives_and_an_expired_one_blocks_again() {
     // Fixture commits are dated 2020-01-01 (UTC), whatever today is.
     let live = format!(
