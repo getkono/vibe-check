@@ -77,6 +77,12 @@ publish = false
 #
 # `git_only` and `publish` may not both be true; `publish` is false above.
 git_only = true
+# Before 1.0 a `feat` bumps the minor version, not the patch. release-plz
+# counts only commits that touch a package's own files, and the release-pr job
+# reads history from the rewrite onwards (#227), so the breaking commits that
+# touch only the action or `feat!:` #129 itself would otherwise leave the first
+# stable release at 0.1.1, below the `0.2.0-rc.1` already cut and pinned.
+features_always_increment_minor = true
 # One tag namespace. `v0.2.0` is the source release, the binary release and the
 # action release at once: the composite action reads the version out of the
 # `Cargo.toml` in its own tree, so the tree at the tag needs to know nothing
