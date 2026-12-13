@@ -163,10 +163,16 @@ fn provisioner(
             .into_iter()
             .map(|tool| (planned.def.scope.clone(), tool.to_owned()))
     });
-    let root = prepared.root.clone();
+    let envs = tools::mise_environments(&|key| env.get(key).cloned());
     Ok(Provisioner::new(mode, map, pins, &prepared.root)
         .map_err(Failure::Usage)?
-        .resolve_fallbacks(uses, &|path| tools::read_pin_file(&root, path)))
+        .resolve_fallbacks(
+            uses,
+            &envs,
+            &tools::RepoFiles {
+                root: &prepared.root,
+            },
+        ))
 }
 
 fn default_jobs() -> usize {
