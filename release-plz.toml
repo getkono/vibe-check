@@ -1,6 +1,6 @@
 # release-plz configuration. How a release actually happens — merge the
 # version-bump pull request, get a tag and a GitHub release, never bump or tag
-# by hand — is `AGENTS.md` §12. This file records the decisions underneath it:
+# by hand — is `docs/releasing.md`. This file records the decisions underneath it:
 # what a version covers, what a release consists of, and who owns the changelog.
 
 # ── Versioning: one version for the whole workspace ──────────────────────────
@@ -39,7 +39,7 @@
 # `publish = false` does not reduce it, because `publish` only means "do not run
 # `cargo publish`". Left at the defaults, this workspace therefore cuts five
 # tags and five GitHub releases every cycle — which is not the single release
-# `AGENTS.md` §12 describes.
+# `docs/releasing.md` describes.
 #
 # So the template is stated explicitly, and tagging and releasing are off by
 # default and switched back on for exactly one package. That polarity is the

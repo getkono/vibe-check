@@ -1,0 +1,215 @@
+# Configuration
+
+vibe-check reads one file, `vibe-check.toml`, at the repository root. This page
+documents every key. `vibe-check schema` prints the same thing as JSON Schema,
+and a test fails when a key or option exists in the schema but not here.
+
+`vibe-check init` writes a complete file for the ecosystems it detects, with
+every default spelled out.
+
+```toml
+version = 1
+
+[rust]
+test = "nextest"
+features = "all"
+
+[js]
+package-manager = "pnpm"
+[[js.scope]]
+path = "web"
+
+[repo]
+actions = ["actionlint", "zizmor"]
+shell = ["shellcheck", "shfmt"]
+
+[[waive]]
+check = "rust.advisories"
+reason = "RUSTSEC-2026-0001 has no fixed release yet, #12"
+until = 2027-01-15
+```
+
+## Rules
+
+- **Unknown keys are errors.** So is an option that is not listed below. A
+  misspelt key that was silently ignored would turn a check off without anyone
+  noticing.
+- **Choices, not commands.** Each check is picked from a fixed set of options.
+  You never write a command line or a tool version. Tool versions come from the
+  tool map built into vibe-check ([integrations](integrations.md)); a version
+  pinned in your own `mise.toml` wins.
+- **A detected ecosystem needs a section.** If the repository tracks a
+  `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` and the matching
+  section is missing, vibe-check exits 2 and points at `vibe-check init`. Use
+  `ignore` to opt out on purpose.
+- **Weakening is reported.** The file is read from the pull request's head, so
+  a pull request can change its own checks. Every check disabled, waiver added,
+  baseline widened or ecosystem ignored relative to the merge base is listed in
+  the report.
+
+## Check ids
+
+Each check has an id such as `rust.clippy` or `repo.typos`; the full list is
+in [integrations](integrations.md#checks). A check in a scope other than the
+root also has an instance id, `<id>@<path>`, such as `js.test@web`. Waivers,
+`baseline`, `--check` and `--skip` accept either. `--check` also accepts an
+ecosystem name (`rust`).
+
+## Top level
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `version` | integer | required | Format version. Must be `1`. |
+| `rust` | table | absent | Rust checks. Required when a `Cargo.toml` is tracked. |
+| `js` | table | absent | JavaScript and TypeScript checks. Required when a `package.json` is tracked. |
+| `python` | table | absent | Python checks. Required when a `pyproject.toml` is tracked. |
+| `go` | table | absent | Go checks. Required when a `go.mod` is tracked. |
+| `repo` | table | all defaults | Repository-wide checks. Applies whether or not the section is written. |
+| `ignore` | list of `"rust"`, `"js"`, `"python"`, `"go"`, `"repo"` | `[]` | Ecosystems that are detected but deliberately not checked: no section is required for them. A section that is present still runs. `"repo"` is accepted and has no effect. |
+| `ignore-paths` | list of strings | `[]` | Directory prefixes, relative to the root, whose manifests do not count when detecting ecosystems: fixtures, examples, generated trees. `node_modules`, `vendor`, `target` and `.venv` are always skipped. |
+| `baseline` | table of check id to bool | `{}` | Per-check baseline override; see [Baselines](#baselines). |
+| `waive` | array of tables | `[]` | Time-limited waivers; see [Waivers](#waivers). |
+
+## `[rust]`
+
+Every key is optional once the section exists.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `rust.fmt` | bool | `true` | `rust.fmt`: `cargo fmt --check`. |
+| `rust.clippy` | bool | `true` | `rust.clippy`: clippy with warnings denied. |
+| `rust.test` | `"nextest"`, `"cargo"`, `"none"` | `"nextest"` | `rust.test`: `cargo nextest run` plus doctests, or `cargo test`, or no tests. |
+| `rust.features` | `"all"`, `"default"` | `"all"` | Feature set for clippy, tests and docs: `--all-features`, or the default set. |
+| `rust.docs` | bool | `true` | `rust.docs`: rustdoc with warnings denied. |
+| `rust.deny` | bool | `true` | `rust.deny`: `cargo deny check bans licenses sources`. |
+| `rust.advisories` | bool | `true` | `rust.advisories`: `cargo deny check advisories`. Baselined by default. |
+| `rust.msrv` | bool | `false` | `rust.msrv`: build at the `rust-version` the manifest declares. |
+| `rust.semver` | bool | `false` | `rust.semver`: `cargo semver-checks` against the merge base. |
+| `rust.powerset` | bool | `false` | `rust.powerset`: every feature combination builds (`cargo hack`). |
+| `rust.coverage` | integer 0–100 | unset | `rust.coverage`: fail below this line coverage percentage (`cargo llvm-cov`). Unset means no coverage check. |
+| `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
+| `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
+
+## `[js]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. |
+| `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome. |
+| `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. |
+| `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |
+| `js.scope` | array of tables | the root | Packages checked as separate units; see [Scopes](#scopes). |
+
+## `[python]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `python.manager` | `"uv"` | `"uv"` | Project manager. `python.sync` runs `uv sync --locked` before the other checks. |
+| `python.check` | `"ruff"`, `"none"` | `"ruff"` | `python.format` and `python.lint`: `ruff format --check` and `ruff check`. |
+| `python.typecheck` | `"none"`, `"mypy"`, `"pyright"`, `"ty"` | `"none"` | `python.typecheck` with the chosen checker, run through uv. |
+| `python.test` | `"pytest"`, `"none"` | `"pytest"` | `python.test`: pytest, run through uv. |
+| `python.scope` | array of tables | the root | Projects checked as separate units; see [Scopes](#scopes). |
+
+## `[go]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `go.fmt` | bool | `true` | `go.fmt`: `gofmt -l`. |
+| `go.lint` | `"golangci-lint"`, `"none"` | `"golangci-lint"` | `go.lint`: golangci-lint. |
+| `go.test` | bool | `true` | `go.test`: `go test ./...`. |
+| `go.vuln` | bool | `true` | `go.vuln`: govulncheck, called vulnerabilities only. Baselined by default. |
+| `go.scope` | array of tables | the root | Modules checked as separate units; see [Scopes](#scopes). |
+
+## `[repo]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `repo.commits` | `"conventional"`, `"none"` | `"conventional"` | `repo.commits`: every commit in the pull request follows Conventional Commits (convco). |
+| `repo.actions` | list of `"actionlint"`, `"zizmor"` | `["actionlint", "zizmor"]` | `repo.actionlint` and `repo.zizmor` on GitHub Actions workflows. |
+| `repo.shell` | list of `"shellcheck"`, `"shfmt"` | `["shellcheck"]` | `repo.shellcheck` and `repo.shfmt` on shell scripts. |
+| `repo.toml` | `"taplo"`, `"none"` | `"taplo"` | `repo.taplo`: TOML formatting. |
+| `repo.typos` | bool | `true` | `repo.typos`: spell check with typos. |
+| `repo.deps` | `"dependable"`, `"none"` | `"dependable"` | `repo.dependable`: dependency vulnerability scan. Baselined by default. |
+| `repo.freshness` | array of tables | `[]` | Generated files that must be up to date; see below. |
+
+### `[[repo.freshness]]`
+
+Runs a command, then fails if `git diff --exit-code` shows a change. Use it for
+generated files that are committed.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `repo.freshness.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.freshness.<name>`. Unique. |
+| `repo.freshness.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
+
+```toml
+[[repo.freshness]]
+name = "openapi"
+command = ["cargo", "run", "-q", "--bin", "gen-openapi"]
+```
+
+## Scopes
+
+Each language section takes `[[<section>.scope]]` entries for monorepos. With
+none, the section covers the whole repository from the root. With some, each
+listed directory is checked as its own unit, and a manifest found outside
+every scope is an error rather than an unchecked directory.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `rust.scope.path` | string | required | A Rust workspace directory, relative to the root. |
+| `js.scope.path` | string | required | A package directory, relative to the root. |
+| `python.scope.path` | string | required | A project directory, relative to the root. |
+| `go.scope.path` | string | required | A module directory, relative to the root. |
+
+Paths may not be absolute or contain `..`. Go is stricter: `./...` stops at a
+nested `go.mod`, so once there is more than one module, every module,
+including one at the root, must be listed.
+
+```toml
+[go]
+[[go.scope]]
+path = "."
+[[go.scope]]
+path = "tools"
+```
+
+## Baselines
+
+A baselined check runs on the merge base too, and a finding that already
+exists there is reported as `pre-existing` and does not block. Only new
+findings block.
+
+`rust.advisories`, `go.vuln` and `repo.dependable` are baselined by default,
+because a new advisory against an old dependency is not the pull request's
+fault. Everything else is not. Override per check id or instance id:
+
+```toml
+[baseline]
+"repo.typos" = true          # adopt typos on an old codebase
+"repo.dependable" = false    # every advisory blocks
+```
+
+## Waivers
+
+A waiver lets a failing check pass, loudly: the report lists every waiver
+that applied.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `waive.check` | string | required | A check id or instance id. |
+| `waive.reason` | string | required | Why. Must not be empty. |
+| `waive.until` | date | required | The last day the waiver applies, as a TOML date (`2027-01-15`). |
+
+`until` is compared with the head commit's committer date in UTC, never the
+clock of the machine running the check, so a re-run gives the same result.
+The waiver holds through the whole of that day. After it, the check blocks
+again and the report says the waiver expired.
+
+Two other ways to let a check through:
+
+- **Commit trailer.** A line `Vibe-Check-Waive: <check> (<reason>)` in the
+  head commit's message waives that check for that commit only. The next
+  commit does not carry it.
+- **`--skip <check>`** on the command line, for local runs. It is rejected
+  when `CI` is set.

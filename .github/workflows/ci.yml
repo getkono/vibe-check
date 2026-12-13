@@ -177,7 +177,7 @@ jobs:
           # genuinely computed.
           #
           # And a time-dependent decision reads the head commit's committer date
-          # (AGENTS.md §6). The merge ref's committer date is when GitHub
+          # (AGENTS.md). The merge ref's committer date is when GitHub
           # synthesised it, and GitHub re-synthesises on every base or head
           # move, so waiver expiry and artifact freshness would be reading a
           # wall clock in all but name and re-running this pull request later

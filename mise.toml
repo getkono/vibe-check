@@ -38,7 +38,7 @@ description = "Assert the cargo-deny bans list against the resolved dependency g
 # That cost lands in CI only, and deliberately. `hk.pkl` never calls `check`;
 # the pre-push hook calls the leaf tasks — format-check, lint, test, commits —
 # and this task is not among them. So wiring `lint-deny` into `check` leaves
-# pre-push hermetic and offline-capable, and AGENTS.md §9's hermetic-test rule
+# pre-push hermetic and offline-capable, and AGENTS.md's hermetic-test rule
 # is intact. Adding this task to the pre-push hook is what would break it.
 #
 # Never call bare `cargo deny check` or add `check advisories` here: advisories
