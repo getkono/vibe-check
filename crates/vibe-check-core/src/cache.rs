@@ -23,13 +23,14 @@
 //!   read YAML anywhere in the repository (local actions' `action.yml`).
 //!   Only the extension-matched files are passed as arguments; the
 //!   configuration is hashed, never handed to the tool as a file to check.
-//! - A tool whose file set the project configures keys on every file in its
-//!   scope, plus the configuration and ignore files above it
-//!   ([`Inputs::Scope`]): biome, ruff.
 //! - A tool that compiles, tests, installs, or follows paths out of its
 //!   scope keys on the repository ([`Inputs::Repository`]): cargo's checks
 //!   (`cargo fmt --all` formats local path dependencies wherever they sit),
 //!   golangci-lint, the type checkers and test runners, typos, freshness.
+//!   So do biome and ruff: the project configures their file set, and from
+//!   a scope they read configuration an `extends` or `extend` names
+//!   anywhere, and biome's project rules read sibling packages' modules.
+//!   They still run in the scope alone; only the key is repository-wide.
 //!
 //! Where the tool's reach is in doubt, the wider set wins: a needless miss
 //! costs a run, a needless hit costs a missed failure. A change to a
@@ -209,10 +210,17 @@ mod tests {
             ("js.biome", "web/docs/guide.md"),
             ("js.biome", "biome.json"),
             ("js.biome", ".editorconfig"),
+            // Outside the scope and not a configuration name above it: an
+            // `extends` target, and a sibling package biome's project rules
+            // resolve.
+            ("js.biome", "config/biome-base.json"),
+            ("js.biome", "packages/ui/src/index.ts"),
             ("python.format", "tools/notebook.ipynb"),
             ("python.format", ".ruff.toml"),
+            ("python.format", "config/ruff-base.toml"),
             ("python.lint", "tools/notebook.ipynb"),
             ("python.lint", "pyproject.toml"),
+            ("python.lint", "config/ruff-base.toml"),
             ("repo.actionlint", "actions/setup/action.yml"),
             ("repo.actionlint", ".shellcheckrc"),
             ("repo.zizmor", "action.yml"),

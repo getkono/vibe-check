@@ -703,6 +703,43 @@ fn a_cached_biome_pass_misses_when_a_yaml_file_it_formats_changes() {
     assert_eq!(outcome_of(&third, "js.biome"), "fail");
 }
 
+#[test]
+fn a_cached_scoped_biome_pass_misses_when_a_file_outside_its_scope_changes() {
+    // A scope's `biome.json` can extend a file anywhere, which is not a
+    // configuration name in a directory above the scope.
+    let config = BIOME_ONLY.replace(
+        "test = \"none\"\n",
+        "test = \"none\"\n[[js.scope]]\npath = \"web\"\n",
+    );
+    let mut f = Fixture::new(&config);
+    f.stubs.add(
+        "bun",
+        "if [ \"$1\" = \"--version\" ]; then echo \"1.0.0-stub\"; fi\nexit 0",
+    );
+    f.stubs.add("biome", BIOME_STUB);
+    f.repo.write("web/package.json", "{\"name\": \"web\"}\n");
+    f.repo.write("web/bun.lock", "{}\n");
+    f.repo.write(
+        "web/biome.json",
+        "{\"extends\": [\"../config/biome-base.json\"]}\n",
+    );
+    f.repo.write("web/src/index.ts", "export const one = 1;\n");
+    f.repo.write("config/biome-base.json", "{}\n");
+    f.repo
+        .commit("feat: a scoped package extending shared configuration");
+
+    let id = "js.biome@web";
+    let first = f.run(&["--check", id, "--format", "json"]);
+    assert_eq!(outcome_of(&first, id), "pass", "{}", stderr(&first));
+    let second = f.run(&["--check", id, "--format", "json"]);
+    assert_eq!(outcome_of(&second, id), "cached");
+
+    f.repo
+        .write("config/biome-base.json", "{\"formatter\": {}}\n");
+    let third = f.run(&["--check", id, "--format", "json"]);
+    assert_eq!(outcome_of(&third, id), "pass", "{}", stderr(&third));
+}
+
 /// A typos stand-in that passes only when it sees the host's `FFMPEG_DIR`.
 const NEEDS_FFMPEG_DIR: &str = r#"if [ "$1" = "--version" ]; then echo "typos-stub 1.0"; exit 0; fi
 if [ "$FFMPEG_DIR" = "/opt/ffmpeg" ]; then exit 0; fi

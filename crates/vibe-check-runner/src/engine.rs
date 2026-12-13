@@ -1070,9 +1070,7 @@ impl Engine {
             None
         } else {
             let (hashed, range) = match def.inputs {
-                Inputs::Files { .. } | Inputs::Scope { .. } | Inputs::Repository => {
-                    (self.hash_files(&inputs), None)
-                }
+                Inputs::Files { .. } | Inputs::Repository => (self.hash_files(&inputs), None),
                 Inputs::CommitRange => (
                     Vec::new(),
                     self.prepared

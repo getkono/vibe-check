@@ -290,9 +290,7 @@ pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
                 .unwrap_or(def.baseline_default);
             let touched = match (&def.inputs, request.changed) {
                 (
-                    catalogue::Inputs::Files { .. }
-                    | catalogue::Inputs::Scope { .. }
-                    | catalogue::Inputs::Repository,
+                    catalogue::Inputs::Files { .. } | catalogue::Inputs::Repository,
                     Some(changed),
                 ) => Some(changed.iter().any(|p| def.inputs.matches(&def.scope, p))),
                 (catalogue::Inputs::CommitRange, Some(_)) => Some(true),
@@ -677,9 +675,9 @@ mod tests {
         }
         assert_eq!(touched("crates/a/notes.md", "python.lint"), Some(true));
         assert_eq!(
-            touched("shared/src/x.py", "python.lint"),
-            Some(false),
-            "ruff reads the scope and the configuration above it"
+            touched("config/ruff-base.toml", "python.lint"),
+            Some(true),
+            "ruff's `extend` can name any path"
         );
     }
 }

@@ -271,21 +271,13 @@ pub enum Inputs {
         /// Exact file names, or scope-relative paths.
         names: Vec<String>,
     },
-    /// Every tracked file under the check's scope, plus the named files in
-    /// each directory above it. For a tool whose file set the project
-    /// configures (biome's `files.includes`, ruff's `include`), so that no
-    /// extension list is complete: biome formats YAML, Markdown and CSS as
-    /// readily as TypeScript. `names` are its configuration and ignore files,
-    /// which it finds by walking up from the scope.
-    Scope {
-        /// Exact file names, matched in the scope and in every directory
-        /// above it.
-        names: Vec<String>,
-    },
     /// Every tracked file in the repository, whatever the check's scope.
     /// Compiling and testing can read anything: a path dependency or a JS
     /// `file:` dependency outside the scope, a workspace-root lockfile,
-    /// `.cargo/config.toml`, `include_str!`, fixtures, build scripts.
+    /// `.cargo/config.toml`, `include_str!`, fixtures, build scripts. So can
+    /// a tool whose file set and configuration the project chooses: biome's
+    /// `extends` and ruff's `extend` name any path, and biome's project
+    /// rules read sibling packages' modules.
     Repository,
     /// The commits between the merge base and head.
     CommitRange,
@@ -299,12 +291,6 @@ impl Inputs {
         Self::Files {
             dirs: Vec::new(),
             extensions: extensions.iter().map(|s| (*s).to_owned()).collect(),
-            names: names.iter().map(|s| (*s).to_owned()).collect(),
-        }
-    }
-
-    fn scope(names: &[&str]) -> Self {
-        Self::Scope {
             names: names.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
@@ -323,9 +309,6 @@ impl Inputs {
                 extensions,
                 names,
             } => (dirs, extensions, names),
-            Self::Scope { names } => {
-                return scope == "." || path.starts_with(scope) || named_above(scope, names, path);
-            }
             Self::Repository => return true,
             Self::CommitRange | Self::Uncacheable => return false,
         };
@@ -936,29 +919,6 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
     }
 }
 
-/// Biome checks whatever its configuration's `files.includes` reaches (JSON,
-/// YAML, CSS, GraphQL, Markdown as well as JS and TS), so no extension list
-/// covers it: every file in the scope, plus the configuration, ignore files
-/// and lockfiles it finds by walking up. A nested `biome.json` extends the
-/// one above it, the `.gitignore` at the VCS root decides what it skips, and
-/// the lockfile pins the `node_modules` types its project analysis reads.
-fn biome_inputs() -> Inputs {
-    Inputs::scope(&[
-        "biome.json",
-        "biome.jsonc",
-        ".biome.json",
-        ".biome.jsonc",
-        ".editorconfig",
-        ".gitignore",
-        ".ignore",
-        "package.json",
-        "bun.lock",
-        "bun.lockb",
-        "pnpm-lock.yaml",
-        "package-lock.json",
-    ])
-}
-
 fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(js) = &config.js else { return };
     // Each unit runs under the choices in effect for it, a `[[js.scope]]`'s
@@ -1002,7 +962,14 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
                 "js.biome",
                 "biome format and lint",
                 vec![Step::new("biome", "biome", CI)],
-                biome_inputs(),
+                // Biome checks whatever its `files.includes` reaches (JSON,
+                // YAML, CSS, GraphQL, Markdown as well as JS and TS), so no
+                // extension list covers it, and in a scope it still reads
+                // outside it: the configuration and ignore files above, an
+                // `extends` naming any path or a workspace package, and the
+                // sibling packages' modules its project rules resolve. It is
+                // still run in, and given, the scope alone.
+                all_files(),
             );
             def.output = OutputFormat::Biome;
             def.fix = vec![Step::new("biome", "biome", FIX)];
@@ -1063,20 +1030,11 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
 fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(py) = &config.python else { return };
     // ruff checks what its `include` and `extend-include` reach (notebooks
-    // and `pyproject.toml` by default, anything a project adds), so every
-    // file in the scope, plus the configuration it merges from each
-    // directory above and the ignore files it honours.
-    let inputs = || {
-        Inputs::scope(&[
-            "pyproject.toml",
-            "ruff.toml",
-            ".ruff.toml",
-            ".gitignore",
-            ".ignore",
-            ".python-version",
-            "uv.lock",
-        ])
-    };
+    // and `pyproject.toml` by default, anything a project adds), and in a
+    // scope it still reads outside it: the configuration above, the ignore
+    // files it honours, and an `extend` naming any path. So it keys on the
+    // repository, while it runs in the scope alone.
+    let inputs = all_files;
     for scope in scopes(&py.scope) {
         let sync_id = instance_id("python.sync", &scope);
         let mut b = Builder {
@@ -2263,43 +2221,51 @@ command = ["cargo", "run", "--", "schema"]
     }
 
     #[test]
-    fn configurable_tools_read_every_file_in_their_scope() {
+    fn configurable_tools_read_the_whole_repository_from_a_scope() {
         // Biome formats YAML and Markdown, ruff checks what `include`
-        // names: no extension list is complete for either.
-        for (check, inside, above) in [
+        // names: no extension list is complete for either. In a scope, each
+        // still reads outside it: an `extends` or `extend` naming any path,
+        // and the sibling packages biome's project rules resolve.
+        for (check, paths) in [
             (
                 "js.biome",
-                &["web/.github/ci.yml", "web/README.md", "web/a.graphql"][..],
                 &[
+                    "web/.github/ci.yml",
+                    "web/README.md",
+                    "web/a.graphql",
                     "biome.json",
-                    "biome.jsonc",
-                    ".editorconfig",
                     ".gitignore",
                     "bun.lock",
+                    "config/biome-base.json",
+                    "packages/ui/src/index.ts",
                 ][..],
             ),
             (
                 "python.format",
-                &["tools/notes.md", "tools/nb.ipynb", "tools/x.toml"][..],
-                &["pyproject.toml", "ruff.toml", ".ruff.toml", ".gitignore"][..],
+                &[
+                    "tools/nb.ipynb",
+                    "pyproject.toml",
+                    ".ruff.toml",
+                    "config/ruff-base.toml",
+                ][..],
             ),
             (
                 "python.lint",
-                &["tools/nb.ipynb", "tools/sub/pyproject.toml"][..],
-                &["pyproject.toml", "ruff.toml", ".ruff.toml"][..],
+                &[
+                    "tools/nb.ipynb",
+                    "ruff.toml",
+                    "config/ruff-base.toml",
+                    "shared/x.py",
+                ][..],
             ),
         ] {
             let def = scoped(check);
-            for path in inside.iter().chain(above) {
+            assert_ne!(def.scope, ".", "{check} is scoped");
+            assert_eq!(def.inputs, Inputs::Repository, "{check}");
+            for path in paths {
                 assert!(
                     def.inputs.matches(&def.scope, Utf8Path::new(path)),
                     "{check} reads {path}"
-                );
-            }
-            for unrelated in ["other/a.ts", "README.md", "web-old/biome.json"] {
-                assert!(
-                    !def.inputs.matches(&def.scope, Utf8Path::new(unrelated)),
-                    "{check} does not read {unrelated}"
                 );
             }
         }
@@ -2349,9 +2315,6 @@ command = ["cargo", "run", "--", "schema"]
         assert!(inputs.matches(scope, Utf8Path::new(".shellcheckrc")));
         assert!(!inputs.operand(scope, Utf8Path::new(".shellcheckrc")));
         assert!(!inputs.operand(scope, Utf8Path::new("b/x.sh")));
-        let everything = Inputs::scope(&["biome.json"]);
-        assert!(everything.operand(scope, Utf8Path::new("a/x.yml")));
-        assert!(!everything.operand(scope, Utf8Path::new("b/x.yml")));
     }
 
     fn fmt_def(fmt: &str) -> Option<CheckDef> {
