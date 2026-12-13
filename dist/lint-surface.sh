@@ -101,7 +101,7 @@ elif [ "$declared_count" -ne "$package_sections" ]; then
 else
   while read -r declared; do
     [ -n "$declared" ] || continue
-    printf '%s\n' "$manifest_names" | grep -qxF "$declared" ||
+    grep -qxF "$declared" <<<"$manifest_names" ||
       fail "release-plz.toml names package ${declared}, which no crates/*/Cargo.toml declares."
   done <<EOF
 $declared_names
