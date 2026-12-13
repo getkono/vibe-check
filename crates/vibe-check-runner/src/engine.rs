@@ -25,8 +25,9 @@
 //!    `PATH` (bun, pnpm), installs first (pnpm) or asks the registry (npm).
 //!    A `package.json` that cannot be read, or a declared tool the install
 //!    did not provide, is an error, never the tool map's version in its
-//!    place. The version each tool reported is in the result and in the
-//!    cache key. A baseline run of such a check runs the head's entry, with
+//!    place. tsc has no tool-map entry and always runs this way, so a scope
+//!    whose install did not provide it errors naming `js.install`. The
+//!    version each tool reported is in the result and in the cache key. A baseline run of such a check runs the head's entry, with
 //!    the head's `node_modules` linked into the merge-base checkout, which
 //!    has none; no installer runs there.
 //! 7. Inputs unchanged since a cached pass → cached.
@@ -430,6 +431,34 @@ fn lockfile_hint(ecosystem: Ecosystem, stderr: &[u8]) -> Option<&'static str> {
     )
 }
 
+/// Why `def` runs the project's install of its tool, and why nothing else
+/// runs in its place, for an error saying that install could not run it.
+fn project_reason(def: &CheckDef, project: &ProjectTool) -> (String, String) {
+    if project.required {
+        (
+            format!(
+                "`{}` runs only the project's own {} (from {})",
+                def.check, project.tool, project.package
+            ),
+            format!(
+                "No other {} is run in its place: declare {} in the scope's package.json \
+                 so that its install provides it",
+                project.tool, project.package
+            ),
+        )
+    } else {
+        (
+            format!(
+                "`{}` declares {}",
+                package_json(&def.scope),
+                project.package
+            ),
+            "The project's lockfile pins its version, so the tool map's is not run in its place"
+                .to_owned(),
+        )
+    }
+}
+
 /// Why a merge-base run says nothing about which head findings are new, if
 /// it does not: it errored, or it failed without a finding read from it
 /// while the head has findings (a base that cannot build, say, because a
@@ -546,9 +575,10 @@ impl Engine {
     /// scope's `package.json` declares the package that provides it
     /// ([`ProjectTool`]): its steps and fix steps run the installed
     /// `node_modules/.bin` entry by its resolved path ([`installed_bin`]),
-    /// which is returned beside it. `None` where the check has no project
-    /// tool or the package is not declared, and the check runs the tool
-    /// map's.
+    /// which is returned beside it, and so do its solution steps where it
+    /// has its own. A required project tool (tsc) is routed whether
+    /// declared or not. `None` where the check has no project tool or the
+    /// package is not declared, and the check runs the tool map's.
     ///
     /// # Errors
     /// Where the `package.json` cannot be read ([`declares_package`]), or
@@ -559,21 +589,18 @@ impl Engine {
             return Ok(None);
         };
         let root = &self.prepared.root;
-        if !declares_package(&RepoFiles { root }, &def.scope, &project.package)? {
+        if !project.required
+            && !declares_package(&RepoFiles { root }, &def.scope, &project.package)?
+        {
             return Ok(None);
         }
-        let declared = format!(
-            "`{}` declares {}",
-            package_json(&def.scope),
-            project.package
-        );
+        let (why, instead) = project_reason(def, project);
         let bin = installed_bin(root, &def.scope, &project.bin)
-            .map_err(|e| format!("{declared}, but its installed entry cannot be run: {e}"))?
+            .map_err(|e| format!("{why}, but its installed entry cannot be run: {e}"))?
             .ok_or_else(|| {
                 format!(
-                    "{declared}, but no `{}` is installed in `{}` or a directory above it: \
-                     `{}` did not provide it. The project's lockfile pins its version, so \
-                     the tool map's is not run in its place",
+                    "{why}, but no `{}` is installed in `{}` or a directory above it: \
+                     `{}` did not provide it. {instead}",
                     project.shown_bin(),
                     def.scope,
                     instance_id("js.install", &def.scope),
@@ -582,6 +609,9 @@ impl Engine {
         let mut routed = def.clone();
         routed.steps = project.steps(bin.as_str());
         routed.fix = project.fix_steps(bin.as_str());
+        if !project.solution.is_empty() {
+            routed.solution_steps = project.solution_steps(bin.as_str());
+        }
         Ok(Some((routed, bin)))
     }
 
@@ -599,12 +629,11 @@ impl Engine {
         let step = project.version_step(bin.as_str());
         let scope = def.scope.as_path();
         let tool = step.tool.as_deref();
-        let declared = format!("`{}` declares {}", package_json(scope), project.package);
+        let (reason, instead) = project_reason(def, project);
         let refused = |why: String| {
             format!(
-                "{declared}, but `{}` could not run the project's install of it ({why}); the \
-                 project's lockfile pins its version, so the tool map's is not run in its \
-                 place: check that the install provides it",
+                "{reason}, but `{}` could not run the project's install of it ({why}). \
+                 {instead}",
                 step.display()
             )
         };

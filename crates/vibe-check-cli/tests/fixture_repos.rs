@@ -876,23 +876,24 @@ fn a_freshness_command_whose_toolchain_a_shim_cannot_start_errors_with_the_cause
     assert!(!summary.contains("--verbose"), "{summary}");
 }
 
-/// `js.typecheck` alone, under bun, whose stub records that tsc ran and
-/// prints tsc's answer to a run with no project: its help, and exit 1.
-/// `extra` is appended to the config.
+/// `js.typecheck` alone, under bun, whose install provides a tsc that
+/// records that it ran and prints tsc's answer to a run with no project:
+/// its help, and exit 1. `extra` is appended to the config.
 fn typecheck_fixture(extra: &str) -> Fixture {
     let config = format!("{TYPOS_ONLY}[js]\ncheck = \"none\"\ntest = \"none\"\n{extra}");
     let mut f = Fixture::new(&config);
-    f.repo.write("package.json", "{\"name\": \"a\"}\n");
+    f.repo.write(
+        "package.json",
+        "{\"name\": \"a\", \"devDependencies\": {\"typescript\": \"5.9.3\"}}\n",
+    );
     f.repo.write("src/a.ts", "export const a: number = 1;\n");
     f.repo.commit("feat: a package");
     let ran = f.stubs.dir().join("tsc-ran");
     f.stubs.add(
-        "bun",
+        "project-tsc",
         &format!(
-            "case \"$1\" in\n\
-             --version) echo 1.0.0 ;;\n\
-             install) exit 0 ;;\n\
-             x) touch '{ran}'\n\
+            "[ \"$1\" = --version ] && {{ echo 'Version 5.9.3'; exit 0; }}\n\
+             touch '{ran}'\n\
              if [ -f tsconfig.json ]; then\n\
              echo \"src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\"\n\
              exit 2\n\
@@ -900,9 +901,17 @@ fn typecheck_fixture(extra: &str) -> Fixture {
              echo 'Version 5.9.3'\n\
              echo 'tsc: The TypeScript Compiler - Version 5.9.3'\n\
              echo 'COMMON COMMANDS'\n\
-             exit 1 ;;\n\
-             esac"
+             exit 1"
         ),
+    );
+    f.stubs.add(
+        "bun",
+        "case \"$1\" in\n\
+         --version) echo 1.0.0 ;;\n\
+         install) mkdir -p node_modules/.bin && cp \"$(command -v project-tsc)\" node_modules/.bin/tsc ;;\n\
+         --no-install) shift; exec \"$@\" ;;\n\
+         *) exit 64 ;;\n\
+         esac",
     );
     f
 }

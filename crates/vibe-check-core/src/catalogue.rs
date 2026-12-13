@@ -441,7 +441,8 @@ pub struct CheckDef {
 /// `package.json` declares [`ProjectTool::package`] in `dependencies`,
 /// `devDependencies` or `optionalDependencies`, the runner runs
 /// [`ProjectTool::steps`] (and [`ProjectTool::fix`]) instead of the check's
-/// own.
+/// own. A [`ProjectTool::required`] one has no other source: its steps
+/// always run the project's install.
 ///
 /// They run the installed `node_modules/.bin/<bin>` the runner resolved,
 /// by its path, never through the package manager's exec: `bun x
@@ -452,7 +453,8 @@ pub struct CheckDef {
 /// that would run a version the project did not pin.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct ProjectTool {
-    /// The tool-map id the project's install stands in for (`biome`).
+    /// The tool-map id the project's install stands in for (`biome`), or
+    /// the tool's name where it has none ([`Self::required`]: `tsc`).
     pub tool: String,
     /// The npm package that provides it (`@biomejs/biome`).
     pub package: String,
@@ -472,7 +474,22 @@ pub struct ProjectTool {
     /// The arguments that run instead of the check's steps.
     pub args: Vec<String>,
     /// The arguments that `--fix` runs instead of the check's fix steps.
+    /// Empty for a check with no fix.
     pub fix: Vec<String>,
+    /// The arguments that run instead of the check's solution steps
+    /// ([`CheckDef::solution_steps`]). Empty for a check with none. Left out
+    /// of the serialized form when empty, so adding it moved no other
+    /// check's cache key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub solution: Vec<Arg>,
+    /// Whether the check runs the project's install alone, declared or not:
+    /// no tool-map entry stands in for it (tsc), so a scope whose install
+    /// did not provide it is an error naming the install. Its steps are
+    /// then the check's own, shown with [`Self::shown_bin`]. Left out of the
+    /// serialized form when `false`, so adding it moved no other check's
+    /// cache key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
 }
 
 impl ProjectTool {
@@ -485,6 +502,11 @@ impl ProjectTool {
     /// The step that runs the entry at `bin` with `args`.
     #[must_use]
     pub fn step(&self, bin: &str, args: &[String]) -> Step {
+        self.step_with(bin, args.iter().cloned().map(Arg::Lit).collect())
+    }
+
+    /// [`Self::step`] with arguments that may be filled in at run time.
+    fn step_with(&self, bin: &str, args: Vec<Arg>) -> Step {
         let (program, lead) = match self.runtime.split_first() {
             Some((program, rest)) => (program.clone(), [rest, &[bin.to_owned()]].concat()),
             None => (bin.to_owned(), Vec::new()),
@@ -492,11 +514,7 @@ impl ProjectTool {
         Step {
             tool: Some(self.manager.clone()),
             program,
-            args: lead
-                .into_iter()
-                .chain(args.iter().cloned())
-                .map(Arg::Lit)
-                .collect(),
+            args: lead.into_iter().map(Arg::Lit).chain(args).collect(),
             env: BTreeMap::new(),
             with: Vec::new(),
         }
@@ -518,7 +536,20 @@ impl ProjectTool {
     /// `bin`.
     #[must_use]
     pub fn fix_steps(&self, bin: &str) -> Vec<Step> {
+        if self.fix.is_empty() {
+            return Vec::new();
+        }
         vec![self.step(bin, &self.fix)]
+    }
+
+    /// What runs instead of the check's solution steps, with the entry at
+    /// `bin`: none where it has none.
+    #[must_use]
+    pub fn solution_steps(&self, bin: &str) -> Vec<Step> {
+        if self.solution.is_empty() {
+            return Vec::new();
+        }
+        vec![self.step_with(bin, self.solution.clone())]
     }
 }
 
@@ -926,15 +957,18 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
     // result cache key hashes: a scope switched to another package manager
     // never reuses a result cached under the old one.
     for (scope, settings) in js.units() {
-        let (pm, install, exec): (&str, &[&str], &[&str]) = match settings.package_manager {
+        // A project's own tool runs its installed `node_modules/.bin` entry
+        // under `runtime` ([`ProjectTool::runtime`]).
+        let (pm, install, runtime): (&str, &[&str], &[&str]) = match settings.package_manager {
             PackageManager::Bun => (
                 "bun",
                 &["install", "--frozen-lockfile"],
-                &["x", "--no-install"],
+                &["bun", "--no-install"],
             ),
-            PackageManager::Pnpm => ("pnpm", &["install", "--frozen-lockfile"], &["exec"]),
-            PackageManager::Npm => ("npm", &["ci"], &["exec", "--no", "--"]),
+            PackageManager::Pnpm => ("pnpm", &["install", "--frozen-lockfile"], &[]),
+            PackageManager::Npm => ("npm", &["ci"], &[]),
         };
+        let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
         let install_id = instance_id("js.install", &scope);
         let mut b = Builder {
             ecosystem: Ecosystem::Js,
@@ -953,11 +987,6 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
         if settings.check == JsCheck::Biome {
             const CI: &[&str] = &["ci", "--reporter=github", "--colors=off", "."];
             const FIX: &[&str] = &["check", "--write", "."];
-            let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
-            let runtime: &[&str] = match settings.package_manager {
-                PackageManager::Bun => &["bun", "--no-install"],
-                PackageManager::Pnpm | PackageManager::Npm => &[],
-            };
             let def = b.add(
                 "js.biome",
                 "biome format and lint",
@@ -986,14 +1015,44 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
                 version: owned(&["--version"]),
                 args: owned(CI),
                 fix: owned(FIX),
+                solution: Vec::new(),
+                required: false,
             });
             def.requires = vec![install_id.clone()];
         }
         if settings.typecheck == JsTypecheck::Tsc {
+            const ARGS: &[&str] = &["--noEmit", "--pretty", "false"];
+            // tsc has no tool-map entry: it is always the scope's installed
+            // `node_modules/.bin/tsc`, from the `typescript` its lockfile
+            // pins, so the install comes first and one that did not provide
+            // it is an error naming the install. Never the package manager's
+            // exec, which can run a `tsc` from `PATH` or install first.
+            let project = ProjectTool {
+                tool: "tsc".to_owned(),
+                package: "typescript".to_owned(),
+                bin: "tsc".to_owned(),
+                manager: pm.to_owned(),
+                runtime: owned(runtime),
+                version: owned(&["--version"]),
+                args: owned(ARGS),
+                fix: Vec::new(),
+                // A solution-style tsconfig.json checks nothing itself, so
+                // `tsc --noEmit` passes over it having checked no file;
+                // build mode checks the projects it references. `-b` reads
+                // only the file it is given (no walking up), hence the
+                // explicit path; `--noEmit` with `-b` needs TypeScript 5.6,
+                // and an older one fails with TS5094 rather than passing.
+                solution: [Arg::Lit("-b".to_owned()), Arg::ProjectFile]
+                    .into_iter()
+                    .chain(owned(ARGS).into_iter().map(Arg::Lit))
+                    .collect(),
+                required: true,
+            };
+            let shown = project.shown_bin();
             let def = b.add(
                 "js.typecheck",
                 "tsc --noEmit",
-                vec![Step::new(pm, pm, exec).lits(&["tsc", "--noEmit", "--pretty", "false"])],
+                project.steps(&shown),
                 all_files(),
             );
             def.output = OutputFormat::Tsc;
@@ -1001,18 +1060,8 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             // `tsc --noEmit` with no tsconfig.json in reach prints its help
             // and exits 1: no project was checked, so that is no failure.
             def.project_files = vec!["tsconfig.json".to_owned()];
-            // A solution-style tsconfig.json checks nothing itself, so
-            // `tsc --noEmit` passes over it having checked no file; build
-            // mode checks the projects it references. `-b` reads only the
-            // file it is given (no walking up), hence the explicit path;
-            // `--noEmit` with `-b` needs TypeScript 5.6, and an older one
-            // fails with TS5094 rather than passing.
-            def.solution_steps = vec![
-                Step::new(pm, pm, exec)
-                    .lits(&["tsc", "-b"])
-                    .arg(Arg::ProjectFile)
-                    .lits(&["--noEmit", "--pretty", "false"]),
-            ];
+            def.solution_steps = project.solution_steps(&shown);
+            def.project_tool = Some(project);
         }
         if settings.test == JsTest::Script {
             let def = b.add(
@@ -1606,14 +1655,65 @@ command = ["cargo", "run", "--", "schema"]
         let def = defs.iter().find(|d| d.check == "js.typecheck").unwrap();
         assert_eq!(
             def.steps[0].display(),
-            "pnpm exec tsc --noEmit --pretty false"
+            "node_modules/.bin/tsc --noEmit --pretty false"
         );
         let solution: Vec<String> = def.solution_steps.iter().map(Step::display).collect();
         assert_eq!(
             solution,
-            ["pnpm exec tsc -b {project-file} --noEmit --pretty false"]
+            ["node_modules/.bin/tsc -b {project-file} --noEmit --pretty false"]
         );
         assert_eq!(def.tools(), ["pnpm"]);
+    }
+
+    #[test]
+    fn tsc_always_runs_the_scopes_installed_entry_never_a_package_managers_exec() {
+        let config = Config::parse(
+            "version = 1\n[js]\npackage-manager = \"bun\"\n\
+             [[js.scope]]\npath = \"app\"\n\
+             [[js.scope]]\npath = \"web\"\npackage-manager = \"npm\"\n",
+        )
+        .unwrap();
+        let defs = build(&config);
+        let tsc = |scope: &str| {
+            defs.iter()
+                .find(|d| d.check == "js.typecheck" && d.scope == scope)
+                .unwrap()
+        };
+        let app = tsc("app");
+        assert_eq!(app.requires, ["js.install@app"]);
+        let project = app.project_tool.as_ref().unwrap();
+        assert!(project.required);
+        assert_eq!(project.package, "typescript");
+        assert!(project.fix_steps("x").is_empty());
+        let bin = "/repo/app/node_modules/.bin/tsc";
+        let shown = |steps: &[Step]| steps.iter().map(Step::display).collect::<Vec<_>>();
+        assert_eq!(
+            shown(&project.steps(bin)),
+            [format!("bun --no-install {bin} --noEmit --pretty false")]
+        );
+        assert_eq!(
+            shown(&project.solution_steps(bin)),
+            [format!(
+                "bun --no-install {bin} -b {{project-file}} --noEmit --pretty false"
+            )]
+        );
+        assert_eq!(
+            project.version_step(bin).display(),
+            format!("bun --no-install {bin} --version")
+        );
+        assert_eq!(app.tools(), ["bun"]);
+        let web = tsc("web");
+        assert_eq!(
+            shown(&web.steps),
+            ["node_modules/.bin/tsc --noEmit --pretty false"]
+        );
+        assert_eq!(web.tools(), ["npm"]);
+        for def in [app, web] {
+            for step in def.steps.iter().chain(&def.solution_steps) {
+                let args = step.display();
+                assert!(!args.contains("exec") && !args.contains(" x "), "{args}");
+            }
+        }
     }
 
     #[test]
@@ -1677,11 +1777,12 @@ command = ["cargo", "run", "--", "schema"]
             format!("{bin} ci --reporter=github --colors=off .")
         );
         assert_eq!(step[0].tool.as_deref(), Some("pnpm"));
-        // Every other check's tool comes from the tool map alone.
+        // Every other check's tool comes from the tool map alone, but tsc,
+        // which only ever runs the project's install.
         for def in every_variant() {
             assert_eq!(
                 def.project_tool.is_some(),
-                def.check == "js.biome",
+                def.check == "js.biome" || def.check == "js.typecheck",
                 "{}",
                 def.check
             );
