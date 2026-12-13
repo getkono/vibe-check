@@ -852,13 +852,18 @@ fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
                     // JSON on stdout for the parser, the text report on
                     // stderr for the log; absolute paths, because by default
                     // they are relative to the config file, which may sit
-                    // above the scope.
+                    // above the scope. No per-linter or per-text issue caps:
+                    // an issue the tool does not print cannot be told apart
+                    // from one on the merge base, so a baseline would pass
+                    // a run whose new issue was the one cut.
                     &[
                         "run",
                         "--output.json.path=stdout",
                         "--output.text.path=stderr",
                         "--path-mode=abs",
                         "--show-stats=false",
+                        "--max-issues-per-linter=0",
+                        "--max-same-issues=0",
                     ],
                 )],
                 all_files(),
@@ -1316,6 +1321,17 @@ command = ["cargo", "run", "--", "schema"]
         assert_eq!(vuln.pass_when, PassWhen::ExitZeroAndNoFindings);
         assert_eq!(vuln.output, OutputFormat::Govulncheck);
         assert!(vuln.baseline_default);
+    }
+
+    #[test]
+    fn golangci_lint_prints_every_issue() {
+        // Its default caps (50 per linter, 3 per text) hide issues, and a
+        // hidden new issue would pass under a baseline.
+        let defs = build(&Config::parse("version = 1\n[go]\n").unwrap());
+        let lint = defs.iter().find(|d| d.check == "go.lint").unwrap();
+        let argv = lint.steps[0].display();
+        assert!(argv.contains("--max-issues-per-linter=0"), "{argv}");
+        assert!(argv.contains("--max-same-issues=0"), "{argv}");
     }
 
     #[test]
