@@ -338,6 +338,15 @@ pub struct CheckDef {
     pub needs_base: bool,
     /// Instance ids that must pass first (an install step).
     pub requires: Vec<String>,
+    /// File names the tool reads its project from, looking in the directory
+    /// it runs in and then each one above it: tsc's `tsconfig.json`. Where
+    /// none is in the scope or a directory above it within the repository,
+    /// the check cannot run and errors naming the file, rather than running
+    /// a tool with no project (tsc prints its help and exits 1). Empty for a
+    /// tool that needs no such file. Left out of the serialized form when
+    /// empty, so adding it moved no other check's cache key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_files: Vec<String>,
 }
 
 impl CheckDef {
@@ -409,6 +418,7 @@ impl Builder {
             exclusive: None,
             needs_base: false,
             requires: Vec::new(),
+            project_files: Vec::new(),
         });
         let last = self.defs.len() - 1;
         &mut self.defs[last]
@@ -762,6 +772,9 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             );
             def.output = OutputFormat::Tsc;
             def.requires = vec![install_id.clone()];
+            // `tsc --noEmit` with no tsconfig.json in reach prints its help
+            // and exits 1: no project was checked, so that is no failure.
+            def.project_files = vec!["tsconfig.json".to_owned()];
         }
         if js.test == JsTest::Script {
             let def = b.add(
@@ -1307,6 +1320,18 @@ command = ["cargo", "run", "--", "schema"]
             .filter(|d| d.check == "python.typecheck")
             .count();
         assert_eq!(typechecks, 3);
+    }
+
+    #[test]
+    fn only_tsc_needs_a_project_file() {
+        for def in every_variant() {
+            let expected: &[&str] = if def.check == "js.typecheck" {
+                &["tsconfig.json"]
+            } else {
+                &[]
+            };
+            assert_eq!(def.project_files, expected, "{}", def.check);
+        }
     }
 
     #[test]

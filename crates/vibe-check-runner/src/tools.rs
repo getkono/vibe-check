@@ -433,17 +433,31 @@ const RUSTUP_MARKERS: &[&str] = &[
     "Missing manifest in toolchain",
 ];
 
+/// What follows [`MISE_MARKER`] when mise could not start a program at all:
+/// a shim (or `mise exec`) whose tool is not installed, has no version set,
+/// or cannot be executed. Unlike mise's other errors, these never come from
+/// a program that ran: a repository command (`bun run gen.ts` with `bun` a
+/// mise shim) that prints one never started its toolchain.
+const MISE_EXEC_MARKERS: &[&str] = &[
+    "couldn't exec process",
+    "No version is set for shim",
+    "not installed for shim",
+];
+
 /// Why a process whose stderr is `stderr` could not provision a tool, if it
 /// says so: the process never got as far as checking anything, so its exit
 /// code is no finding about the code. `via_mise` is whether vibe-check ran it
 /// through mise; a program run directly that prints mise's marker (a
-/// repository command that itself calls mise) has run, and failed.
+/// repository command that itself calls mise) has run, and failed, unless
+/// the line is one of [`MISE_EXEC_MARKERS`]: mise could not start the
+/// program, whoever called it.
 #[must_use]
 pub fn provisioning_failure(stderr: &[u8], via_mise: bool) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
     text.lines()
         .any(|line| {
-            (via_mise && line.contains(MISE_MARKER))
+            let mise = line.contains(MISE_MARKER);
+            (mise && (via_mise || MISE_EXEC_MARKERS.iter().any(|m| line.contains(m))))
                 || RUSTUP_MARKERS.iter().any(|m| line.contains(m))
         })
         .then(|| error_excerpt(&text))
@@ -949,6 +963,32 @@ mod tests {
             provisioning_failure(b"mise ERROR task failed\n", false),
             None,
             "only a command vibe-check routed through mise is read for mise's errors"
+        );
+    }
+
+    #[test]
+    fn a_shim_that_cannot_start_its_program_is_a_provisioning_failure_wherever_it_ran() {
+        // A repository command (a freshness command) is run directly; when
+        // its program is a mise shim whose tool is missing, the program never
+        // started, so nothing about the tree was learned.
+        for line in [
+            "mise ERROR \"bun\" couldn't exec process: No such file or directory (os error 2)",
+            "mise ERROR No version is set for shim: bun",
+            "mise ERROR Tool bun@1.2.0 not installed for shim: bun",
+        ] {
+            let stderr = format!("{line}\nmise ERROR Run with --verbose or MISE_VERBOSE=1\n");
+            for via_mise in [false, true] {
+                assert_eq!(
+                    provisioning_failure(stderr.as_bytes(), via_mise).as_deref(),
+                    Some(line),
+                    "via_mise = {via_mise}"
+                );
+            }
+        }
+        // The same words from the program itself, not from mise, are output.
+        assert_eq!(
+            provisioning_failure(b"error: couldn't exec process for build step\n", false),
+            None
         );
     }
 
