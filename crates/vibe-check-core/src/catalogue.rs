@@ -41,6 +41,11 @@ pub enum Arg {
     /// runner fails the step when a manifest cannot be read, or when no
     /// member declares one, since there would be nothing left to check.
     ExcludeWithoutRustVersion,
+    /// The file of [`CheckDef::project_files`] the runner found for the
+    /// scope, as a path relative to the scope (`tsconfig.json`, or
+    /// `../tsconfig.json` for one in a directory above it). For a tool that
+    /// reads only the file in the directory it runs in (`tsc -b`).
+    ProjectFile,
 }
 
 impl fmt::Display for Arg {
@@ -52,6 +57,7 @@ impl fmt::Display for Arg {
             Self::Range => f.write_str("{base}..{head}"),
             Self::Files => f.write_str("{files}"),
             Self::ExcludeWithoutRustVersion => f.write_str("{exclude-without-rust-version}"),
+            Self::ProjectFile => f.write_str("{project-file}"),
         }
     }
 }
@@ -347,6 +353,14 @@ pub struct CheckDef {
     /// empty, so adding it moved no other check's cache key.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub project_files: Vec<String>,
+    /// What runs instead of `steps` when the project file found for the scope
+    /// is a solution-style `tsconfig.json`: one with `references` and no
+    /// inputs of its own (`"files": []`), over which `tsc --noEmit` checks
+    /// no file and exits 0. Build mode checks each referenced project.
+    /// Empty for a check that reads no such file. Left out of the serialized
+    /// form when empty, so adding it moved no other check's cache key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub solution_steps: Vec<Step>,
 }
 
 impl CheckDef {
@@ -372,6 +386,7 @@ impl CheckDef {
             .steps
             .iter()
             .chain(&self.fix)
+            .chain(&self.solution_steps)
             .filter_map(|s| s.tool.as_deref())
             .collect();
         tools.sort_unstable();
@@ -419,6 +434,7 @@ impl Builder {
             needs_base: false,
             requires: Vec::new(),
             project_files: Vec::new(),
+            solution_steps: Vec::new(),
         });
         let last = self.defs.len() - 1;
         &mut self.defs[last]
@@ -775,6 +791,18 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             // `tsc --noEmit` with no tsconfig.json in reach prints its help
             // and exits 1: no project was checked, so that is no failure.
             def.project_files = vec!["tsconfig.json".to_owned()];
+            // A solution-style tsconfig.json checks nothing itself, so
+            // `tsc --noEmit` passes over it having checked no file; build
+            // mode checks the projects it references. `-b` reads only the
+            // file it is given (no walking up), hence the explicit path;
+            // `--noEmit` with `-b` needs TypeScript 5.6, and an older one
+            // fails with TS5094 rather than passing.
+            def.solution_steps = vec![
+                Step::new(pm, pm, exec)
+                    .lits(&["tsc", "-b"])
+                    .arg(Arg::ProjectFile)
+                    .lits(&["--noEmit", "--pretty", "false"]),
+            ];
         }
         if js.test == JsTest::Script {
             let def = b.add(
@@ -1331,7 +1359,30 @@ command = ["cargo", "run", "--", "schema"]
                 &[]
             };
             assert_eq!(def.project_files, expected, "{}", def.check);
+            assert_eq!(
+                def.solution_steps.is_empty(),
+                def.check != "js.typecheck",
+                "{}",
+                def.check
+            );
         }
+    }
+
+    #[test]
+    fn tsc_checks_a_solution_style_project_in_build_mode_from_its_path() {
+        let config = Config::parse("version = 1\n[js]\npackage-manager = \"pnpm\"\n").unwrap();
+        let defs = build(&config);
+        let def = defs.iter().find(|d| d.check == "js.typecheck").unwrap();
+        assert_eq!(
+            def.steps[0].display(),
+            "pnpm exec tsc --noEmit --pretty false"
+        );
+        let solution: Vec<String> = def.solution_steps.iter().map(Step::display).collect();
+        assert_eq!(
+            solution,
+            ["pnpm exec tsc -b {project-file} --noEmit --pretty false"]
+        );
+        assert_eq!(def.tools(), ["pnpm"]);
     }
 
     #[test]

@@ -26,5 +26,6 @@ pub mod git;
 pub mod guard;
 pub mod parse;
 pub mod prepare;
+mod project;
 pub mod store;
 pub mod tools;
