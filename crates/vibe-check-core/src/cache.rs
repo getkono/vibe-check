@@ -153,6 +153,13 @@ mod tests {
     }
 
     #[test]
+    fn the_key_moves_with_the_fmt_toolchain_choice() {
+        let stable = def("rust.fmt", "version = 1\n[rust]\n");
+        let nightly = def("rust.fmt", "version = 1\n[rust]\nfmt = \"nightly\"\n");
+        assert_ne!(key(&stable, &inputs("a")), key(&nightly, &inputs("a")));
+    }
+
+    #[test]
     fn advisory_checks_are_never_cached() {
         let advisories = def("rust.advisories", "version = 1\n[rust]\n");
         assert_eq!(key(&advisories, &inputs("a")), None);

@@ -19,6 +19,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | [cargo-hack](https://github.com/taiki-e/cargo-hack) | check | `github:taiki-e/cargo-hack` | 0.6.48 | `rust.msrv`, `rust.powerset` |
 | [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) | check | `github:taiki-e/cargo-llvm-cov` | 0.9.4 | `rust.coverage` |
 | [cargo-nextest](https://nexte.st) | check | `aqua:nextest-rs/nextest/cargo-nextest` | 0.9.152 | `rust.test` |
+| [cargo-nightly](https://rust-lang.github.io/rustup/concepts/channels.html) | toolchain | native installer | repository pin | `rust.fmt` |
 | [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) | check | `github:obi1kenobi/cargo-semver-checks` | 0.52.0 | `rust.semver` |
 | [cargo-shear](https://github.com/Boshen/cargo-shear) | check | `github:Boshen/cargo-shear` | 1.14.1 | `rust.unused-deps` |
 | [convco](https://github.com/convco/convco) | check | `github:convco/convco` | 0.7.2 | `repo.commits` |
@@ -69,7 +70,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | `rust.coverage` | rust | line coverage threshold | `cargo-llvm-cov` | `exit-code` |  |
 | `rust.deny` | rust | cargo-deny bans, licenses and sources | `cargo-deny` | `cargo-deny` |  |
 | `rust.docs` | rust | rustdoc with warnings denied | `cargo` | `cargo-json` |  |
-| `rust.fmt` | rust | rustfmt formatting | `cargo` | `path-list` |  |
+| `rust.fmt` | rust | rustfmt formatting | `cargo`, `cargo-nightly` | `rustfmt` |  |
 | `rust.msrv` | rust | build the library and binaries at the declared rust-version | `cargo-hack` | `cargo-json` |  |
 | `rust.powerset` | rust | every feature combination builds | `cargo-hack` | `cargo-json` |  |
 | `rust.semver` | rust | cargo-semver-checks against the merge base | `cargo-semver-checks` | `exit-code` |  |

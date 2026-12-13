@@ -247,7 +247,7 @@ impl Provisioner {
     /// The `[tools]` key the repository pins `id` under, if it does.
     fn repo_key(&self, id: &str, def: &ToolDef) -> Option<&str> {
         let alias = match id {
-            "cargo" => Some("rust"),
+            "cargo" | "cargo-nightly" => Some("rust"),
             "npm" => Some("node"),
             _ => None,
         };
@@ -345,6 +345,27 @@ impl Provisioner {
         )
     }
 
+    /// The command that installs rustup's current nightly toolchain with
+    /// rustfmt, for [`NIGHTLY_TOOL`] steps. Routed as those steps are.
+    #[must_use]
+    pub fn rust_nightly_install(&self) -> (String, Vec<String>) {
+        self.command(
+            Some(NIGHTLY_TOOL),
+            "rustup",
+            &[
+                "toolchain",
+                "install",
+                "nightly",
+                "--profile",
+                "minimal",
+                "--component",
+                "rustfmt",
+                "--no-self-update",
+            ]
+            .map(str::to_owned),
+        )
+    }
+
     /// How to install a tool, for an error message.
     #[must_use]
     pub fn install_hint(&self, tool: &str) -> String {
@@ -361,6 +382,11 @@ impl Provisioner {
         }
     }
 }
+
+/// The tool-map id of rustup's nightly toolchain. A step that names it runs
+/// `cargo +nightly`, and the engine installs nightly once before any check
+/// starts, instead of the toolchain the scope's toolchain file names.
+pub const NIGHTLY_TOOL: &str = "cargo-nightly";
 
 /// The files rustup reads a directory's toolchain from.
 pub const RUST_TOOLCHAIN_FILES: &[&str] = &["rust-toolchain.toml", "rust-toolchain"];
