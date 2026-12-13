@@ -133,6 +133,10 @@ impl Fixture {
     }
 
     fn run(&self) -> Report {
+        self.run_with(ResultCache::new(None))
+    }
+
+    fn run_with(&self, cache: ResultCache) -> Report {
         let prepared = prepare::prepare(&Request {
             root: self.repo.root().to_owned(),
             select: vec!["rust".to_owned()],
@@ -163,7 +167,7 @@ impl Fixture {
             prepared,
             provisioner,
             Arc::new(PathExec::new(self.stubs.path())),
-            ResultCache::new(None),
+            cache,
             options,
         ))
     }
@@ -324,4 +328,46 @@ fn an_edit_made_before_the_run_is_not_blamed_on_it() {
         !report.results.iter().any(|r| r.id == engine::TREE_CHECK),
         "{report:#?}"
     );
+}
+
+fn outcome(report: &Report, id: &str) -> Outcome {
+    report
+        .results
+        .iter()
+        .find(|r| r.id == id)
+        .unwrap_or_else(|| panic!("no {id}: {report:#?}"))
+        .outcome
+}
+
+#[test]
+fn a_run_that_changed_a_tracked_file_stores_no_pass_in_the_cache() {
+    let f = Fixture::new(MISE_TOML);
+    let cache = tempfile::tempdir().unwrap();
+    let cache = Utf8Path::from_path(cache.path()).unwrap().to_owned();
+    let cached = || ResultCache::new(Some(cache.clone()));
+
+    // A clean run stores its passes: the re-run below is not vacuous.
+    assert_eq!(outcome(&f.run_with(cached()), "rust.test"), Outcome::Pass);
+    assert_eq!(outcome(&f.run_with(cached()), "rust.test"), Outcome::Cached);
+
+    let f = Fixture::new(MISE_TOML);
+    std::fs::write(f.state().join("touch"), "hk.pkl").unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cache = Utf8Path::from_path(cache.path()).unwrap().to_owned();
+    let cached = || ResultCache::new(Some(cache.clone()));
+    let first = f.run_with(cached());
+    assert_eq!(outcome(&first, "rust.test"), Outcome::Pass);
+    assert_eq!(outcome(&first, engine::TREE_CHECK), Outcome::Error);
+
+    // The same commit again, as a fresh checkout would have it.
+    f.repo.git(&["checkout", "--", "hk.pkl"]);
+    assert_eq!(status(&f.repo), "");
+    let again = f.run_with(cached());
+    assert_eq!(
+        outcome(&again, "rust.test"),
+        Outcome::Pass,
+        "a pass from the run that rewrote hk.pkl was served from the cache"
+    );
+    assert_eq!(outcome(&again, engine::TREE_CHECK), Outcome::Error);
+    assert_eq!(again.exit_code(), 1, "the re-run still blocks");
 }

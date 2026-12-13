@@ -54,7 +54,11 @@
 //! before the checks that rewrite tracked files on purpose (freshness
 //! commands, whose own diff reports what they changed), and is off under
 //! `--fix`, whose job is to rewrite them. A state that cannot be read is an
-//! error too: "could not look" is not "nothing changed".
+//! error too: "could not look" is not "nothing changed". Passes are stored
+//! in the result cache only once the run is over, and only when the guard
+//! saw nothing change: a pass keyed on the inputs before a rewrite would
+//! otherwise come back cached on a re-run, which then rewrites nothing and
+//! reports no error.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -158,6 +162,11 @@ impl TreeGuard {
         self.last = now;
     }
 
+    /// Whether every read succeeded and no tracked file changed.
+    fn clean(&self) -> bool {
+        self.last.is_ok() && self.changed.is_empty()
+    }
+
     /// The error to report, if a tracked file changed or the state could
     /// not be read.
     fn result(self) -> Option<CheckResult> {
@@ -241,6 +250,9 @@ struct Engine {
     /// The inherited environment every check's tools see, as it enters the
     /// cache key: read once, so every check in a run keys on the same values.
     key_env: Vec<(String, String)>,
+    /// Results to store in the cache once the run is over, each under its
+    /// key: held back so a run that changed a tracked file stores none.
+    pending: Mutex<Vec<(String, CheckResult)>>,
 }
 
 /// The last lines of a process's output, stdout read as `format` would
@@ -865,8 +877,10 @@ impl Engine {
             result.outcome = Outcome::Waived;
             result.waiver = Some(waiver.clone());
         }
-        if let Some(key) = &key {
-            self.cache.put(key, &result);
+        if let Some(key) = key
+            && let Ok(mut pending) = self.pending.lock()
+        {
+            pending.push((key, result.clone()));
         }
         result
     }
@@ -1094,6 +1108,7 @@ pub async fn run(
         base_tree: OnceCell::new(),
         base_dir: Mutex::new(None),
         key_env: keyed_env(std::env::vars()),
+        pending: Mutex::new(Vec::new()),
     });
 
     let semaphore = Arc::new(Semaphore::new(jobs));
@@ -1168,6 +1183,16 @@ pub async fn run(
         }
     }
     engine.cleanup().await;
+    // A pass from a run that changed a tracked file was keyed on the inputs
+    // before the change; stored, it would be served as cached on a re-run
+    // that no longer rewrites anything, and the tree error would vanish.
+    if guard.as_ref().is_none_or(TreeGuard::clean)
+        && let Ok(mut pending) = engine.pending.lock()
+    {
+        for (key, result) in pending.drain(..) {
+            engine.cache.put(&key, &result);
+        }
+    }
     results.extend(guard.and_then(TreeGuard::result));
 
     // A check whose task was lost entirely still appears, as an error.
