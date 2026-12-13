@@ -64,6 +64,13 @@ These need repository or organisation admin rights and are not automated.
    request triggers CI.
    Releases work without it.
 
+## If master becomes protected
+
 Nothing in the release chain pushes to `master`; it writes tags and releases
 only. A ruleset or merge queue on `master` does not affect it, but a ruleset
 that restricts tags would.
+
+Use a merge queue rather than "require branches to be up to date": the queue
+re-checks against current `master` without making anyone wait. `ci.yml`
+already runs on `merge_group`, which must exist before the queue is enabled,
+or queued pull requests never get their required check.
