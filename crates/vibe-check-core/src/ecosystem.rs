@@ -86,14 +86,20 @@ impl Detected {
     /// The first marker file found for an ecosystem, for error messages.
     #[must_use]
     pub fn evidence(&self, ecosystem: Ecosystem) -> Option<Utf8PathBuf> {
-        let dir = self.roots.get(&ecosystem)?.iter().next()?;
-        let marker = ecosystem.marker()?;
-        Some(if dir == "." {
-            Utf8PathBuf::from(marker)
-        } else {
-            dir.join(marker)
-        })
+        marker_path(ecosystem, self.roots.get(&ecosystem)?.iter().next()?)
     }
+}
+
+/// The repository-relative path of an ecosystem's marker file in a detected
+/// directory (`.` for the root), for error messages.
+#[must_use]
+pub fn marker_path(ecosystem: Ecosystem, dir: &Utf8Path) -> Option<Utf8PathBuf> {
+    let marker = ecosystem.marker()?;
+    Some(if dir == "." {
+        Utf8PathBuf::from(marker)
+    } else {
+        dir.join(marker)
+    })
 }
 
 /// Directories whose contents never mark an ecosystem: vendored or generated
