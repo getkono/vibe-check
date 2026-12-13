@@ -250,7 +250,10 @@ mod tests {
     use vibe_check_testkit::TestRepo;
 
     fn diverged() -> (TestRepo, String) {
-        let mut repo = TestRepo::init();
+        diverged_in(TestRepo::init())
+    }
+
+    fn diverged_in(mut repo: TestRepo) -> (TestRepo, String) {
         repo.write("src/lib.rs", "pub fn safe() {}\n");
         repo.write(
             "src/original.rs",
@@ -310,6 +313,38 @@ mod tests {
         assert_eq!(head.sha, repo.rev_parse("HEAD"));
         // The fixture's second commit is stamped 2020-01-01T00:02:00Z.
         assert_eq!(head.committer_date.as_second(), 1_577_836_920);
+    }
+
+    #[test]
+    fn a_sha256_repository_reads_like_a_sha1_one() {
+        let (mut repo, base) = diverged_in(TestRepo::init_sha256());
+        assert_eq!(base.len(), 64, "the fixture is a SHA-256 repository");
+        repo.checkout("master");
+        repo.write("unrelated.rs", "x");
+        repo.commit("chore: unrelated");
+        repo.checkout("feature");
+
+        assert_eq!(
+            toplevel(repo.root()).unwrap().canonicalize_utf8().unwrap(),
+            repo.root().canonicalize_utf8().unwrap()
+        );
+        assert_eq!(resolve(repo.root(), "master~1").unwrap(), base);
+        assert_eq!(merge_base(repo.root(), "master", "feature").unwrap(), base);
+        let paths: Vec<String> = changed_paths(repo.root(), "master", "feature")
+            .unwrap()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(paths, ["src/lib.rs", "src/original.rs", "src/renamed.rs"]);
+        assert_eq!(
+            blob_at_rev(repo.root(), &base, Utf8Path::new("src/lib.rs"))
+                .unwrap()
+                .unwrap(),
+            b"pub fn safe() {}\n"
+        );
+        let head = commit(repo.root(), "HEAD").unwrap().unwrap();
+        assert_eq!(head.sha, repo.rev_parse("HEAD"));
+        assert!(head.message.contains("Vibe-Check-Waive: repo.typos (why)"));
     }
 
     #[test]

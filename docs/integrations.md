@@ -70,7 +70,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | `rust.deny` | rust | cargo-deny bans, licenses and sources | `cargo-deny` | `cargo-deny` |  |
 | `rust.docs` | rust | rustdoc with warnings denied | `cargo` | `cargo-json` |  |
 | `rust.fmt` | rust | rustfmt formatting | `cargo` | `path-list` |  |
-| `rust.msrv` | rust | build at the declared rust-version | `cargo-hack` | `cargo-json` |  |
+| `rust.msrv` | rust | build the library and binaries at the declared rust-version | `cargo-hack` | `cargo-json` |  |
 | `rust.powerset` | rust | every feature combination builds | `cargo-hack` | `cargo-json` |  |
 | `rust.semver` | rust | cargo-semver-checks against the merge base | `cargo-semver-checks` | `exit-code` |  |
 | `rust.test` | rust | tests with cargo-nextest, then doctests; tests with cargo test | `cargo`, `cargo-nextest` | `rust-tests` |  |
