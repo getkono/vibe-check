@@ -1044,6 +1044,21 @@ command = ["cargo", "run", "--", "schema"]
     }
 
     #[test]
+    fn every_variant_covers_every_known_check() {
+        let mut ids: Vec<String> = every_variant().into_iter().map(|d| d.check).collect();
+        ids.dedup();
+        let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
+        known.sort();
+        assert_eq!(ids, known);
+        // Each package manager and type checker contributes its own variant.
+        let typechecks = every_variant()
+            .into_iter()
+            .filter(|d| d.check == "python.typecheck")
+            .count();
+        assert_eq!(typechecks, 3);
+    }
+
+    #[test]
     fn instance_ids_are_unique_and_sorted() {
         let mut config = everything();
         if let Some(rust) = config.rust.as_mut() {

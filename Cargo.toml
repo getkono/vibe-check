@@ -21,7 +21,7 @@ edition      = "2024"
 # MEASURED, not asserted. Two separate floors were found, and cargo takes the
 # higher of them:
 #
-#   * Our own source floor is 1.91. `crates/vibe-check-cli/src/panic.rs:173`
+#   * Our own source floor is 1.91. `crates/vibe-check-cli/src/panic.rs`
 #     calls `PanicHookInfo::payload_as_str()`, stabilized in 1.91; at 1.90 with
 #     `--ignore-rust-version` the workspace stops at `error[E0658]: use of
 #     unstable library feature 'panic_payload_as_str'`, and that one line is
