@@ -34,7 +34,7 @@ edition      = "2024"
 #     unstable library feature 'panic_payload_as_str'`, and that one line is
 #     the whole of it. The flag is needed to see it: without it the karet
 #     floor below rejects 1.90 first and no compiler ever runs.
-#   * `karet-core` and `karet-vcs` 0.6.0 both declare `rust-version = "1.92"`.
+#   * `karet-vcs` 0.8.0 declares `rust-version = "1.92"`.
 #     That is a declaration rather than a compile error — pass
 #     `--ignore-rust-version` and 1.91 builds the tree clean — but cargo
 #     enforces it for anyone who does not, so a consumer on 1.91 gets
@@ -49,15 +49,15 @@ edition      = "2024"
 # Two components, not three. The floor is a language-and-library fact, so
 # 1.92.0 and 1.92.7 are the same fact; naming a patch level would refuse a
 # toolchain for a reason that has nothing to do with whether the code compiles.
-# `rust-toolchain.toml` still pins 1.97.1 — that pin is about reproducing a
-# verdict, not about what a consumer must have, and the two are allowed to
-# differ now that each says something true.
+# `rust-toolchain.toml` floats `stable`: that file says what we build with day
+# to day, this line says what a consumer must have, and the two are allowed to
+# differ because each says something true.
 #
 # This is the "make the claim true" branch of #94, and the half that keeps it
 # true is in CI: the `msrv` job in `.github/workflows/ci.yml` reads this line
 # and runs `cargo check --workspace --all-targets --all-features` at whatever
 # it says, on every run of the workflow, alongside the `quality` job that runs
-# at the pin. It reads the number rather than repeating it so that lowering
+# on current stable. It reads the number rather than repeating it so that lowering
 # this line cannot leave the job testing the old one. A stated MSRV that nothing exercises is a promise nobody tests, which is
 # the defect #94 was filed about; raising the real floor now fails that job on
 # the pull request that raised it rather than drifting silently. If it fails,
@@ -116,13 +116,14 @@ vibe-check-testkit = { path = "crates/vibe-check-testkit" }
 # on any karet crate either — it pulls ratatui, a terminal UI, into a headless
 # process. Both bans are asserted, not just stated here:
 # `crates/vibe-check-model/tests/no_key_parser_or_tui_in_the_tree.rs`.
-karet-vcs = { version = "0.6.0", default-features = false }
+karet-vcs = { version = "0.8.0", default-features = false }
 # NOT declared: karet-core, karet-diff, karet-filetype.
 #
 # This previously carried a second reason — that `karet-vcs` 0.2.2 pinned
 # `karet-core` 0.2.2, so naming a newer one would link both semver-incompatible
-# copies and make a `Span` from one not a `Span` from the other. A synchronized
-# 0.6.0 retires that argument, but the other one stands on its own: we do not
+# copies and make a `Span` from one not a `Span` from the other. Synchronized
+# releases retired that argument, and 0.8.0 no longer links karet-core at all,
+# but the other one stands on its own: we do not
 # need the crate. `vibe-check-model` defines its own `Location`, carrying a blob
 # hash and an enclosing item path so a location stays resolvable after a
 # force-push; karet's coordinates describe a live editor buffer and carry
@@ -145,7 +146,7 @@ smol_str = { version = "0.3.6", features = ["serde"] }
 # Calendar dates and timestamps. Used for display and for skip `expires`; note
 # that time-dependent *decisions* read the head commit's committer date, never
 # the wall clock (see the determinism rules).
-jiff = { version = "0.2.35", features = ["serde"] }
+jiff = { version = "1.1.1", features = ["serde"] }
 # UTF-8-only paths. Non-UTF-8 paths are rejected explicitly rather than being
 # lossily converted, because a lossy path silently changes crate attribution.
 camino = { version = "1.2.5", features = ["serde1"] }
@@ -160,13 +161,11 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 eyre               = "0.6.12"
 color-eyre         = "0.6.5"
 
-# --- schema / digests -------------------------------------------------------
-# Declared ahead of its first use; no crate depends on it yet. #22 generates the
-# bundle JSON Schema from the Rust types, commits it, and adds the test
-# asserting the regenerated schema is a superset of the committed one — which is
-# what will stop the schema drifting from the parser.
-schemars = "1.2.2"
-blake3   = "1.8.6"
+# --- digests ----------------------------------------------------------------
+# NOT declared: schemars. The rewrite's config types derive their JSON Schema
+# through it, and it returns in that commit. Declared ahead of its first use it
+# was only an `unused workspace dependency` warning from cargo.
+blake3 = "1.8.6"
 
 # --- application-only -------------------------------------------------------
 clap = { version = "4.6.6", features = ["derive", "env"] }
@@ -182,6 +181,11 @@ clap = { version = "4.6.6", features = ["derive", "env"] }
 # `default-features = false` drops `proc-macro`: these are ordinary test
 # binaries, not macros, and they have no business linking the proc-macro bridge.
 # `full` and `visit` are what make `parse_file` and the `Visit` walk available.
+#
+# Held on 2.x deliberately. syn 3 reshapes `Receiver` and `ItemImpl::trait_`,
+# which the guards in `crates/vibe-check-model/tests/common/mod.rs` read, and
+# the runner rewrite deletes those guards along with this pin and
+# `proc-macro2`'s. Porting code that is about to be removed buys nothing.
 syn = { version = "2.0.119", default-features = false, features = [
   "parsing",
   "full",
@@ -194,8 +198,9 @@ syn = { version = "2.0.119", default-features = false, features = [
 # macro is an `impl` in every expansion of it.
 proc-macro2 = { version = "1.0.107", default-features = false }
 proptest = "1.11.0"
-insta    = { version = "1.48.0", features = ["json", "redactions"] }
 tempfile = "3.27.0"
+# NOT declared: insta. Nothing snapshot-tests today; it returns in the same
+# commit as its first snapshot, as schemars, karet-diff and karet-filetype do.
 
 # Workspace-wide lint policy. Libraries inherit this via `[lints] workspace = true`.
 [workspace.lints.rust]

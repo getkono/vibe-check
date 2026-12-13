@@ -13,8 +13,9 @@
 //! bans the *types* `std::time::SystemTime` and `std::time::Instant`, which is
 //! what closes the spellings that never say `now`: `UNIX_EPOCH.elapsed()`,
 //! `duration_since(UNIX_EPOCH)`, and whatever the next one turns out to be. It
-//! bans `Timestamp::now`, `Zoned::now`, and `TimeZone::system`/`try_system`,
-//! the `TZ` read that can move a civil date by a day.
+//! bans `Timestamp::now`, `ZonedDateTime::now`, and
+//! `TimeZone::system`/`try_system`/`try_system_with_tz_env`, the `TZ` read
+//! that can move a civil date by a day.
 //!
 //! This test is the second line, and it is deliberately not a superset. It
 //! reaches exactly one thing the lint does not: **a name that resolves to no
@@ -443,7 +444,7 @@ fn the_scanner_sees_the_calls_that_matter() {
     // read before `string_literal` learned the byte and C prefixes.
     let sample = r##"
 let at = jiff::Timestamp::now();
-let zoned = jiff::Zoned::now();
+let zoned = jiff::ZonedDateTime::now();
 let since = std::time::SystemTime::UNIX_EPOCH.elapsed();
 let measured = Instant::now();
 tracing::info!("generated at {}", Timestamp::now());
@@ -474,7 +475,7 @@ fn the_zone_read_is_the_lints_job_and_not_this_scanners() {
     // resolves the path exactly. Asserted so that a later reader learns the
     // division of labour here rather than assuming a hole.
     let sample = r##"
-let local = at.to_zoned(jiff::tz::TimeZone::system()).date();
+let local = at.to_zoned_datetime(jiff::tz::TimeZone::system()).date();
 "##;
 
     assert!(
