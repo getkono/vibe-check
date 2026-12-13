@@ -132,6 +132,12 @@ members are allowed to break, and a gate that followed it would stop checking
 the other members without saying so. To leave a directory out, list it in the
 workspace's `exclude`, or give each workspace its own `rust.scope`.
 
+Every Rust check except `rust.fmt` runs cargo with `--locked` (`rust.semver`
+runs `cargo fetch --locked` first, as cargo-semver-checks takes no such flag),
+so a check never rewrites `Cargo.lock`. A lockfile that does not match the
+manifests fails the check, and so does a missing one: commit `Cargo.lock`, for
+a library too.
+
 ## `[js]`
 
 | Key | Type | Default | Meaning |
