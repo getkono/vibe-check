@@ -19,7 +19,10 @@ run with `MISE_LOCKFILE=false` and `MISE_NO_HOOKS=1`, so mise neither rewrites
 that changes anyway while checks run is an ERROR, `vibe-check.tree`, naming the
 file and the checks that ran meanwhile; vibe-check never reverts it.
 `[[repo.freshness]]` commands, which rewrite files on purpose, and `--fix` are
-exempt.
+exempt. mise cannot run locked mode with lockfiles off, so a repository whose
+mise configuration sets `locked = true` gets an ERROR on every check that needs
+a tool from mise; vibe-check does not switch locked mode off for you. Remove
+it, or run with `--tools path` and provision the tools yourself.
 
 ## GitHub Actions
 

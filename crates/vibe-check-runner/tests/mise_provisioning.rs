@@ -12,7 +12,8 @@
 //! `MISE_NO_HOOKS=1`), it also does what mise did to the getkono/kynos and
 //! kynos-bench trial clones: extends a tracked `mise.lock` with entries for
 //! other platforms, and runs the configuration's `postinstall` hook, which
-//! here rewrites a tracked `hk.pkl`.
+//! here rewrites a tracked `hk.pkl`. Like mise, it refuses every install
+//! when the repository turns locked mode on and lockfiles are off.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -54,6 +55,11 @@ fn mise(state: &Utf8Path) -> String {
     format!(
         r#"echo "mise $* [$MISE_GLOBAL_CONFIG_FILE] [$MISE_SYSTEM_CONFIG_FILE] [$MISE_CEILING_PATHS]" >> {state}/log
 [ "$1" = exec ] || exit 2
+if grep -q '^locked = true' mise.toml && [ "$MISE_LOCKFILE" = false ] && [ "$MISE_LOCKED" != false ]; then
+  echo 'mise ERROR locked mode requires lockfile to be enabled' >&2
+  echo 'hint: Remove `lockfile = false` or set `lockfile = true`, or disable locked mode' >&2
+  cat {state}/footer >&2; exit 1
+fi
 [ "$MISE_LOCKFILE" = false ] || [ ! -e mise.lock ] || echo '[[tools.other-platform]]' >> mise.lock
 [ "$MISE_NO_HOOKS" = 1 ] || echo 'hooks installed' >> hk.pkl
 shift
@@ -370,4 +376,27 @@ fn a_run_that_changed_a_tracked_file_stores_no_pass_in_the_cache() {
     );
     assert_eq!(outcome(&again, engine::TREE_CHECK), Outcome::Error);
     assert_eq!(again.exit_code(), 1, "the re-run still blocks");
+}
+
+#[test]
+fn a_repository_in_locked_mode_is_an_error_naming_the_conflict() {
+    let f = Fixture::new(&format!("[settings]\nlocked = true\n\n{MISE_TOML}"));
+    let report = f.run();
+    for id in DENY {
+        let result = report
+            .results
+            .iter()
+            .find(|r| r.id == *id)
+            .unwrap_or_else(|| panic!("no {id}: {report:#?}"));
+        assert_eq!(result.outcome, Outcome::Error, "{report:#?}");
+        assert!(
+            result.summary.contains(tools::LOCKED_CONFLICT)
+                && result
+                    .summary
+                    .contains("locked mode requires lockfile to be enabled"),
+            "{}",
+            result.summary
+        );
+    }
+    assert_eq!(report.exit_code(), 1, "locked mode is not switched off");
 }
