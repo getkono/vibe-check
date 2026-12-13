@@ -1,0 +1,4 @@
+   Compiling demo v0.1.0 (/repo)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.25s
+   Doc-tests demo
+error: doctest failed, to rerun pass `--doc`

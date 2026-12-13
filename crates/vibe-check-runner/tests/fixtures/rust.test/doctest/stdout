@@ -1,0 +1,25 @@
+
+running 1 test
+test src/lib.rs - double (line 23) ... FAILED
+
+failures:
+
+---- src/lib.rs - double (line 23) stdout ----
+Test executable failed (exit status: 101).
+
+stderr:
+
+thread 'main' (2652920) panicked at /home/user/.cache/tmp/rustdoctestZbLdw9/doctest_bundle_2024.rs:6:1:
+assertion `left == right` failed
+  left: 4
+ right: 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+
+failures:
+    src/lib.rs - double (line 23)
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.19s; merged doctests compilation took 0.18s

@@ -1,0 +1,22 @@
+    Updating crates.io index
+     Locking 6 packages to highest Rust 1.85 compatible versions
+      Adding time v0.1.45 (available: v0.3.45)
+      Adding wasi v0.10.0+wasi-snapshot-preview1 (available: v0.10.2+wasi-snapshot-preview1)
+ Downloading crates ...
+  Downloaded time v0.1.45
+    Blocking waiting for file lock on package cache
+   Compiling libc v0.2.191
+    Checking time v0.1.45
+    Checking demo v0.1.0 (/repo)
+error: could not compile `demo` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `demo` (lib test) due to 1 previous error
+warning: unused dependency `time`
+ --> Cargo.toml:8:1
+  |
+8 | time = "=0.1.45"
+  | ^^^^^^^^^^^^^^^^
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `time`
+warning: `demo` (manifest) generated 1 warning

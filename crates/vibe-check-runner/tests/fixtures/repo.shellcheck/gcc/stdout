@@ -1,0 +1,3 @@
+scripts/a.sh:2:6: note: Double quote to prevent globbing and word splitting. [SC2086]
+scripts/a.sh:3:6: warning: x is referenced but not assigned. [SC2154]
+scripts/a.sh:3:6: note: Double quote to prevent globbing and word splitting. [SC2086]

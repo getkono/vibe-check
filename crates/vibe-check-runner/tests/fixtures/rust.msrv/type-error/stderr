@@ -1,0 +1,15 @@
+info: running `rustup run 1.100 cargo check --all-targets --all-features --message-format=json` on demo (1/1)
+    Checking demo v0.1.0 (/repo)
+error: could not compile `demo` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `demo` (lib test) due to 1 previous error
+warning: unused dependency `time`
+ --> Cargo.toml:8:1
+  |
+8 | time = "=0.1.45"
+  | ^^^^^^^^^^^^^^^^
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `time`
+warning: `demo` (manifest) generated 1 warning
+error: process didn't exit successfully: `rustup run 1.100 cargo check --all-targets --all-features --message-format=json --manifest-path Cargo.toml` (exit status: 101)
