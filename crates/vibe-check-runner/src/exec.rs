@@ -82,6 +82,50 @@ pub const INHERITED: &[&str] = &[
 /// Prefixes of variables passed through: mise's own configuration.
 pub const INHERITED_PREFIXES: &[&str] = &["MISE_"];
 
+/// Inherited variables that cannot change a check's result, and so stay out
+/// of the result-cache key: where caches, temporary files and the user's
+/// session live, how the network is reached, and `PATH`, whose effect is
+/// already in the key as the probed version of every tool the check runs.
+/// Every other inherited variable (`RUSTFLAGS`, `GOFLAGS`,
+/// `CARGO_TARGET_DIR`, `MISE_*`, ...) is part of the key, so a variable added
+/// to [`INHERITED`] is keyed until someone argues it belongs here.
+pub const NOT_KEYED: &[&str] = &[
+    "COMSPEC",
+    "GOCACHE",
+    "GOMODCACHE",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "LOGNAME",
+    "NO_PROXY",
+    "NPM_CONFIG_CACHE",
+    "PATH",
+    "PATHEXT",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "SYSTEMROOT",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USER",
+    "UV_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+/// The inherited variables a cached result depends on, sorted: what
+/// [`child_env`] passes through from `parent`, less [`NOT_KEYED`].
+#[must_use]
+pub fn keyed_env(parent: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+    child_env(parent, &BTreeMap::new())
+        .into_iter()
+        .filter(|(k, _)| !NOT_KEYED.contains(&k.as_str()))
+        .collect()
+}
+
 /// A described, not-yet-performed subprocess.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ProcessPlan {
@@ -305,6 +349,24 @@ mod tests {
             env.keys().map(String::as_str).collect::<Vec<_>>(),
             ["MISE_DATA_DIR", "PATH", "TZ"]
         );
+    }
+
+    #[test]
+    fn build_flags_are_keyed_and_cache_locations_are_not() {
+        let parent = [
+            ("PATH".to_owned(), "/bin".to_owned()),
+            ("RUSTFLAGS".to_owned(), "-Dwarnings".to_owned()),
+            ("GOFLAGS".to_owned(), "-tags=x".to_owned()),
+            ("CARGO_TARGET_DIR".to_owned(), "/t".to_owned()),
+            ("UV_CACHE_DIR".to_owned(), "/c".to_owned()),
+            ("GITHUB_TOKEN".to_owned(), "secret".to_owned()),
+        ];
+        let keyed = keyed_env(parent);
+        assert_eq!(
+            keyed.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["CARGO_TARGET_DIR", "GOFLAGS", "RUSTFLAGS"]
+        );
+        assert!(NOT_KEYED.iter().all(|k| INHERITED.contains(k)));
     }
 
     #[cfg(unix)]

@@ -32,7 +32,7 @@ use vibe_check_core::plan::PlannedCheck;
 use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
 
 use crate::clock::Stopwatch;
-use crate::exec::{Exec, ExecError, ProcessOutput, ProcessPlan};
+use crate::exec::{Exec, ExecError, ProcessOutput, ProcessPlan, keyed_env};
 use crate::git;
 use crate::guard::caught;
 use crate::parse;
@@ -81,6 +81,9 @@ struct Engine {
     hashes: Mutex<BTreeMap<Utf8PathBuf, String>>,
     base_tree: OnceCell<Result<Utf8PathBuf, String>>,
     base_dir: Mutex<Option<tempfile::TempDir>>,
+    /// The inherited environment every check's tools see, as it enters the
+    /// cache key: read once, so every check in a run keys on the same values.
+    key_env: Vec<(String, String)>,
 }
 
 fn tail(output: &ProcessOutput) -> String {
@@ -524,6 +527,7 @@ impl Engine {
                     tool_versions: versions,
                     files: hashed,
                     range,
+                    env: self.key_env.clone(),
                 },
             )
         };
@@ -645,6 +649,7 @@ pub async fn run(
         hashes: Mutex::new(BTreeMap::new()),
         base_tree: OnceCell::new(),
         base_dir: Mutex::new(None),
+        key_env: keyed_env(std::env::vars()),
     });
 
     let semaphore = Arc::new(Semaphore::new(jobs));

@@ -2,8 +2,10 @@
 //!
 //! A cached pass is reused only when nothing it depended on changed: the
 //! check's definition (which carries the configuration slice that shaped its
-//! command line), the version of every tool it runs, and the content of every
-//! input file, or the commit range for a commit check. Checks whose result
+//! command line), the version of every tool it runs, the inherited
+//! environment that reaches those tools (build flags such as `RUSTFLAGS`),
+//! and the content of every input file, or the commit range for a commit
+//! check. Checks whose result
 //! depends on the outside world (advisory databases) have no key at all and
 //! always run.
 
@@ -20,6 +22,9 @@ pub struct KeyInputs {
     pub files: Vec<(Utf8PathBuf, String)>,
     /// `(merge base, head)` for commit-range checks.
     pub range: Option<(String, String)>,
+    /// `(name, value)` of every inherited environment variable that can
+    /// change a tool's result (`RUSTFLAGS`, `GOFLAGS`, ...), sorted.
+    pub env: Vec<(String, String)>,
 }
 
 /// The cache key for a check, or `None` when its result must never be
@@ -32,11 +37,12 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
         _ => {}
     }
     let document = serde_json::json!({
-        "v": 1,
+        "v": 2,
         "def": def,
         "tools": inputs.tool_versions,
         "files": inputs.files,
         "range": inputs.range,
+        "env": inputs.env,
     });
     // serde_json maps are ordered (no `preserve_order` feature), and every
     // list above is sorted by the caller, so this is canonical.
@@ -62,7 +68,16 @@ mod tests {
             tool_versions: vec![("cargo".into(), "1.0".into())],
             files: vec![("src/lib.rs".into(), content.into())],
             range: None,
+            env: vec![("RUSTFLAGS".into(), String::new())],
         }
+    }
+
+    #[test]
+    fn the_key_moves_with_the_inherited_build_environment() {
+        let clippy = def("rust.clippy", "version = 1\n[rust]\n");
+        let mut flagged = inputs("a");
+        flagged.env[0].1 = "-Dwarnings".into();
+        assert_ne!(key(&clippy, &inputs("a")), key(&clippy, &flagged));
     }
 
     #[test]

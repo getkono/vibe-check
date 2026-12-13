@@ -54,8 +54,9 @@ impl Fixture {
         }
     }
 
-    /// `vibe-check run ARGS --tools path` with the hermetic environment.
-    fn run_with(&self, args: &[&str], ci: bool) -> Output {
+    /// `vibe-check run ARGS --tools path` with the hermetic environment,
+    /// plus `extra`.
+    fn run_with(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
         let home = Utf8Path::from_path(self.home.path()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_vibe-check"));
         command
@@ -66,19 +67,17 @@ impl Fixture {
             .current_dir(self.repo.root())
             .arg("run")
             .args(args)
-            .args(["--tools", "path"]);
-        if ci {
-            command.env("CI", "true");
-        }
+            .args(["--tools", "path"])
+            .envs(extra.iter().copied());
         command.output().unwrap()
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.run_with(args, false)
+        self.run_with(args, &[])
     }
 
     fn run_ci(&self, args: &[&str]) -> Output {
-        self.run_with(args, true)
+        self.run_with(args, &[("CI", "true")])
     }
 
     fn sub(&self, args: &[&str]) -> Output {
@@ -287,6 +286,19 @@ fn an_unchanged_tree_is_served_from_the_cache_and_a_change_misses_it() {
     );
     let fourth = f.run(&["--format", "json"]);
     assert_eq!(outcome_of(&fourth, "repo.typos"), "pass");
+
+    // So is a different build flag the tool inherits, while a different
+    // temporary directory is not.
+    let flagged = [("RUSTFLAGS", "-Dwarnings")];
+    let fifth = f.run_with(&["--format", "json"], &flagged);
+    assert_eq!(outcome_of(&fifth, "repo.typos"), "pass");
+    let sixth = f.run_with(&["--format", "json"], &flagged);
+    assert_eq!(outcome_of(&sixth, "repo.typos"), "cached");
+    let seventh = f.run_with(
+        &["--format", "json"],
+        &[("RUSTFLAGS", "-Dwarnings"), ("TMPDIR", "/tmp")],
+    );
+    assert_eq!(outcome_of(&seventh, "repo.typos"), "cached");
 }
 
 #[test]
