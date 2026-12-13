@@ -50,6 +50,13 @@ outputs:
       The binary's exit code: 0 nothing blocks, 1 a check blocks, 2 a
       configuration or usage error. Empty if the run never reached the binary.
     value: ${{ steps.run.outputs.exit-code }}
+  coverage-lcov:
+    description: >-
+      The lcov reports `rust.coverage` wrote in this run, one path per line
+      relative to the workspace (`target/lcov.info` in each Rust scope), ready
+      for actions/upload-artifact's `path`. Empty when it did not run here,
+      including when its result came from the result cache.
+    value: ${{ steps.run.outputs.coverage-lcov }}
 
 runs:
   using: composite

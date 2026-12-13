@@ -123,6 +123,19 @@ restored as the cross-inputs fallback until the first run that saves replaces it
 |---|---|
 | `version` | The vibe-check version that ran. |
 | `exit-code` | `0`, `1` or `2`; empty when the binary never ran. |
+| `coverage-lcov` | The lcov reports `rust.coverage` wrote in this run, one path per line relative to the workspace (`target/lcov.info` in each Rust scope). Empty when it did not run, including when its result came from the result cache. |
+
+To keep the coverage report, upload it whenever there is one:
+
+```yaml
+- uses: getkono/vibe-check@v0
+  id: vibe-check
+- if: always() && steps.vibe-check.outputs.coverage-lcov != ''
+  uses: actions/upload-artifact@v6 # pin a commit SHA in practice
+  with:
+    name: lcov
+    path: ${{ steps.vibe-check.outputs.coverage-lcov }}
+```
 
 Everything else belongs in `vibe-check.toml`, where it is reviewed and compared
 against the merge base. Two environment variables change how the action runs:
