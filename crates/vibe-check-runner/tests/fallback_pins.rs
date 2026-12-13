@@ -90,7 +90,7 @@ fn each_scope_runs_the_bun_its_repository_pins() {
         &root,
     )
     .unwrap()
-    .resolve_fallbacks(uses, &|path| tools::read_pin_file(&root, path));
+    .resolve_fallbacks(uses, &[], &tools::RepoFiles { root: &root });
     let options = RunOptions {
         jobs: 4,
         timeout: Duration::from_secs(60),
@@ -138,5 +138,58 @@ fn each_scope_runs_the_bun_its_repository_pins() {
     assert!(
         !log.contains("[api]"),
         "a scope whose pin cannot be read runs nothing: {log}"
+    );
+}
+
+/// A pin in a `conf.d` fragment, a `.local` file or the selected
+/// environment's file, read from the checkout on disk, names the key mise
+/// is told to provide; the file of highest precedence names it.
+#[test]
+fn every_mise_configuration_file_on_disk_names_the_pin() {
+    let repo = TestRepo::init();
+    repo.write(
+        "web/.config/mise/conf.d/js.toml",
+        "[tools]\n\"aqua:oven-sh/bun\" = \"1.2.0\"\n",
+    );
+    repo.write("api/mise.toml", "[tools]\nbun = \"1.1.0\"\n");
+    repo.write("api/mise.local.toml", "[tools]\n\"core:bun\" = \"1.3.0\"\n");
+    repo.write(
+        "docs/mise.staging.toml",
+        "[tools]\n\"core:bun\" = \"1.3.1\"\n",
+    );
+    repo.write(
+        "other/mise.staging.toml",
+        "[tools]\n\"core:bun\" = \"1.3.1\"\n",
+    );
+    let root = repo.root().to_owned();
+    let uses = ["web", "api", "docs", "other"].map(|s| (Utf8PathBuf::from(s), "bun".to_owned()));
+    let env = |name: &str| (name == "MISE_ENV").then(|| "staging".to_owned());
+    let envs = tools::mise_environments(&env);
+    let provisioner = |envs: &[String]| {
+        Provisioner::new(
+            Provision::Mise,
+            ToolMap::builtin().unwrap(),
+            BTreeMap::new(),
+            &root,
+        )
+        .unwrap()
+        .resolve_fallbacks(uses.clone(), envs, &tools::RepoFiles { root: &root })
+    };
+    let staging = provisioner(&envs);
+    let spec = |p: &Provisioner, scope: &str| {
+        p.command(Utf8Path::new(scope), Some("bun"), "bun", &[]).1[1].clone()
+    };
+    assert_eq!(spec(&staging, "web"), "aqua:oven-sh/bun");
+    assert_eq!(
+        spec(&staging, "api"),
+        "core:bun",
+        "mise.local.toml outranks mise.toml"
+    );
+    assert_eq!(spec(&staging, "docs"), "core:bun");
+    let none = provisioner(&[]);
+    assert_eq!(
+        spec(&none, "other"),
+        "core:bun@1.4.5",
+        "an environment not selected pins nothing"
     );
 }

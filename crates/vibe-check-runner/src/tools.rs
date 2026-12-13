@@ -122,17 +122,209 @@ pub struct Provisioner {
     scope_pins: BTreeMap<(Utf8PathBuf, String), Result<String, String>>,
 }
 
-/// The mise configuration files a directory can pin a tool in, all of which
-/// mise reads for a command run in that directory or below it.
+/// The shared (not `.local`, not environment) mise configuration files a
+/// directory can pin a tool in, lowest precedence first, as mise 2026.11.14
+/// lists them (`SHARED_CONFIG_FILENAMES` in its `src/config/mod.rs`). mise
+/// reads every one of them for a command run in that directory or below it.
+///
+/// A `*` is one directory entry, never a hidden one: `conf.d/*.toml` is each
+/// `.toml` file directly in `conf.d`, in name order, and `conf.d/*/mise.toml`
+/// each folder's `mise.toml`. [`mise_config_files`] places the
+/// `mise.$MISE_ENV.toml` files above these, then [`MISE_LOCAL_CONFIG_FILES`],
+/// then the `mise.$MISE_ENV.local.toml` files.
+///
+/// This is the list under mise's default settings. A `.miserc.toml`, or a
+/// `MISE_OVERRIDE_CONFIG_FILENAMES`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES`,
+/// `MISE_AUTO_ENV` or `MISE_ENV_CONF_D` variable, can change which files mise
+/// reads; vibe-check does not follow them.
 pub const MISE_CONFIG_FILES: &[&str] = &[
+    ".tool-versions",
+    ".config/mise/conf.d/*.toml",
+    ".config/mise/conf.d/*/mise.toml",
+    ".config/mise/config.toml",
+    ".config/mise/mise.toml",
+    ".config/mise.toml",
+    ".mise/conf.d/*.toml",
+    ".mise/conf.d/*/mise.toml",
+    ".mise/config.toml",
+    "mise/conf.d/*.toml",
+    "mise/conf.d/*/mise.toml",
+    "mise/config.toml",
     "mise.toml",
     ".mise.toml",
-    ".config/mise.toml",
-    ".config/mise/config.toml",
-    "mise/config.toml",
-    ".mise/config.toml",
-    ".tool-versions",
 ];
+
+/// The `.local` mise configuration files, lowest precedence first
+/// (`LOCAL_OVERRIDE_CONFIG_FILENAMES` in mise). They outrank every shared and
+/// environment file in the same directory. Usually ignored by git, so absent
+/// in CI, but mise reads them in a local checkout, and so does vibe-check.
+pub const MISE_LOCAL_CONFIG_FILES: &[&str] = &[
+    ".config/mise/conf.d/*/mise.local.toml",
+    ".config/mise/config.local.toml",
+    ".config/mise/mise.local.toml",
+    ".config/mise.local.toml",
+    ".mise/conf.d/*/mise.local.toml",
+    ".mise/config.local.toml",
+    "mise/conf.d/*/mise.local.toml",
+    "mise/config.local.toml",
+    "mise.local.toml",
+    ".mise.local.toml",
+];
+
+/// The configuration files of the mise environment `env` (`.local` ones
+/// where `local`), lowest precedence first, as mise's `env_config_patterns`
+/// lists them.
+fn mise_env_config_files(env: &str, local: bool) -> Vec<String> {
+    let env = if local {
+        format!("{env}.local")
+    } else {
+        env.to_owned()
+    };
+    [".config/mise", "mise", ".mise"]
+        .into_iter()
+        .flat_map(|dir| {
+            [
+                format!("{dir}/conf.d/*/mise.{env}.toml"),
+                format!("{dir}/config.{env}.toml"),
+                format!("{dir}.{env}.toml"),
+            ]
+        })
+        .collect()
+}
+
+/// The mise environments in force, as mise reads them from the variables
+/// `var` returns: the first of `MISE_ENV`, `MISE_PROFILE` and
+/// `MISE_ENVIRONMENT` that is set, split at commas, the last one listed
+/// winning. vibe-check passes every `MISE_*` variable on to mise, so mise
+/// sees the same ones.
+#[must_use]
+pub fn mise_environments(var: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    ["MISE_ENV", "MISE_PROFILE", "MISE_ENVIRONMENT"]
+        .into_iter()
+        .find_map(var)
+        .map(|value| {
+            value
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a repository directory holds, for the `*` in a mise configuration
+/// file pattern: the names of its files and of its directories, each in
+/// name order. A link counts as what it points to.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct PinDir {
+    /// Regular files.
+    pub files: Vec<String>,
+    /// Directories.
+    pub dirs: Vec<String>,
+}
+
+/// The repository files [`resolve_fallback`] reads, by repository-relative
+/// path. It reads nothing itself, so it stays a pure function of them.
+pub trait PinFiles {
+    /// A file's text, or `Ok(None)` where no file exists at `path`.
+    ///
+    /// # Errors
+    /// A message naming the file, where it exists and cannot be read.
+    fn read(&self, path: &Utf8Path) -> Result<Option<String>, String>;
+
+    /// What the directory `dir` holds; empty where it is not a directory.
+    ///
+    /// # Errors
+    /// A message naming the directory, where it exists and cannot be listed.
+    fn list(&self, dir: &Utf8Path) -> Result<PinDir, String>;
+}
+
+/// The repository's files on disk, below `root`.
+#[derive(Clone, Copy, Debug)]
+pub struct RepoFiles<'a> {
+    /// The repository root.
+    pub root: &'a Utf8Path,
+}
+
+impl PinFiles for RepoFiles<'_> {
+    fn read(&self, path: &Utf8Path) -> Result<Option<String>, String> {
+        read_pin_file(self.root, path)
+    }
+
+    fn list(&self, dir: &Utf8Path) -> Result<PinDir, String> {
+        list_pin_dir(self.root, dir)
+    }
+}
+
+/// Expand one mise configuration file pattern in `dir`: the paths it names,
+/// lowest precedence first. Patterns from [`MISE_CONFIG_FILES`] hold at most
+/// one `*`, a whole directory entry, which skips hidden entries, as mise's
+/// glob does.
+fn expand_mise_pattern(
+    dir: &Utf8Path,
+    pattern: &str,
+    files: &dyn PinFiles,
+) -> Result<Vec<Utf8PathBuf>, String> {
+    let Some((head, tail)) = pattern.split_once("/*") else {
+        return Ok(vec![dir.join(pattern)]);
+    };
+    let parent = dir.join(head);
+    let listing = files.list(&parent)?;
+    let visible = |name: &&String| !name.starts_with('.');
+    Ok(match tail.strip_prefix('/') {
+        // `conf.d/*/NAME`: each folder's NAME.
+        Some(name) => listing
+            .dirs
+            .iter()
+            .filter(visible)
+            .map(|d| parent.join(d).join(name))
+            .collect(),
+        // `conf.d/*.toml`: each file with that suffix.
+        None => listing
+            .files
+            .iter()
+            .filter(visible)
+            .filter(|f| f.ends_with(tail))
+            .map(|f| parent.join(f))
+            .collect(),
+    })
+}
+
+/// The mise configuration files mise can read in `dir` under the mise
+/// environments `envs` ([`mise_environments`]), highest precedence first:
+/// for one tool, mise takes the version from the first of them that pins it.
+/// Files that do not exist are left to the reader; patterns are expanded
+/// against what `files` lists.
+///
+/// # Errors
+/// A message naming a directory that cannot be listed.
+pub fn mise_config_files(
+    dir: &Utf8Path,
+    envs: &[String],
+    files: &dyn PinFiles,
+) -> Result<Vec<Utf8PathBuf>, String> {
+    let env_files = |local: bool| {
+        envs.iter()
+            .flat_map(move |env| mise_env_config_files(env, local))
+    };
+    let patterns: Vec<String> = MISE_CONFIG_FILES
+        .iter()
+        .map(|p| (*p).to_owned())
+        .chain(env_files(false))
+        .chain(MISE_LOCAL_CONFIG_FILES.iter().map(|p| (*p).to_owned()))
+        .chain(env_files(true))
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for pattern in patterns.iter().rev() {
+        for path in expand_mise_pattern(dir, pattern, files)?.into_iter().rev() {
+            if seen.insert(path.clone()) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Largest pin file read; a larger one is an error, not a skipped file.
 const MAX_PIN_FILE: u64 = 1024 * 1024;
@@ -211,13 +403,15 @@ fn tool_versions_keys(path: &Utf8Path, text: &str) -> Result<Vec<String>, String
 }
 
 /// Where the fallback toolchain `tool` comes from for a check scoped at
-/// `scope`, reading repository-relative files through `read` (`Ok(None)`
-/// for a file that does not exist).
+/// `scope`, under the mise environments `envs` ([`mise_environments`]),
+/// reading repository-relative files through `files`.
 ///
 /// The repository's own pin wins, wherever a normal developer setup would
 /// honour it, in this order:
-/// 1. any mise configuration file ([`MISE_CONFIG_FILES`]) in the scope or a
-///    directory above it that pins the tool, which mise then resolves;
+/// 1. any mise configuration file ([`mise_config_files`]) in the scope or a
+///    directory above it that pins the tool, which mise then resolves; the
+///    key is the one mise itself would use, from the innermost directory
+///    and, within it, the file of highest precedence;
 /// 2. the `packageManager` field (`bun@X`, `pnpm@X`, a `+sha…` suffix
 ///    ignored) of the nearest `package.json` that has one;
 /// 3. for bun, the nearest `.bun-version`.
@@ -227,26 +421,27 @@ fn tool_versions_keys(path: &Utf8Path, text: &str) -> Result<Vec<String>, String
 ///
 /// # Errors
 /// A message naming the file, for a file that cannot be read or parsed, a
-/// mise tool key that is not a tool spec, or a `packageManager` or
-/// `.bun-version` for this tool that names no exact version (a range, a tag
-/// or a partial version). None is skipped: skipping it would run a version
-/// the repository did not ask for.
+/// directory that cannot be listed, a mise tool key that is not a tool
+/// spec, or a `packageManager` or `.bun-version` for this tool that names no
+/// exact version (a range, a tag or a partial version). None is skipped:
+/// skipping it would run a version the repository did not ask for.
 pub fn resolve_fallback(
     tool: &str,
     def: &ToolDef,
     scope: &Utf8Path,
-    read: &dyn Fn(&Utf8Path) -> Result<Option<String>, String>,
+    envs: &[String],
+    files: &dyn PinFiles,
 ) -> Result<FallbackPin, String> {
     let chain = scope_chain(scope);
     let names_tool = |key: &str| {
         let name = mise_key_name(key);
         name == tool || name == def.bin
     };
+    let read = |path: &Utf8Path| files.read(path);
     for dir in &chain {
-        for file in MISE_CONFIG_FILES {
-            let path = dir.join(file);
+        for path in mise_config_files(dir, envs, files)? {
             let Some(text) = read(&path)? else { continue };
-            let keys = if *file == ".tool-versions" {
+            let keys = if path.file_name() == Some(".tool-versions") {
                 tool_versions_keys(&path, &text)?
             } else {
                 repo_mise_pins(&[(path.clone(), text)])?
@@ -310,6 +505,16 @@ pub fn resolve_fallback(
     Ok(FallbackPin::ToolMap)
 }
 
+/// Whether an I/O error says nothing exists at the path: it is missing, or
+/// a component above it is a file (`mise/config.toml` where `mise` is a
+/// file), so no file can be there.
+fn is_absent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 /// Read a repository file for [`resolve_fallback`]: `Ok(None)` where it does
 /// not exist, an error naming it where it cannot be read, is larger than
 /// 1 MiB, or is not UTF-8.
@@ -320,7 +525,7 @@ pub fn read_pin_file(root: &Utf8Path, path: &Utf8Path) -> Result<Option<String>,
     let full = root.join(path);
     let meta = match full.metadata() {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if is_absent(&e) => return Ok(None),
         Err(e) => {
             return Err(format!(
                 "{path}: cannot be read, so the pin it holds is unknown: {e}"
@@ -338,6 +543,42 @@ pub fn read_pin_file(root: &Utf8Path, path: &Utf8Path) -> Result<Option<String>,
     std::fs::read_to_string(&full)
         .map(Some)
         .map_err(|e| format!("{path}: cannot be read, so the pin it holds is unknown: {e}"))
+}
+
+/// List a repository directory for [`resolve_fallback`]: empty where it
+/// does not exist or is not a directory, an error naming it where it, or an
+/// entry in it, cannot be read, or an entry's name is not UTF-8. A link that
+/// leads nowhere is neither file nor directory, and mise skips it too.
+///
+/// # Errors
+/// As above.
+pub fn list_pin_dir(root: &Utf8Path, dir: &Utf8Path) -> Result<PinDir, String> {
+    let unknown = |e: &dyn std::fmt::Display| {
+        format!("{dir}: cannot be listed, so the mise configuration in it is unknown: {e}")
+    };
+    let entries = match root.join(dir).read_dir_utf8() {
+        Ok(entries) => entries,
+        Err(e) if is_absent(&e) => return Ok(PinDir::default()),
+        Err(e) => return Err(unknown(&e)),
+    };
+    let mut listing = PinDir::default();
+    for entry in entries {
+        let entry = entry.map_err(|e| unknown(&e))?;
+        let meta = match entry.path().metadata() {
+            Ok(meta) => meta,
+            Err(e) if is_absent(&e) => continue,
+            Err(e) => return Err(unknown(&e)),
+        };
+        let name = entry.file_name().to_owned();
+        if meta.is_dir() {
+            listing.dirs.push(name);
+        } else if meta.is_file() {
+            listing.files.push(name);
+        }
+    }
+    listing.files.sort();
+    listing.dirs.sort();
+    Ok(listing)
 }
 
 /// A path that names no file. mise is pointed at it for its global and
@@ -476,14 +717,16 @@ impl Provisioner {
     }
 
     /// Settle, for each scope and tool in `uses`, which version of a
-    /// fallback toolchain runs there ([`resolve_fallback`]), reading the
-    /// repository's files through `read`. Other tools are left as they are.
-    /// Under [`Provision::Path`] nothing is read: tools run from `PATH`.
+    /// fallback toolchain runs there ([`resolve_fallback`]) under the mise
+    /// environments `envs`, reading the repository's files through `files`.
+    /// Other tools are left as they are. Under [`Provision::Path`] nothing
+    /// is read: tools run from `PATH`.
     #[must_use]
     pub fn resolve_fallbacks(
         mut self,
         uses: impl IntoIterator<Item = (Utf8PathBuf, String)>,
-        read: &dyn Fn(&Utf8Path) -> Result<Option<String>, String>,
+        envs: &[String],
+        files: &dyn PinFiles,
     ) -> Self {
         if self.mode == Provision::Path {
             return self;
@@ -499,7 +742,7 @@ impl Provisioner {
             if self.scope_pins.contains_key(&(scope.clone(), tool.clone())) {
                 continue;
             }
-            let spec = resolve_fallback(&tool, def, &scope, read).map(|found| match found {
+            let spec = resolve_fallback(&tool, def, &scope, envs, files).map(|found| match found {
                 FallbackPin::Mise(key) => key,
                 FallbackPin::Version { version, .. } => format!("{backend}@{version}"),
                 FallbackPin::ToolMap => format!("{backend}@{pin}"),
@@ -1176,25 +1419,69 @@ mod tests {
         assert!(hint.contains("`mise use pnpm@12.29.0`"), "{hint}");
     }
 
-    /// A reader over an in-memory repository.
-    fn files(
-        entries: &[(&str, &str)],
-    ) -> impl Fn(&Utf8Path) -> Result<Option<String>, String> + use<> {
-        let entries: BTreeMap<Utf8PathBuf, String> = entries
-            .iter()
-            .map(|(p, t)| (Utf8PathBuf::from(*p), (*t).to_owned()))
-            .collect();
-        move |path: &Utf8Path| Ok(entries.get(path).cloned())
+    /// An in-memory repository: each file by its path.
+    struct MemFiles(BTreeMap<Utf8PathBuf, String>);
+
+    impl PinFiles for MemFiles {
+        fn read(&self, path: &Utf8Path) -> Result<Option<String>, String> {
+            Ok(self.0.get(path).cloned())
+        }
+
+        fn list(&self, dir: &Utf8Path) -> Result<PinDir, String> {
+            let mut files = BTreeSet::new();
+            let mut dirs = BTreeSet::new();
+            for path in self.0.keys() {
+                let Ok(rest) = path.strip_prefix(dir) else {
+                    continue;
+                };
+                let mut parts = rest.components();
+                match (parts.next(), parts.next()) {
+                    (Some(name), None) => files.insert(name.as_str().to_owned()),
+                    (Some(name), Some(_)) => dirs.insert(name.as_str().to_owned()),
+                    _ => false,
+                };
+            }
+            Ok(PinDir {
+                files: files.into_iter().collect(),
+                dirs: dirs.into_iter().collect(),
+            })
+        }
     }
 
-    fn resolve(tool: &str, scope: &str, entries: &[(&str, &str)]) -> Result<FallbackPin, String> {
+    fn files(entries: &[(&str, &str)]) -> MemFiles {
+        MemFiles(
+            entries
+                .iter()
+                .map(|(p, t)| (Utf8PathBuf::from(*p), (*t).to_owned()))
+                .collect(),
+        )
+    }
+
+    fn resolve_in(
+        tool: &str,
+        scope: &str,
+        envs: &[&str],
+        entries: &[(&str, &str)],
+    ) -> Result<FallbackPin, String> {
         let map = map();
+        let envs: Vec<String> = envs.iter().map(|e| (*e).to_owned()).collect();
         resolve_fallback(
             tool,
             map.get(tool).unwrap(),
             Utf8Path::new(scope),
+            &envs,
             &files(entries),
         )
+    }
+
+    fn resolve(tool: &str, scope: &str, entries: &[(&str, &str)]) -> Result<FallbackPin, String> {
+        resolve_in(tool, scope, &[], entries)
+    }
+
+    /// A concrete file each mise configuration file pattern names, `*`
+    /// filled in.
+    fn concrete(pattern: &str) -> String {
+        pattern.replace("/*/", "/node/").replace("/*.", "/node.")
     }
 
     fn version(version: &str, source: &str) -> FallbackPin {
@@ -1206,8 +1493,17 @@ mod tests {
 
     #[test]
     fn every_mise_configuration_file_in_the_scope_or_above_pins_a_fallback() {
-        for file in MISE_CONFIG_FILES {
-            let text = if *file == ".tool-versions" {
+        let env_files = mise_env_config_files("dev", false)
+            .into_iter()
+            .chain(mise_env_config_files("dev", true));
+        let patterns = MISE_CONFIG_FILES
+            .iter()
+            .chain(MISE_LOCAL_CONFIG_FILES)
+            .map(|p| (*p).to_owned())
+            .chain(env_files);
+        for pattern in patterns {
+            let file = concrete(&pattern);
+            let text = if file == ".tool-versions" {
                 "# pins\nnode 22\nbun 1.2.0 # comment\n"
             } else {
                 "[tools]\nnode = \"22\"\nbun = \"1.2.0\"\n"
@@ -1215,11 +1511,18 @@ mod tests {
             for dir in ["", "web/", "web/app/"] {
                 let path = format!("{dir}{file}");
                 assert_eq!(
-                    resolve("bun", "web/app", &[(&path, text)]),
+                    resolve_in("bun", "web/app", &["dev"], &[(&path, text)]),
                     Ok(FallbackPin::Mise("bun".to_owned())),
                     "{path}"
                 );
             }
+        }
+        for file in ["mise.local.toml", ".config/mise/conf.d/node.toml"] {
+            assert_eq!(
+                resolve("bun", ".", &[(file, "[tools]\nbun = \"1\"\n")]),
+                Ok(FallbackPin::Mise("bun".to_owned())),
+                "{file} is read with no mise environment"
+            );
         }
         assert_eq!(
             resolve(
@@ -1240,6 +1543,178 @@ mod tests {
             ),
             Ok(FallbackPin::ToolMap),
             "a sibling directory's configuration is not the scope's"
+        );
+    }
+
+    /// The key of each file, keyed so the winner is visible: `aqua:X/bun`
+    /// names bun whatever X is.
+    fn pinning(paths: &[&str]) -> Vec<(String, String)> {
+        paths
+            .iter()
+            .map(|p| {
+                let text = if p.ends_with(".tool-versions") {
+                    format!("aqua:{}/bun 1\n", p.replace('/', "_"))
+                } else {
+                    format!("[tools]\n\"aqua:{}/bun\" = \"1\"\n", p.replace('/', "_"))
+                };
+                ((*p).to_owned(), text)
+            })
+            .collect()
+    }
+
+    /// The file whose key wins for bun at `scope` under `envs`.
+    fn winner(scope: &str, envs: &[&str], paths: &[&str]) -> String {
+        let entries = pinning(paths);
+        let entries: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        match resolve_in("bun", scope, envs, &entries) {
+            Ok(FallbackPin::Mise(key)) => key
+                .strip_prefix("aqua:")
+                .and_then(|k| k.strip_suffix("/bun"))
+                .unwrap()
+                .replace('_', "/"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_mise_file_of_highest_precedence_names_the_key() {
+        // mise 2026.11.14, `mise config ls` under vibe-check's isolation,
+        // lowest precedence first, with MISE_ENV=dev,ci.
+        let order = [
+            ".tool-versions",
+            ".config/mise/conf.d/a.toml",
+            ".config/mise/conf.d/b.toml",
+            ".config/mise/conf.d/c.local.toml",
+            ".config/mise/conf.d/x.dev.toml",
+            ".config/mise/conf.d/f/mise.toml",
+            ".config/mise/config.toml",
+            ".config/mise/mise.toml",
+            ".config/mise.toml",
+            ".mise/conf.d/a.toml",
+            ".mise/conf.d/f/mise.toml",
+            ".mise/config.toml",
+            "mise/conf.d/a.toml",
+            "mise/conf.d/f/mise.toml",
+            "mise/config.toml",
+            "mise.toml",
+            ".mise.toml",
+            ".config/mise/conf.d/f/mise.dev.toml",
+            ".config/mise/config.dev.toml",
+            ".config/mise.dev.toml",
+            "mise/config.dev.toml",
+            "mise.dev.toml",
+            ".mise.dev.toml",
+            "mise.ci.toml",
+            ".config/mise/conf.d/f/mise.local.toml",
+            ".config/mise/config.local.toml",
+            ".config/mise/mise.local.toml",
+            ".config/mise.local.toml",
+            ".mise/config.local.toml",
+            "mise/config.local.toml",
+            "mise.local.toml",
+            ".mise.local.toml",
+            ".config/mise.dev.local.toml",
+            "mise/conf.d/f/mise.dev.local.toml",
+            "mise.dev.local.toml",
+            ".mise.dev.local.toml",
+        ];
+        for top in (0..order.len()).rev() {
+            assert_eq!(
+                winner(".", &["dev", "ci"], &order[..=top]),
+                order[top],
+                "{:?}",
+                &order[..=top]
+            );
+        }
+    }
+
+    #[test]
+    fn mise_environments_select_their_own_files_only() {
+        let all = [
+            "mise.toml",
+            "mise.dev.toml",
+            "mise.ci.toml",
+            "mise.ci.local.toml",
+        ];
+        assert_eq!(winner(".", &[], &all), "mise.toml");
+        assert_eq!(winner(".", &["dev"], &all), "mise.dev.toml");
+        assert_eq!(winner(".", &["ci", "dev"], &all), "mise.ci.local.toml");
+        assert_eq!(
+            winner(".", &["dev", "ci"], &all[..3]),
+            "mise.ci.toml",
+            "the last environment listed wins"
+        );
+        assert_eq!(
+            resolve("bun", ".", &[("mise.dev.toml", "[tools]\nbun = \"1\"\n")]),
+            Ok(FallbackPin::ToolMap),
+            "an environment not selected pins nothing"
+        );
+    }
+
+    #[test]
+    fn the_innermost_directory_wins_over_any_file_above_it() {
+        assert_eq!(
+            winner(
+                "web",
+                &["dev"],
+                &[".mise.dev.local.toml", "web/.tool-versions"]
+            ),
+            "web/.tool-versions"
+        );
+    }
+
+    #[test]
+    fn conf_d_reads_visible_toml_files_and_folders_by_name() {
+        assert_eq!(
+            winner(
+                ".",
+                &[],
+                &[".config/mise/conf.d/a.toml", ".config/mise/conf.d/b.toml"]
+            ),
+            ".config/mise/conf.d/b.toml",
+            "the later name wins"
+        );
+        for skipped in [
+            ".config/mise/conf.d/.hidden.toml",
+            ".config/mise/conf.d/.hidden/mise.toml",
+            ".config/mise/conf.d/node/other.toml",
+            ".config/mise/conf.d/notes.txt",
+            ".config/mise/conf.d/deep/er/mise.toml",
+        ] {
+            assert_eq!(
+                resolve("bun", ".", &[(skipped, "[tools]\nbun = \"1\"\n")]),
+                Ok(FallbackPin::ToolMap),
+                "{skipped} is not mise configuration"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mise_environment_comes_from_the_first_variable_set() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert_eq!(mise_environments(&vars(&[])), Vec::<String>::new());
+        assert_eq!(
+            mise_environments(&vars(&[("MISE_ENV", "dev,,ci"), ("MISE_PROFILE", "prod")])),
+            ["dev", "ci"]
+        );
+        assert_eq!(
+            mise_environments(&vars(&[("MISE_ENV", ""), ("MISE_PROFILE", "prod")])),
+            Vec::<String>::new(),
+            "an empty MISE_ENV selects nothing"
+        );
+        assert_eq!(
+            mise_environments(&vars(&[("MISE_ENVIRONMENT", "staging")])),
+            ["staging"]
         );
     }
 
@@ -1330,18 +1805,69 @@ mod tests {
                 "{path} {text:?}: {err}"
             );
         }
-        let unreadable = |path: &Utf8Path| -> Result<Option<String>, String> {
-            Err(format!("{path}: cannot be read"))
-        };
+        /// Every file unreadable; every directory unlistable where `list`
+        /// is false.
+        struct Unreadable {
+            list: bool,
+        }
+        impl PinFiles for Unreadable {
+            fn read(&self, path: &Utf8Path) -> Result<Option<String>, String> {
+                Err(format!("{path}: cannot be read"))
+            }
+            fn list(&self, dir: &Utf8Path) -> Result<PinDir, String> {
+                if self.list {
+                    Ok(PinDir::default())
+                } else {
+                    Err(format!("{dir}: cannot be listed"))
+                }
+            }
+        }
         let map = map();
-        let err = resolve_fallback(
-            "bun",
-            map.get("bun").unwrap(),
-            Utf8Path::new("."),
-            &unreadable,
-        )
-        .unwrap_err();
-        assert!(err.starts_with("mise.toml: "), "{err}");
+        let resolve = |files: &dyn PinFiles| {
+            resolve_fallback(
+                "bun",
+                map.get("bun").unwrap(),
+                Utf8Path::new("."),
+                &[],
+                files,
+            )
+            .unwrap_err()
+        };
+        let err = resolve(&Unreadable { list: true });
+        assert!(err.starts_with(".mise.local.toml: "), "{err}");
+        let err = resolve(&Unreadable { list: false });
+        assert!(err.contains("conf.d: cannot be listed"), "{err}");
+    }
+
+    #[test]
+    fn a_repository_directory_lists_its_files_and_folders_in_name_order() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(repo.path()).unwrap();
+        let conf_d = root.join(".config/mise/conf.d");
+        std::fs::create_dir_all(conf_d.join("web")).unwrap();
+        for name in ["b.toml", "a.toml"] {
+            std::fs::write(conf_d.join(name), "").unwrap();
+        }
+        std::fs::write(root.join("mise"), "a file, not a directory").unwrap();
+        assert_eq!(
+            list_pin_dir(root, Utf8Path::new(".config/mise/conf.d")),
+            Ok(PinDir {
+                files: vec!["a.toml".to_owned(), "b.toml".to_owned()],
+                dirs: vec!["web".to_owned()],
+            })
+        );
+        for absent in ["missing/conf.d", "mise", "mise/conf.d"] {
+            assert_eq!(
+                list_pin_dir(root, Utf8Path::new(absent)),
+                Ok(PinDir::default()),
+                "{absent}"
+            );
+        }
+        assert_eq!(
+            read_pin_file(root, Utf8Path::new("mise/config.toml")),
+            Ok(None),
+            "no file can sit below a file"
+        );
     }
 
     #[test]
@@ -1359,8 +1885,11 @@ mod tests {
             ("api/mise.toml", "[tools]\nbun = \"1.2\"\n"),
             ("broken/.bun-version", "^1\n"),
         ]);
-        let p =
-            provisioner(Provision::Mise, BTreeMap::new()).resolve_fallbacks(uses.clone(), &read);
+        let p = provisioner(Provision::Mise, BTreeMap::new()).resolve_fallbacks(
+            uses.clone(),
+            &[],
+            &read,
+        );
         let spec = |scope: &str| {
             let (_, args) = p.command(Utf8Path::new(scope), Some("bun"), "bun", &[]);
             args[1].clone()
@@ -1377,7 +1906,8 @@ mod tests {
         assert_eq!(p.probe_scope(Utf8Path::new("web"), "bun"), "web");
         assert_eq!(p.probe_scope(Utf8Path::new("web"), "biome"), ".");
 
-        let on_path = provisioner(Provision::Path, BTreeMap::new()).resolve_fallbacks(uses, &read);
+        let on_path =
+            provisioner(Provision::Path, BTreeMap::new()).resolve_fallbacks(uses, &[], &read);
         assert_eq!(
             on_path.pin_error(Utf8Path::new("broken"), Some("bun")),
             None,

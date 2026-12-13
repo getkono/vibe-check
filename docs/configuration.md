@@ -136,9 +136,27 @@ With mise on PATH, bun and pnpm always run through mise. For each scope, the
 first of these that pins the package manager wins:
 
 1. Any mise configuration file in the scope or a directory above it, up to the
-   root: `mise.toml`, `.mise.toml`, `.config/mise.toml`,
-   `.config/mise/config.toml`, `mise/config.toml`, `.mise/config.toml` or
-   `.tool-versions`. mise reads the version from them.
+   root. mise reads the version from them. These are the files mise itself
+   reads there, under its default settings:
+   - `.tool-versions`;
+   - `mise.toml`, `.mise.toml`, `.config/mise.toml`,
+     `.config/mise/config.toml`, `.config/mise/mise.toml`, `mise/config.toml`
+     and `.mise/config.toml`;
+   - every `*.toml` file and every `*/mise.toml` in a `conf.d` directory
+     under `.config/mise`, `mise` or `.mise`, skipping hidden ones;
+   - the `.local` variant of each of those but `.tool-versions`, such as
+     `mise.local.toml`. These files are usually ignored by git, so they
+     apply to local runs only;
+   - for each environment in `MISE_ENV` (or `MISE_PROFILE`, or
+     `MISE_ENVIRONMENT`), its files, such as `mise.staging.toml` and
+     `mise.staging.local.toml`.
+
+   Where several of them pin the package manager, the one mise uses wins: the
+   innermost directory first and, within it, mise's own order, with `.local`
+   and environment files above the rest. A `.miserc.toml`, or a
+   `MISE_OVERRIDE_CONFIG_FILENAMES`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES`,
+   `MISE_AUTO_ENV` or `MISE_ENV_CONF_D` variable, can make mise read other
+   files. vibe-check does not follow these settings.
 2. The `packageManager` field of the nearest `package.json` that has one, such
    as `"bun@1.3.0"` or `"pnpm@9.1.0+sha512.…"`. The `+…` hash is ignored. A
    field that names another package manager pins nothing.
