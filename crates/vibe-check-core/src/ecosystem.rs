@@ -12,7 +12,7 @@ use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Scope;
+use crate::config::{Scope, path_components};
 
 /// A language ecosystem vibe-check knows how to check, plus the repo-wide
 /// section that is not tied to one language.
@@ -108,14 +108,6 @@ pub fn marker_path(ecosystem: Ecosystem, dir: &Utf8Path) -> Option<Utf8PathBuf> 
 /// trees that happen to contain a manifest.
 const IGNORED_COMPONENTS: [&str; 4] = ["node_modules", "vendor", "target", ".venv"];
 
-/// A path's components without `.`, so `./svc`, `svc` and `.` (empty) compare
-/// as directories rather than as strings.
-fn normal_components(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
-    path.components()
-        .filter(|c| !matches!(c, Utf8Component::CurDir))
-        .collect()
-}
-
 /// Whether the go tool skips `dir` when expanding `./...` from the innermost
 /// of `go_scopes` holding it (the root `.` when none does): a directory named
 /// `testdata`, or one whose name begins with `_` or `.`, below that start. A
@@ -127,10 +119,10 @@ fn normal_components(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
 /// `_tools/sub/go.mod` is a module that scope's checks stop short of, and
 /// planning must see it to say so.
 fn go_skips(dir: &Utf8Path, go_scopes: &[Scope]) -> bool {
-    let parts = normal_components(dir);
+    let parts = path_components(dir);
     let start = go_scopes
         .iter()
-        .map(|s| normal_components(&s.path))
+        .map(|s| path_components(&s.path))
         .filter(|scope| parts.starts_with(scope))
         .map(|scope| scope.len())
         .max()

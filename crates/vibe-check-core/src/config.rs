@@ -622,9 +622,9 @@ impl Config {
 /// A path's components without `.`, so `./svc`, `svc` and `.` (empty) compare
 /// as directories rather than as strings.
 ///
-/// The one definition both scope containment ([`Config::covers`]) and scope
-/// matching in planning use, so the two cannot disagree about what a scope
-/// path names.
+/// The one definition scope containment ([`Config::covers`]), scope matching
+/// in planning, and Go skip-name detection below a scope all use, so they
+/// cannot disagree about what a scope path names.
 pub(crate) fn path_components(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
     path.components()
         .filter(|c| !matches!(c, Utf8Component::CurDir))
