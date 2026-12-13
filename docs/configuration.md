@@ -169,6 +169,12 @@ generated files that are committed. A command that exits non-zero also fails.
 A command whose program is not installed, or whose toolchain a mise shim could
 not start, is an error naming the cause, never a stale-file failure.
 
+Each freshness check starts from the tree as it found it and puts it back
+afterwards, pass or fail: files the command changed are restored, and files it
+created that git does not ignore are removed. Uncommitted changes that were
+there before it ran are kept, and do not count as its diff. A tree that cannot
+be recorded or restored is an error.
+
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `repo.freshness.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.freshness.<name>`. Unique. |

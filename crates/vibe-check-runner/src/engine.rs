@@ -413,8 +413,10 @@ impl TreeSnapshot {
                 None => from_index.push(change.path.as_str()),
             }
         }
+        // Plumbing, so no `post-checkout` hook of the repository's runs, and
+        // the paths are taken literally rather than as pathspecs.
         for chunk in from_index.chunks(512) {
-            let mut args = vec!["checkout", "--quiet", "--"];
+            let mut args = vec!["checkout-index", "--force", "--"];
             args.extend_from_slice(chunk);
             git_in(&self.root, &args)?;
         }
@@ -1524,7 +1526,7 @@ mod tests {
 
         let snapshot = TreeSnapshot::take(repo.root()).unwrap();
         // What a command does to the tree.
-        repo.write("generated.txt", "half-writ");
+        repo.write("generated.txt", "half-written");
         repo.write("edited-by-both.txt", "overwritten\n");
         repo.remove("deleted.txt");
         repo.write("out/new.txt", "created\n");
