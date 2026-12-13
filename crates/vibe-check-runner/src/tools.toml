@@ -2,13 +2,15 @@
 #
 # `kind = "toolchain"` tools are language toolchains. vibe-check never installs
 # them: they come from their native installer, driven by the repository's own
-# pin file (rustup + rust-toolchain.toml, uv + .python-version, node/bun/go via
+# pin file (rustup + rust-toolchain.toml, uv + .python-version, node/go via
 # the repository's mise.toml), and run from PATH.
 #
 # `kind = "fallback"` tools are toolchains a standalone, checksummed release
-# provides on its own (bun, pnpm). The repository's own mise.toml pin wins, as
-# for any toolchain; where it pins none, they are provisioned through mise at
-# the version here, so a scope that names one does not need it on PATH.
+# provides on its own (bun, pnpm). They always run through mise, at the
+# version the repository pins for the scope: in any mise configuration file
+# in the scope or above it, else the nearest package.json `packageManager`,
+# else (bun) the nearest .bun-version. Only where none pins it does the
+# version here apply, so a scope that names one does not need it on PATH.
 #
 # `kind = "check"` tools are provisioned through mise at the version here,
 # unless the repository's own mise.toml pins the same tool, which wins.

@@ -98,7 +98,9 @@ pub enum Provision {
 /// mise reads the version and options from there), `mise exec BACKEND@PIN --`
 /// for a check or fallback tool it does not pin, and the bare program, run
 /// from `PATH`, for a toolchain it does not pin or a program no tool-map
-/// entry provides.
+/// entry provides. A fallback toolchain's pin is settled per scope
+/// ([`Provisioner::resolve_fallbacks`]): it can sit in a scope's own mise
+/// configuration, `package.json` or `.bun-version`.
 /// Never a bare `mise exec --`: that installs every tool the repository's
 /// mise configuration pins, so one unrelated pin that does not resolve fails
 /// every check. Naming tools makes mise install those tools only; the
@@ -114,6 +116,228 @@ pub struct Provisioner {
     /// repository root's parent, or `None` where the root is `/` or the
     /// mode is [`Provision::Path`].
     ceiling: Option<String>,
+    /// Per scope and fallback tool, the spec `mise exec` is told to provide
+    /// ([`Provisioner::resolve_fallbacks`]), or why the repository's pin for
+    /// it could not be read.
+    scope_pins: BTreeMap<(Utf8PathBuf, String), Result<String, String>>,
+}
+
+/// The mise configuration files a directory can pin a tool in, all of which
+/// mise reads for a command run in that directory or below it.
+pub const MISE_CONFIG_FILES: &[&str] = &[
+    "mise.toml",
+    ".mise.toml",
+    ".config/mise.toml",
+    ".config/mise/config.toml",
+    "mise/config.toml",
+    ".mise/config.toml",
+    ".tool-versions",
+];
+
+/// Largest pin file read; a larger one is an error, not a skipped file.
+const MAX_PIN_FILE: u64 = 1024 * 1024;
+
+/// Where a scope's fallback toolchain ([`ToolKind::Fallback`]) comes from.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FallbackPin {
+    /// A mise configuration file in the scope or a directory above it pins
+    /// the tool under this `[tools]` key; mise, run in the scope, reads the
+    /// version from those files itself.
+    Mise(String),
+    /// A version another file states: the nearest `package.json`'s
+    /// `packageManager` field, or for bun the nearest `.bun-version`.
+    Version {
+        /// The exact version.
+        version: String,
+        /// The repository-relative file that states it.
+        source: Utf8PathBuf,
+    },
+    /// Nothing in the repository pins it: the tool map's pin applies.
+    ToolMap,
+}
+
+/// `scope` and each directory above it, innermost first, ending at the
+/// repository root (the empty path).
+fn scope_chain(scope: &Utf8Path) -> Vec<Utf8PathBuf> {
+    let mut out = Vec::new();
+    let mut current = Some(scope);
+    while let Some(dir) = current {
+        if dir.as_str().is_empty() || dir == "." {
+            break;
+        }
+        out.push(dir.to_owned());
+        current = dir.parent();
+    }
+    out.push(Utf8PathBuf::new());
+    out
+}
+
+/// Whether `version` is one exact version (`1.2.3`, `1.2.3-rc.1`), not a
+/// range, a tag or a partial version.
+fn is_exact_version(version: &str) -> bool {
+    let (core, pre) = version
+        .split_once('-')
+        .map_or((version, None), |(c, p)| (c, Some(p)));
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        && pre.is_none_or(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        })
+}
+
+/// The tool names a `.tool-versions` file pins, each with the key it is
+/// written under.
+fn tool_versions_keys(path: &Utf8Path, text: &str) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let line = line.split_once('#').map_or(line, |(before, _)| before);
+        let Some(key) = line.split_whitespace().next() else {
+            continue;
+        };
+        if !is_mise_tool_key(key) {
+            return Err(format!(
+                "{path}: tool {key:?} is not a mise tool spec (NAME or BACKEND:NAME, not \
+                 starting with `-`); vibe-check will not pass it to `mise exec`"
+            ));
+        }
+        keys.push(key.to_owned());
+    }
+    Ok(keys)
+}
+
+/// Where the fallback toolchain `tool` comes from for a check scoped at
+/// `scope`, reading repository-relative files through `read` (`Ok(None)`
+/// for a file that does not exist).
+///
+/// The repository's own pin wins, wherever a normal developer setup would
+/// honour it, in this order:
+/// 1. any mise configuration file ([`MISE_CONFIG_FILES`]) in the scope or a
+///    directory above it that pins the tool, which mise then resolves;
+/// 2. the `packageManager` field (`bun@X`, `pnpm@X`, a `+sha…` suffix
+///    ignored) of the nearest `package.json` that has one;
+/// 3. for bun, the nearest `.bun-version`.
+///
+/// Only where none pins it does the tool map's pin apply. A version on
+/// `PATH` never counts: it differs from machine to machine.
+///
+/// # Errors
+/// A message naming the file, for a file that cannot be read or parsed, a
+/// mise tool key that is not a tool spec, or a `packageManager` or
+/// `.bun-version` for this tool that names no exact version (a range, a tag
+/// or a partial version). None is skipped: skipping it would run a version
+/// the repository did not ask for.
+pub fn resolve_fallback(
+    tool: &str,
+    def: &ToolDef,
+    scope: &Utf8Path,
+    read: &dyn Fn(&Utf8Path) -> Result<Option<String>, String>,
+) -> Result<FallbackPin, String> {
+    let chain = scope_chain(scope);
+    let names_tool = |key: &str| {
+        let name = mise_key_name(key);
+        name == tool || name == def.bin
+    };
+    for dir in &chain {
+        for file in MISE_CONFIG_FILES {
+            let path = dir.join(file);
+            let Some(text) = read(&path)? else { continue };
+            let keys = if *file == ".tool-versions" {
+                tool_versions_keys(&path, &text)?
+            } else {
+                repo_mise_pins(&[(path.clone(), text)])?
+                    .into_values()
+                    .collect()
+            };
+            if let Some(key) = keys.into_iter().find(|k| names_tool(k)) {
+                return Ok(FallbackPin::Mise(key));
+            }
+        }
+    }
+    for dir in &chain {
+        let path = dir.join("package.json");
+        let Some(text) = read(&path)? else { continue };
+        let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            format!("{path}: not valid JSON, so its packageManager is unknown: {e}")
+        })?;
+        let Some(field) = json.get("packageManager") else {
+            continue;
+        };
+        let field = field
+            .as_str()
+            .ok_or_else(|| format!("{path}: packageManager is not a string"))?;
+        // The nearest field states the project's manager: one naming another
+        // manager pins nothing for this tool.
+        let (name, version) = field.split_once('@').unwrap_or((field, ""));
+        if name.trim() != tool {
+            break;
+        }
+        let version = version.split_once('+').map_or(version, |(v, _)| v);
+        if !is_exact_version(version) {
+            return Err(format!(
+                "{path}: packageManager {field:?} names no exact {tool} version; vibe-check \
+                 runs the version the repository pins, and a range or tag pins none"
+            ));
+        }
+        return Ok(FallbackPin::Version {
+            version: version.to_owned(),
+            source: path,
+        });
+    }
+    if tool == "bun" {
+        for dir in &chain {
+            let path = dir.join(".bun-version");
+            let Some(text) = read(&path)? else { continue };
+            let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+            let version = line.map(|l| l.strip_prefix('v').unwrap_or(l));
+            return match version {
+                Some(v) if is_exact_version(v) => Ok(FallbackPin::Version {
+                    version: v.to_owned(),
+                    source: path,
+                }),
+                _ => Err(format!(
+                    "{path}: names no exact bun version ({:?}); vibe-check runs the version \
+                     the repository pins, and a range or tag pins none",
+                    line.unwrap_or("")
+                )),
+            };
+        }
+    }
+    Ok(FallbackPin::ToolMap)
+}
+
+/// Read a repository file for [`resolve_fallback`]: `Ok(None)` where it does
+/// not exist, an error naming it where it cannot be read, is larger than
+/// 1 MiB, or is not UTF-8.
+///
+/// # Errors
+/// As above.
+pub fn read_pin_file(root: &Utf8Path, path: &Utf8Path) -> Result<Option<String>, String> {
+    let full = root.join(path);
+    let meta = match full.metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "{path}: cannot be read, so the pin it holds is unknown: {e}"
+            ));
+        }
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > MAX_PIN_FILE {
+        return Err(format!(
+            "{path}: larger than {MAX_PIN_FILE} bytes, so the pin it holds is not read"
+        ));
+    }
+    std::fs::read_to_string(&full)
+        .map(Some)
+        .map_err(|e| format!("{path}: cannot be read, so the pin it holds is unknown: {e}"))
 }
 
 /// A path that names no file. mise is pointed at it for its global and
@@ -247,7 +471,66 @@ impl Provisioner {
             map,
             repo_pins,
             ceiling,
+            scope_pins: BTreeMap::new(),
         })
+    }
+
+    /// Settle, for each scope and tool in `uses`, which version of a
+    /// fallback toolchain runs there ([`resolve_fallback`]), reading the
+    /// repository's files through `read`. Other tools are left as they are.
+    /// Under [`Provision::Path`] nothing is read: tools run from `PATH`.
+    #[must_use]
+    pub fn resolve_fallbacks(
+        mut self,
+        uses: impl IntoIterator<Item = (Utf8PathBuf, String)>,
+        read: &dyn Fn(&Utf8Path) -> Result<Option<String>, String>,
+    ) -> Self {
+        if self.mode == Provision::Path {
+            return self;
+        }
+        for (scope, tool) in uses {
+            let Some(def) = self.map.get(&tool) else {
+                continue;
+            };
+            let (ToolKind::Fallback, Some(backend), Some(pin)) = (def.kind, &def.mise, &def.pin)
+            else {
+                continue;
+            };
+            if self.scope_pins.contains_key(&(scope.clone(), tool.clone())) {
+                continue;
+            }
+            let spec = resolve_fallback(&tool, def, &scope, read).map(|found| match found {
+                FallbackPin::Mise(key) => key,
+                FallbackPin::Version { version, .. } => format!("{backend}@{version}"),
+                FallbackPin::ToolMap => format!("{backend}@{pin}"),
+            });
+            self.scope_pins.insert((scope, tool), spec);
+        }
+        self
+    }
+
+    /// Why the repository's pin for `tool` in `scope` could not be read, if
+    /// it could not: a check that needs it errors rather than run another
+    /// version.
+    #[must_use]
+    pub fn pin_error(&self, scope: &Utf8Path, tool: Option<&str>) -> Option<&str> {
+        let tool = tool?;
+        self.scope_pins
+            .get(&(scope.to_owned(), tool.to_owned()))?
+            .as_ref()
+            .err()
+            .map(String::as_str)
+    }
+
+    /// The directory `tool`'s version is probed in for a check scoped at
+    /// `scope`: the scope itself for a fallback toolchain, whose version
+    /// can differ from scope to scope, and the root for every other tool.
+    #[must_use]
+    pub fn probe_scope<'a>(&self, scope: &'a Utf8Path, tool: &str) -> &'a Utf8Path {
+        match self.map.get(tool) {
+            Some(def) if def.kind == ToolKind::Fallback => scope,
+            _ => Utf8Path::new("."),
+        }
     }
 
     /// The tool map.
@@ -271,12 +554,23 @@ impl Provisioner {
     }
 
     /// The one tool `mise exec` is told to provide for a program `tool`
-    /// provides, or `None` where the program runs directly.
-    fn mise_spec(&self, tool: Option<&str>) -> Option<String> {
+    /// provides in a check scoped at `scope`, or `None` where the program
+    /// runs directly.
+    fn mise_spec(&self, scope: &Utf8Path, tool: Option<&str>) -> Option<String> {
         if self.mode == Provision::Path {
             return None;
         }
         let (id, def) = tool.and_then(|t| self.map.get(t).map(|d| (t, d)))?;
+        if def.kind == ToolKind::Fallback
+            && let Some(resolved) = self.scope_pins.get(&(scope.to_owned(), id.to_owned()))
+        {
+            // An unreadable pin never runs: `pin_error` stops the check
+            // first. The repository's pin, failing that, is still named.
+            return Some(resolved.as_ref().map_or_else(
+                |_| self.repo_key(id, def).unwrap_or(id).to_owned(),
+                Clone::clone,
+            ));
+        }
         match (self.repo_key(id, def), def.kind, &def.mise, &def.pin) {
             (Some(key), ..) => Some(key.to_owned()),
             (None, ToolKind::Check | ToolKind::Fallback, Some(backend), Some(pin)) => {
@@ -286,21 +580,24 @@ impl Provisioner {
         }
     }
 
-    /// Whether a program `tool` provides runs through mise.
+    /// Whether a program `tool` provides runs through mise in a check scoped
+    /// at `scope`.
     #[must_use]
-    pub fn via_mise(&self, tool: Option<&str>) -> bool {
-        self.mise_spec(tool).is_some()
+    pub fn via_mise(&self, scope: &Utf8Path, tool: Option<&str>) -> bool {
+        self.mise_spec(scope, tool).is_some()
     }
 
-    /// The command line for `program args` provided by `tool`.
+    /// The command line for `program args` provided by `tool`, in a check
+    /// scoped at `scope` (`.` for the root).
     #[must_use]
     pub fn command(
         &self,
+        scope: &Utf8Path,
         tool: Option<&str>,
         program: &str,
         args: &[String],
     ) -> (String, Vec<String>) {
-        let Some(spec) = self.mise_spec(tool) else {
+        let Some(spec) = self.mise_spec(scope, tool) else {
             return (program.to_owned(), args.to_vec());
         };
         let mut wrapped = vec!["exec".to_owned(), spec, "--".to_owned(), program.to_owned()];
@@ -316,12 +613,13 @@ impl Provisioner {
     #[must_use]
     pub fn plan(
         &self,
+        scope: &Utf8Path,
         tool: Option<&str>,
         (program, args): (String, Vec<String>),
         cwd: Utf8PathBuf,
     ) -> ProcessPlan {
         let mut plan = ProcessPlan::new(program, args, cwd);
-        if self.via_mise(tool) {
+        if self.via_mise(scope, tool) {
             for (key, value) in MISE_ISOLATION {
                 plan.env.insert((*key).to_owned(), (*value).to_owned());
             }
@@ -333,13 +631,13 @@ impl Provisioner {
         plan
     }
 
-    /// The command that reports a tool's version, or `None` for an unknown
-    /// tool id.
+    /// The command that reports a tool's version in a check scoped at
+    /// `scope`, or `None` for an unknown tool id.
     #[must_use]
-    pub fn version_command(&self, tool: &str) -> Option<(String, Vec<String>)> {
+    pub fn version_command(&self, scope: &Utf8Path, tool: &str) -> Option<(String, Vec<String>)> {
         let def = self.map.get(tool)?;
         let (program, args) = def.version.split_first()?;
-        Some(self.command(Some(tool), program, args))
+        Some(self.command(scope, Some(tool), program, args))
     }
 
     /// The command that installs the Rust toolchain the nearest toolchain
@@ -349,6 +647,7 @@ impl Provisioner {
     #[must_use]
     pub fn rust_toolchain_install(&self) -> (String, Vec<String>) {
         self.command(
+            Utf8Path::new("."),
             Some("cargo"),
             "rustup",
             &[
@@ -364,6 +663,7 @@ impl Provisioner {
     #[must_use]
     pub fn rust_nightly_install(&self) -> (String, Vec<String>) {
         self.command(
+            Utf8Path::new("."),
             Some(NIGHTLY_TOOL),
             "rustup",
             &[
@@ -587,6 +887,10 @@ mod tests {
         Provisioner::new(mode, map(), pins, Utf8Path::new("/work/repo")).unwrap()
     }
 
+    fn root() -> &'static Utf8Path {
+        Utf8Path::new(".")
+    }
+
     fn pins_of(text: &str) -> Result<BTreeMap<String, String>, String> {
         repo_mise_pins(&[("mise.toml".into(), text.to_owned())])
     }
@@ -639,8 +943,9 @@ mod tests {
         let p = provisioner(Provision::Mise, BTreeMap::new());
         let deny = Some("cargo-deny");
         let plan = p.plan(
+            root(),
             deny,
-            p.command(deny, "cargo", &["deny".into()]),
+            p.command(root(), deny, "cargo", &["deny".into()]),
             Utf8PathBuf::from("/work/repo/sub"),
         );
         assert_eq!(
@@ -648,8 +953,9 @@ mod tests {
             Some("/work")
         );
         let plan = p.plan(
+            root(),
             Some("cargo"),
-            p.command(Some("cargo"), "cargo", &[]),
+            p.command(root(), Some("cargo"), "cargo", &[]),
             Utf8PathBuf::from("/work/repo"),
         );
         assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
@@ -684,8 +990,9 @@ mod tests {
             )
             .expect("no command goes through mise under Provision::Path");
             let plan = on_path.plan(
+                root(),
                 deny,
-                on_path.command(deny, "cargo", &[]),
+                on_path.command(root(), deny, "cargo", &[]),
                 Utf8PathBuf::from("/a:b/repo"),
             );
             assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
@@ -693,8 +1000,9 @@ mod tests {
         let at_fs_root =
             Provisioner::new(Provision::Mise, map(), BTreeMap::new(), Utf8Path::new("/")).unwrap();
         let plan = at_fs_root.plan(
+            root(),
             deny,
-            at_fs_root.command(deny, "cargo", &[]),
+            at_fs_root.command(root(), deny, "cargo", &[]),
             Utf8PathBuf::from("/"),
         );
         assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
@@ -744,7 +1052,7 @@ mod tests {
     #[test]
     fn mise_mode_pins_check_tools_and_leaves_toolchains_alone() {
         let p = provisioner(Provision::Mise, BTreeMap::new());
-        let (program, args) = p.command(Some("cargo-deny"), "cargo", &["deny".into()]);
+        let (program, args) = p.command(root(), Some("cargo-deny"), "cargo", &["deny".into()]);
         assert_eq!(program, "mise");
         assert_eq!(
             args,
@@ -756,9 +1064,9 @@ mod tests {
                 "deny"
             ]
         );
-        let (program, _) = p.command(Some("cargo"), "cargo", &[]);
+        let (program, _) = p.command(root(), Some("cargo"), "cargo", &[]);
         assert_eq!(program, "cargo");
-        let (program, _) = p.command(None, "make", &[]);
+        let (program, _) = p.command(root(), None, "make", &[]);
         assert_eq!(program, "make");
     }
 
@@ -784,7 +1092,7 @@ mod tests {
             )
         );
         let p = provisioner(Provision::Mise, pins);
-        let (_, args) = p.command(Some("cargo-deny"), "cargo", &["deny".into()]);
+        let (_, args) = p.command(root(), Some("cargo-deny"), "cargo", &["deny".into()]);
         assert_eq!(
             args,
             [
@@ -795,19 +1103,19 @@ mod tests {
                 "deny"
             ]
         );
-        let (_, args) = p.command(Some("go"), "go", &["test".into()]);
+        let (_, args) = p.command(root(), Some("go"), "go", &["test".into()]);
         assert_eq!(args, ["exec", "go", "--", "go", "test"]);
-        let (_, args) = p.command(Some("npm"), "npm", &["ci".into()]);
+        let (_, args) = p.command(root(), Some("npm"), "npm", &["ci".into()]);
         assert_eq!(args, ["exec", "node", "--", "npm", "ci"]);
-        let (_, args) = p.command(Some("ruff"), "ruff", &[]);
+        let (_, args) = p.command(root(), Some("ruff"), "ruff", &[]);
         assert_eq!(args, ["exec", "aqua:astral-sh/ruff@0.17.7", "--", "ruff"]);
         assert_eq!(
-            p.command(Some("cargo"), "cargo", &[]),
+            p.command(root(), Some("cargo"), "cargo", &[]),
             ("cargo".to_owned(), Vec::new()),
             "a toolchain the repository does not pin runs from PATH"
         );
         assert_eq!(
-            p.command(None, "make", &[]),
+            p.command(root(), None, "make", &[]),
             ("make".to_owned(), Vec::new()),
             "a program no tool provides runs from PATH"
         );
@@ -828,7 +1136,7 @@ mod tests {
             ("pnpm", "aqua:pnpm/pnpm@12.29.0"),
         ] {
             assert_eq!(
-                p.command(Some(tool), tool, &["install".into()]),
+                p.command(root(), Some(tool), tool, &["install".into()]),
                 (
                     "mise".to_owned(),
                     ["exec", spec, "--", tool, "install"]
@@ -839,7 +1147,7 @@ mod tests {
             );
         }
         assert_eq!(
-            p.command(Some("npm"), "npm", &[]),
+            p.command(root(), Some("npm"), "npm", &[]),
             ("npm".to_owned(), Vec::new()),
             "npm comes with node, which vibe-check does not provision"
         );
@@ -849,9 +1157,9 @@ mod tests {
     fn a_js_package_manager_pin_in_the_repository_wins() {
         let pins = pins_of("[tools]\nbun = \"1.2.0\"\n\"aqua:pnpm/pnpm\" = \"10\"\n").unwrap();
         let p = provisioner(Provision::Mise, pins);
-        let (_, args) = p.command(Some("bun"), "bun", &["test".into()]);
+        let (_, args) = p.command(root(), Some("bun"), "bun", &["test".into()]);
         assert_eq!(args, ["exec", "bun", "--", "bun", "test"]);
-        let (_, args) = p.command(Some("pnpm"), "pnpm", &[]);
+        let (_, args) = p.command(root(), Some("pnpm"), "pnpm", &[]);
         assert_eq!(args, ["exec", "aqua:pnpm/pnpm", "--", "pnpm"]);
     }
 
@@ -859,13 +1167,222 @@ mod tests {
     fn a_missing_js_package_manager_names_the_pin_to_add() {
         let p = provisioner(Provision::Path, BTreeMap::new());
         assert_eq!(
-            p.command(Some("bun"), "bun", &[]),
+            p.command(root(), Some("bun"), "bun", &[]),
             ("bun".to_owned(), Vec::new())
         );
         let hint = p.install_hint("bun");
         assert!(hint.contains("`mise use bun@1.4.5`"), "{hint}");
         let hint = p.install_hint("pnpm");
         assert!(hint.contains("`mise use pnpm@12.29.0`"), "{hint}");
+    }
+
+    /// A reader over an in-memory repository.
+    fn files(
+        entries: &[(&str, &str)],
+    ) -> impl Fn(&Utf8Path) -> Result<Option<String>, String> + use<> {
+        let entries: BTreeMap<Utf8PathBuf, String> = entries
+            .iter()
+            .map(|(p, t)| (Utf8PathBuf::from(*p), (*t).to_owned()))
+            .collect();
+        move |path: &Utf8Path| Ok(entries.get(path).cloned())
+    }
+
+    fn resolve(tool: &str, scope: &str, entries: &[(&str, &str)]) -> Result<FallbackPin, String> {
+        let map = map();
+        resolve_fallback(
+            tool,
+            map.get(tool).unwrap(),
+            Utf8Path::new(scope),
+            &files(entries),
+        )
+    }
+
+    fn version(version: &str, source: &str) -> FallbackPin {
+        FallbackPin::Version {
+            version: version.to_owned(),
+            source: source.into(),
+        }
+    }
+
+    #[test]
+    fn every_mise_configuration_file_in_the_scope_or_above_pins_a_fallback() {
+        for file in MISE_CONFIG_FILES {
+            let text = if *file == ".tool-versions" {
+                "# pins\nnode 22\nbun 1.2.0 # comment\n"
+            } else {
+                "[tools]\nnode = \"22\"\nbun = \"1.2.0\"\n"
+            };
+            for dir in ["", "web/", "web/app/"] {
+                let path = format!("{dir}{file}");
+                assert_eq!(
+                    resolve("bun", "web/app", &[(&path, text)]),
+                    Ok(FallbackPin::Mise("bun".to_owned())),
+                    "{path}"
+                );
+            }
+        }
+        assert_eq!(
+            resolve(
+                "pnpm",
+                ".",
+                &[(
+                    ".config/mise.toml",
+                    "[tools]\n\"aqua:pnpm/pnpm\" = \"10\"\n"
+                )]
+            ),
+            Ok(FallbackPin::Mise("aqua:pnpm/pnpm".to_owned()))
+        );
+        assert_eq!(
+            resolve(
+                "bun",
+                "web",
+                &[("other/mise.toml", "[tools]\nbun = \"1\"\n")]
+            ),
+            Ok(FallbackPin::ToolMap),
+            "a sibling directory's configuration is not the scope's"
+        );
+    }
+
+    #[test]
+    fn a_package_manager_field_or_bun_version_file_pins_a_fallback() {
+        assert_eq!(
+            resolve(
+                "pnpm",
+                "web",
+                &[(
+                    "package.json",
+                    r#"{"packageManager": "pnpm@9.1.0+sha512.abcdef"}"#
+                )]
+            ),
+            Ok(version("9.1.0", "package.json"))
+        );
+        // The nearest field governs; a scope's own manifest without one
+        // defers to the one above it.
+        assert_eq!(
+            resolve(
+                "bun",
+                "web",
+                &[
+                    ("web/package.json", r#"{"name": "web"}"#),
+                    ("package.json", r#"{"packageManager": "bun@1.3.0"}"#),
+                ]
+            ),
+            Ok(version("1.3.0", "package.json"))
+        );
+        assert_eq!(
+            resolve(
+                "bun",
+                "web",
+                &[
+                    ("web/package.json", r#"{"packageManager": "pnpm@9.1.0"}"#),
+                    ("package.json", r#"{"packageManager": "bun@1.3.0"}"#),
+                ]
+            ),
+            Ok(FallbackPin::ToolMap),
+            "a field naming another manager pins nothing for this one"
+        );
+        assert_eq!(
+            resolve("bun", "web", &[("web/.bun-version", "v1.1.38\n")]),
+            Ok(version("1.1.38", "web/.bun-version"))
+        );
+        assert_eq!(
+            resolve("pnpm", ".", &[(".bun-version", "1.1.38\n")]),
+            Ok(FallbackPin::ToolMap),
+            ".bun-version pins bun only"
+        );
+        assert_eq!(resolve("bun", ".", &[]), Ok(FallbackPin::ToolMap));
+    }
+
+    #[test]
+    fn mise_configuration_wins_over_package_json_and_package_json_over_bun_version() {
+        let all = [
+            ("package.json", r#"{"packageManager": "bun@1.3.0"}"#),
+            (".bun-version", "1.1.0"),
+            ("web/.tool-versions", "bun 1.2.0\n"),
+        ];
+        assert_eq!(
+            resolve("bun", "web", &all),
+            Ok(FallbackPin::Mise("bun".to_owned()))
+        );
+        assert_eq!(
+            resolve("bun", "web", &all[..2]),
+            Ok(version("1.3.0", "package.json"))
+        );
+    }
+
+    #[test]
+    fn a_pin_that_cannot_be_read_is_an_error_naming_its_file() {
+        for (path, text) in [
+            ("web/mise.toml", "[tools\n"),
+            (".tool-versions", "-Cevil 1\n"),
+            ("package.json", "{not json"),
+            ("package.json", r#"{"packageManager": 1}"#),
+            ("package.json", r#"{"packageManager": "bun@^1.2.0"}"#),
+            ("package.json", r#"{"packageManager": "bun@latest"}"#),
+            ("package.json", r#"{"packageManager": "bun@1.2"}"#),
+            ("package.json", r#"{"packageManager": "bun"}"#),
+            (".bun-version", "latest\n"),
+            (".bun-version", "\n"),
+        ] {
+            let err = resolve("bun", "web", &[(path, text)]).unwrap_err();
+            assert!(
+                err.starts_with(&format!("{path}: ")),
+                "{path} {text:?}: {err}"
+            );
+        }
+        let unreadable = |path: &Utf8Path| -> Result<Option<String>, String> {
+            Err(format!("{path}: cannot be read"))
+        };
+        let map = map();
+        let err = resolve_fallback(
+            "bun",
+            map.get("bun").unwrap(),
+            Utf8Path::new("."),
+            &unreadable,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("mise.toml: "), "{err}");
+    }
+
+    #[test]
+    fn a_scope_runs_the_fallback_version_its_repository_pins() {
+        let uses = [
+            ("web", "bun"),
+            ("api", "bun"),
+            ("docs", "bun"),
+            ("broken", "bun"),
+            ("web", "biome"),
+        ]
+        .map(|(s, t)| (Utf8PathBuf::from(s), t.to_owned()));
+        let read = files(&[
+            ("web/package.json", r#"{"packageManager": "bun@1.3.0"}"#),
+            ("api/mise.toml", "[tools]\nbun = \"1.2\"\n"),
+            ("broken/.bun-version", "^1\n"),
+        ]);
+        let p =
+            provisioner(Provision::Mise, BTreeMap::new()).resolve_fallbacks(uses.clone(), &read);
+        let spec = |scope: &str| {
+            let (_, args) = p.command(Utf8Path::new(scope), Some("bun"), "bun", &[]);
+            args[1].clone()
+        };
+        assert_eq!(spec("web"), "core:bun@1.3.0");
+        assert_eq!(spec("api"), "bun", "mise reads the version in the scope");
+        assert_eq!(spec("docs"), "core:bun@1.4.5", "nothing pins it");
+        assert!(
+            p.pin_error(Utf8Path::new("broken"), Some("bun"))
+                .is_some_and(|e| e.starts_with("broken/.bun-version: ")),
+            "an unreadable pin stops the check"
+        );
+        assert_eq!(p.pin_error(Utf8Path::new("web"), Some("bun")), None);
+        assert_eq!(p.probe_scope(Utf8Path::new("web"), "bun"), "web");
+        assert_eq!(p.probe_scope(Utf8Path::new("web"), "biome"), ".");
+
+        let on_path = provisioner(Provision::Path, BTreeMap::new()).resolve_fallbacks(uses, &read);
+        assert_eq!(
+            on_path.pin_error(Utf8Path::new("broken"), Some("bun")),
+            None,
+            "nothing is read when tools come from PATH"
+        );
     }
 
     #[test]
@@ -879,7 +1396,7 @@ mod tests {
         let map = map();
         let tools = map.iter().map(|(id, _)| Some(id.clone())).chain([None]);
         for tool in tools {
-            let (program, args) = p.command(tool.as_deref(), "x", &[]);
+            let (program, args) = p.command(root(), tool.as_deref(), "x", &[]);
             if program == "mise" {
                 assert_eq!(args[0], "exec", "{tool:?}");
                 assert_ne!(args[1], "--", "{tool:?} names no tool: {args:?}");
@@ -894,8 +1411,9 @@ mod tests {
         let cwd = Utf8PathBuf::from("/repo");
         let deny = Some("cargo-deny");
         let plan = p.plan(
+            root(),
             deny,
-            p.command(deny, "cargo", &["deny".into()]),
+            p.command(root(), deny, "cargo", &["deny".into()]),
             cwd.clone(),
         );
         assert_eq!(plan.program, "mise");
@@ -903,26 +1421,27 @@ mod tests {
             assert_eq!(plan.env.get(key).map(String::as_str), Some(NO_MISE_CONFIG));
         }
         let plan = p.plan(
+            root(),
             Some("cargo"),
-            p.command(Some("cargo"), "cargo", &[]),
+            p.command(root(), Some("cargo"), "cargo", &[]),
             cwd.clone(),
         );
         assert!(!plan.env.contains_key("MISE_GLOBAL_CONFIG_FILE"));
         let own = ["run".to_owned(), "gen".to_owned()];
-        let plan = p.plan(None, p.command(None, "mise", &own), cwd);
+        let plan = p.plan(root(), None, p.command(root(), None, "mise", &own), cwd);
         assert_eq!(plan.program, "mise");
         assert!(
             !plan.env.contains_key("MISE_GLOBAL_CONFIG_FILE"),
             "the repository's own mise command runs as it would by hand"
         );
-        assert!(!p.via_mise(None));
+        assert!(!p.via_mise(root(), None));
     }
 
     #[test]
     fn path_mode_runs_directly() {
         let p = provisioner(Provision::Path, BTreeMap::new());
         assert_eq!(
-            p.command(Some("cargo-deny"), "cargo", &["deny".into()]),
+            p.command(root(), Some("cargo-deny"), "cargo", &["deny".into()]),
             ("cargo".to_owned(), vec!["deny".to_owned()])
         );
         assert!(
@@ -995,13 +1514,21 @@ mod tests {
                 "--no-self-update"
             ]
         );
-        assert_eq!(p.command(Some(NIGHTLY_TOOL), "cargo", &[]).0, "cargo");
+        assert_eq!(
+            p.command(root(), Some(NIGHTLY_TOOL), "cargo", &[]).0,
+            "cargo"
+        );
         let pins = BTreeMap::from([("rust".to_owned(), "rust".to_owned())]);
         let p = provisioner(Provision::Mise, pins);
         let (program, args) = p.rust_nightly_install();
         assert_eq!(program, "mise");
         assert_eq!(args[..4], ["exec", "rust", "--", "rustup"]);
-        let (program, args) = p.command(Some(NIGHTLY_TOOL), "cargo", &["+nightly".to_owned()]);
+        let (program, args) = p.command(
+            root(),
+            Some(NIGHTLY_TOOL),
+            "cargo",
+            &["+nightly".to_owned()],
+        );
         assert_eq!(
             (program.as_str(), &args[..]),
             (
