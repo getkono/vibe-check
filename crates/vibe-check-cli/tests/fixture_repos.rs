@@ -1047,6 +1047,65 @@ fn each_revert_commit_exempt_from_conventional_commits_is_listed() {
     assert!(!text.contains(&format!("exempts {added}")), "{text}");
 }
 
+/// A commit whose message is stored as-is: `git commit -m` would strip it.
+fn commit_verbatim(f: &Fixture, config: &[&str], message: &str) -> String {
+    let mut args: Vec<&str> = config.iter().flat_map(|c| ["-c", c]).collect();
+    args.extend([
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "--no-gpg-sign",
+        "--cleanup=verbatim",
+        "-m",
+        message,
+    ]);
+    f.repo.git(&args);
+    f.repo.rev_parse("HEAD")
+}
+
+#[test]
+fn a_revert_with_leading_newlines_is_listed_as_convco_reads_it() {
+    // libgit2 drops a message's leading newlines, so convco skips this one.
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.branch("feature");
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let subject = format!("Revert \"{}`x\"", "a".repeat(80));
+    let sha = commit_verbatim(
+        &f,
+        &[],
+        &format!("\n\n{subject}\n\nThis reverts commit {hash}.\n"),
+    );
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let shown = vibe_check_core::report::inline_untrusted(&subject, 72);
+    assert!(shown.ends_with('…'), "{shown}");
+    assert!(
+        stdout(&out).contains(&format!("`repo.commits` exempts {sha} `{shown}`")),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_commit_that_declares_an_encoding_blocks_the_commit_check() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.branch("feature");
+    let sha = commit_verbatim(&f, &["i18n.commitEncoding=ISO-8859-1"], "feat: x\n");
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(text.contains("error"), "{text}");
+    assert!(
+        text.contains(&format!("commit {sha} declares `encoding ISO-8859-1`")),
+        "{text}"
+    );
+    assert!(!text.contains("convco-stub"), "{text}");
+}
+
 #[test]
 fn a_panic_exits_one() {
     let f = Fixture::new(TYPOS_ONLY);

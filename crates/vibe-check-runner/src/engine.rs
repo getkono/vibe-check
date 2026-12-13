@@ -986,6 +986,9 @@ impl Engine {
                 )
             };
         }
+        if let Some(why) = self.prepared.check_errors.get(&def.check) {
+            return make(Outcome::Error, why.clone());
+        }
         for required in &def.requires {
             match prior.get(required) {
                 Some(Outcome::Pass | Outcome::Cached | Outcome::Skipped) => {}

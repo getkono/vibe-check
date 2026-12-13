@@ -12,6 +12,31 @@ use crate::result::{CheckResult, Outcome, Report};
 /// How many findings per check a human or GitHub rendering shows.
 const FINDINGS_SHOWN: usize = 20;
 
+/// Untrusted text, such as a commit subject, made safe to quote inside a
+/// backtick code span in a notice, which every format prints: at most `max`
+/// characters, then `…`, with backticks, control characters and bidi
+/// controls written as `\u{..}`, so it cannot close the span, start a line,
+/// or reorder what a reader sees.
+#[must_use]
+pub fn inline_untrusted(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (n, c) in text.chars().enumerate() {
+        if n == max {
+            out.push('…');
+            break;
+        }
+        if c == '`'
+            || c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn label(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Pass => "PASS",
@@ -468,6 +493,23 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("::warning title=repo.typos (waived)::failed"));
+    }
+
+    #[test]
+    fn untrusted_inline_text_is_capped_and_cannot_escape_its_code_span() {
+        assert_eq!(
+            inline_untrusted("Revert \"feat: x\"", 72),
+            "Revert \"feat: x\""
+        );
+        assert_eq!(
+            inline_untrusted("a`b\r::error::x\u{202e}c\u{7}", 72),
+            "a\\u{60}b\\u{d}::error::x\\u{202e}c\\u{7}"
+        );
+        assert_eq!(
+            inline_untrusted(&"é".repeat(100), 72),
+            format!("{}…", "é".repeat(72))
+        );
+        assert_eq!(inline_untrusted(&"x".repeat(72), 72), "x".repeat(72));
     }
 
     #[test]
