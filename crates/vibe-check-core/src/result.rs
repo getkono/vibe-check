@@ -96,12 +96,17 @@ impl Finding {
 
 /// The identity of a finding: the check, the path, the rule and the message,
 /// but not the line, so a finding that only moved is still the same finding.
+///
+/// A path inside a cargo build script's `OUT_DIR` enters with that prefix
+/// replaced by `<OUT_DIR:pkg>/`, because the directory's hash differs
+/// between the head checkout and the merge-base worktree.
 #[must_use]
 pub fn fingerprint(check: &str, path: Option<&str>, rule: Option<&str>, message: &str) -> String {
+    let path = path.map(stable_out_dir_path);
     let mut hasher = blake3::Hasher::new();
     for part in [
         check,
-        path.unwrap_or(""),
+        path.as_deref().unwrap_or(""),
         rule.unwrap_or(""),
         message.trim(),
     ] {
@@ -109,6 +114,50 @@ pub fn fingerprint(check: &str, path: Option<&str>, rule: Option<&str>, message:
         hasher.update(part.as_bytes());
     }
     format!("blake3:{}", &hasher.finalize().to_hex()[..32])
+}
+
+/// `path` with a cargo build script's output directory replaced by
+/// `<OUT_DIR:pkg>/`: `<target-dir>/<profile>/build/<pkg>-<hash>/out/`, or
+/// `build/<pkg>/<hash>/out/` under cargo's newer build-dir layout.
+///
+/// Cargo derives `<hash>` from the package's build inputs and the workspace
+/// location, so the head checkout and the merge-base worktree put the same
+/// generated file under different names, and a baseline could never match a
+/// finding in generated code. The target dir and profile go too: they say
+/// where cargo built, not which file it generated. Any other path is
+/// returned unchanged.
+fn stable_out_dir_path(path: &str) -> std::borrow::Cow<'_, str> {
+    fn is_hash(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    // The innermost `build/.../out` wins; `found` is where the generated
+    // file's own path starts, after that `out`.
+    let found = (0..parts.len()).rev().find_map(|i| {
+        let after = parts.get(i + 1..)?;
+        if parts[i] != "build" {
+            return None;
+        }
+        match after {
+            [hashed, "out", ..] => {
+                let (pkg, hash) = hashed.rsplit_once('-')?;
+                (!pkg.is_empty() && is_hash(hash)).then_some((i + 3, pkg))
+            }
+            [pkg, hash, "out", ..] => (!pkg.is_empty() && is_hash(hash)).then_some((i + 4, *pkg)),
+            _ => None,
+        }
+    });
+    match found {
+        Some((start, pkg)) => {
+            let mut stable = format!("<OUT_DIR:{pkg}>");
+            for part in &parts[start..] {
+                stable.push('/');
+                stable.push_str(part);
+            }
+            std::borrow::Cow::Owned(stable)
+        }
+        None => std::borrow::Cow::Borrowed(path),
+    }
 }
 
 /// A waiver that changed an outcome, carried on the result so it is printed.
@@ -347,6 +396,72 @@ mod tests {
             fingerprint("ab", Some("c"), None, "m"),
             fingerprint("a", Some("bc"), None, "m")
         );
+    }
+
+    #[test]
+    fn a_build_script_out_dir_path_drops_its_hash_profile_and_target_dir() {
+        assert_eq!(
+            stable_out_dir_path(
+                "impls/kynos/target/debug/build/bench-impl-kynos-9a54c517e2266613/out/ops.rs"
+            ),
+            "<OUT_DIR:bench-impl-kynos>/ops.rs"
+        );
+        assert_eq!(
+            stable_out_dir_path("target/release/build/a-0f/out/gen/x.rs"),
+            "<OUT_DIR:a>/gen/x.rs"
+        );
+        assert_eq!(
+            stable_out_dir_path("target/debug/build/pkg/f25a721808114788/out/x.rs"),
+            "<OUT_DIR:pkg>/x.rs",
+            "cargo's newer build-dir layout"
+        );
+        for unchanged in [
+            "src/build/out/x.rs",
+            "src/build/tool-notahash/out/x.rs",
+            "build/-0f/out/x.rs",
+            "build/pkg-/out/x.rs",
+            "target/debug/build/pkg-0f/output/x.rs",
+            "src/lib.rs",
+        ] {
+            assert_eq!(stable_out_dir_path(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn a_finding_in_build_script_output_is_pre_existing_across_build_hashes() {
+        let finding = |hash: &str| {
+            Finding::new(
+                "rust.test@impls/kynos",
+                Some(format!(
+                    "impls/kynos/target/debug/build/bench-impl-kynos-{hash}/out/ops.rs"
+                )),
+                Some(12),
+                Some("doctest".into()),
+                "doctest `ops::add` failed".into(),
+            )
+        };
+        let base_finding = finding("9b0ed0fc495c038a");
+        let head_finding = finding("9a54c517e2266613");
+        assert_eq!(base_finding.fingerprint, head_finding.fingerprint);
+        assert_eq!(
+            head_finding.path.as_deref(),
+            Some("impls/kynos/target/debug/build/bench-impl-kynos-9a54c517e2266613/out/ops.rs"),
+            "the reported path stays the real one"
+        );
+
+        let base = fingerprint_counts(std::slice::from_ref(&base_finding));
+        let mut result = failing(vec![head_finding]);
+        result.apply_baseline(&base, None);
+        assert_eq!(result.outcome, Outcome::PreExisting);
+
+        let other_pkg = Finding::new(
+            "rust.test@impls/kynos",
+            Some("impls/kynos/target/debug/build/other-9b0ed0fc495c038a/out/ops.rs".into()),
+            Some(12),
+            Some("doctest".into()),
+            "doctest `ops::add` failed".into(),
+        );
+        assert_ne!(base_finding.fingerprint, other_pkg.fingerprint);
     }
 
     #[test]
