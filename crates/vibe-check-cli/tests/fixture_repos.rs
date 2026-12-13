@@ -621,6 +621,64 @@ fn uncommitted_work_is_kept_and_not_counted_against_the_command() {
     assert_eq!(read("notes.md"), "mine\n");
 }
 
+#[test]
+fn a_command_that_empties_gitignore_keeps_the_files_it_ignored() {
+    let mut f = freshness_fixture();
+    f.repo.write(".gitignore", ".env\nsecret/\n");
+    f.repo.commit("chore: ignore secrets");
+    f.repo.write(".env", "TOKEN=1\n");
+    f.repo.write("secret/key", "key\n");
+    f.stubs.add("gen", ": > .gitignore");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "fail");
+    let read = |path: &str| std::fs::read_to_string(f.repo.root().join(path)).unwrap();
+    assert_eq!(read(".env"), "TOKEN=1\n");
+    assert_eq!(read("secret/key"), "key\n");
+    assert_eq!(read(".gitignore"), ".env\nsecret/\n");
+}
+
+#[test]
+fn a_command_that_changes_a_submodule_fails() {
+    let mut upstream = TestRepo::init();
+    upstream.write("lib.txt", "v1\n");
+    upstream.commit("feat: lib");
+    let mut f = freshness_fixture();
+    f.repo.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        upstream.root().as_str(),
+        "sub",
+    ]);
+    f.repo.commit("chore: a submodule");
+    f.stubs.add("gen", "echo v2 > sub/lib.txt");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "fail");
+    let summary = result_of(&out, "repo.freshness.gen")["summary"].clone();
+    assert!(summary.as_str().unwrap().contains("`sub`"), "{summary}");
+}
+
+#[test]
+fn a_command_that_stages_its_output_errors() {
+    let f = freshness_fixture();
+    // The restore puts the worktree back from the index, which now holds
+    // the command's output, so the tree cannot be put back as it was.
+    f.stubs
+        .add("gen", "echo changed > generated.txt\ngit add generated.txt");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "error");
+    let summary = result_of(&out, "repo.freshness.gen")["summary"].clone();
+    assert!(
+        summary.as_str().unwrap().contains("`generated.txt`"),
+        "{summary}"
+    );
+}
+
 /// A freshness check whose command runs `bun`, as the Sunrise trial's did.
 fn bun_freshness_fixture() -> Fixture {
     let config = format!(

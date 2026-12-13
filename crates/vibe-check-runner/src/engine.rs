@@ -223,37 +223,59 @@ enum Entry {
     Directory,
 }
 
-fn read_entry(path: &Utf8Path) -> Result<Entry, String> {
+impl Entry {
+    /// The bytes it holds: a file's length, and nothing for the rest.
+    fn len(&self) -> u64 {
+        match self {
+            Self::File { bytes, .. } => bytes.len() as u64,
+            Self::Absent | Self::Link(_) | Self::Directory => 0,
+        }
+    }
+}
+
+/// What `path` holds, or `None` for a file longer than `limit`, which is
+/// refused by its metadata before any of it is read: a command can leave a
+/// file of any size, and only the snapshot's own content is worth reading.
+fn read_entry(path: &Utf8Path, limit: u64) -> Result<Option<Entry>, String> {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Entry::Absent),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Entry::Absent)),
         Err(e) => return Err(format!("cannot read `{path}`: {e}")),
     };
     if meta.is_symlink() {
         return path
             .read_link_utf8()
-            .map(Entry::Link)
+            .map(|target| Some(Entry::Link(target)))
             .map_err(|e| format!("cannot read the link `{path}`: {e}"));
     }
     if meta.is_dir() {
-        return Ok(Entry::Directory);
+        return Ok(Some(Entry::Directory));
+    }
+    if meta.len() > limit {
+        return Ok(None);
     }
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
-    Ok(Entry::File {
+    Ok(Some(Entry::File {
         bytes,
         permissions: meta.permissions(),
-    })
+    }))
+}
+
+/// Whether `path` holds `entry`, reading no more of it than `entry` holds.
+fn holds(path: &Utf8Path, entry: &Entry) -> Result<bool, String> {
+    Ok(read_entry(path, entry.len())?.as_ref() == Some(entry))
 }
 
 fn write_entry(path: &Utf8Path, entry: &Entry) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("cannot restore `{path}`: {e}");
-    let present = read_entry(path)?;
-    if present == *entry {
+    if holds(path, entry)? {
         return Ok(());
     }
-    match present {
-        Entry::Absent | Entry::Directory => {}
-        Entry::File { .. } | Entry::Link(_) => std::fs::remove_file(path).map_err(failed)?,
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => std::fs::remove_file(path).map_err(failed)?,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e)),
     }
     match entry {
         Entry::Absent | Entry::Directory => Ok(()),
@@ -300,27 +322,78 @@ fn git_in(root: &Utf8Path, args: &[&str]) -> Result<Vec<u8>, String> {
 /// `HEAD` in the index or the worktree, and untracked files that are not
 /// ignored), each with whether it is untracked.
 fn tree_status(root: &Utf8Path) -> Result<BTreeMap<Utf8PathBuf, bool>, String> {
+    Ok(
+        status_entries(root, "--untracked-files=all", "--ignored=no")?
+            .into_iter()
+            .map(|(code, path)| (path, code == "??"))
+            .collect(),
+    )
+}
+
+/// Every path git ignores in `root`, an ignored directory as one entry.
+fn ignored_paths(root: &Utf8Path) -> Result<BTreeSet<Utf8PathBuf>, String> {
+    Ok(
+        status_entries(root, "--untracked-files=normal", "--ignored=traditional")?
+            .into_iter()
+            .filter(|(code, _)| code == "!!")
+            .map(|(_, path)| path)
+            .collect(),
+    )
+}
+
+/// `git status` entries in `root`, as (two-letter code, path), submodules
+/// left out.
+fn status_entries(
+    root: &Utf8Path,
+    untracked: &str,
+    ignored: &str,
+) -> Result<Vec<(String, Utf8PathBuf)>, String> {
     let out = git_in(
         root,
         &[
             "status",
             "--porcelain=v1",
             "-z",
-            "--untracked-files=all",
+            untracked,
+            ignored,
             "--no-renames",
             "--ignore-submodules=all",
         ],
     )?;
-    let mut listed = BTreeMap::new();
+    let mut listed = Vec::new();
     for raw in out.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         let line = std::str::from_utf8(raw)
             .map_err(|_| format!("a path is not UTF-8: {}", String::from_utf8_lossy(raw)))?;
         let (Some(code), Some(path)) = (line.get(..2), line.get(3..)) else {
             return Err(format!("unreadable `git status` entry: {line}"));
         };
-        listed.insert(Utf8PathBuf::from(path.trim_end_matches('/')), code == "??");
+        listed.push((
+            code.to_owned(),
+            Utf8PathBuf::from(path.trim_end_matches('/')),
+        ));
     }
     Ok(listed)
+}
+
+/// Every path in `root`'s index, and which of them are submodules
+/// (gitlinks).
+fn index_paths(root: &Utf8Path) -> Result<(BTreeSet<Utf8PathBuf>, BTreeSet<Utf8PathBuf>), String> {
+    let out = git_in(root, &["ls-files", "--stage", "-z"])?;
+    let mut paths = BTreeSet::new();
+    let mut gitlinks = BTreeSet::new();
+    for raw in out.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let line = std::str::from_utf8(raw)
+            .map_err(|_| format!("a path is not UTF-8: {}", String::from_utf8_lossy(raw)))?;
+        let Some((info, path)) = line.split_once('\t') else {
+            return Err(format!("unreadable `git ls-files` entry: {line}"));
+        };
+        let path = Utf8PathBuf::from(path);
+        if info.starts_with("160000 ") {
+            gitlinks.insert(path.clone());
+        }
+        paths.insert(path);
+    }
+    Ok((paths, gitlinks))
 }
 
 /// One path a command changed, by comparing [`TreeSnapshot::changes`].
@@ -342,33 +415,110 @@ struct TreeChange {
 /// index, or is ignored and never touched, so the listed paths are all that
 /// is needed to tell what the command changed and to put the tree back,
 /// without touching a change that was there before it ran.
+///
+/// Which paths are untracked depends on ignore rules the command can change
+/// (a rewritten `.gitignore`, or `.git/info/exclude`), so a path git lists
+/// as untracked afterwards is not thereby one the command created. The
+/// snapshot also records every path that existed before, as git sees the
+/// disk: the index, the listed paths, and the ignored paths (an ignored
+/// directory as one entry). Only a path outside all of them is removed.
+///
+/// Submodules are recorded (their `HEAD`, and a snapshot of their own tree)
+/// so a change to one is seen, but never restored: no git command that
+/// writes runs inside one.
 struct TreeSnapshot {
     root: Utf8PathBuf,
     entries: BTreeMap<Utf8PathBuf, Entry>,
+    existed: BTreeSet<Utf8PathBuf>,
+    /// Each submodule in the index, and its state where it is checked out.
+    submodules: BTreeMap<Utf8PathBuf, Option<Submodule>>,
+}
+
+/// A checked-out submodule before the command ran.
+struct Submodule {
+    head: Vec<u8>,
+    tree: TreeSnapshot,
+}
+
+impl Submodule {
+    fn take(dir: &Utf8Path, held: &mut u64) -> Result<Option<Self>, String> {
+        if dir.join(".git").symlink_metadata().is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            head: git_in(dir, &["rev-parse", "HEAD"])?,
+            tree: TreeSnapshot::take_within(dir, held)?,
+        }))
+    }
+
+    fn changed(&self, dir: &Utf8Path) -> Result<bool, String> {
+        Ok(dir.join(".git").symlink_metadata().is_err()
+            || git_in(dir, &["rev-parse", "HEAD"])? != self.head
+            || !self.tree.changes()?.is_empty()
+            || !self.tree.changed_submodules()?.is_empty())
+    }
 }
 
 impl TreeSnapshot {
     fn take(root: &Utf8Path) -> Result<Self, String> {
+        Self::take_within(root, &mut 0)
+    }
+
+    /// As [`TreeSnapshot::take`], counting what it reads into `held`, which
+    /// a superproject and its submodules share.
+    fn take_within(root: &Utf8Path, held: &mut u64) -> Result<Self, String> {
         let mut entries = BTreeMap::new();
-        let mut held = 0_u64;
         for path in tree_status(root)?.into_keys() {
-            let entry = read_entry(&root.join(&path))?;
-            if let Entry::File { bytes, .. } = &entry {
-                held += bytes.len() as u64;
-                if held > MAX_SNAPSHOT_BYTES {
-                    return Err(format!(
-                        "the tree holds more than {} MiB of uncommitted changes, too much to \
-                         keep while the command runs; commit or stash them",
-                        MAX_SNAPSHOT_BYTES / (1024 * 1024)
-                    ));
-                }
-            }
+            let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(*held);
+            let entry = read_entry(&root.join(&path), remaining)?.ok_or_else(|| {
+                format!(
+                    "the tree holds more than {} MiB of uncommitted changes, too much to \
+                     keep while the command runs; commit or stash them",
+                    MAX_SNAPSHOT_BYTES / (1024 * 1024)
+                )
+            })?;
+            *held += entry.len();
             entries.insert(path, entry);
+        }
+        let (mut existed, gitlinks) = index_paths(root)?;
+        existed.extend(entries.keys().cloned());
+        existed.extend(ignored_paths(root)?);
+        let mut submodules = BTreeMap::new();
+        for path in gitlinks {
+            let state = Submodule::take(&root.join(&path), held)?;
+            submodules.insert(path, state);
         }
         Ok(Self {
             root: root.to_owned(),
             entries,
+            existed,
+            submodules,
         })
+    }
+
+    /// Whether `path`, or a directory above it, existed before the command
+    /// ran.
+    fn existed(&self, path: &Utf8Path) -> bool {
+        path.ancestors().any(|p| self.existed.contains(p))
+    }
+
+    /// Every submodule the command changed, added, or checked out, sorted.
+    fn changed_submodules(&self) -> Result<Vec<Utf8PathBuf>, String> {
+        let (_, now) = index_paths(&self.root)?;
+        let paths: BTreeSet<&Utf8PathBuf> = self.submodules.keys().chain(now.iter()).collect();
+        let mut out = Vec::new();
+        for path in paths {
+            let dir = self.root.join(path);
+            let changed = match self.submodules.get(path) {
+                None => true,
+                Some(None) => dir.join(".git").symlink_metadata().is_ok(),
+                Some(Some(before)) => before.changed(&dir)?,
+            };
+            if changed {
+                out.push(path.clone());
+            }
+        }
+        Ok(out)
     }
 
     /// Every path whose content differs from the snapshot, sorted.
@@ -384,8 +534,12 @@ impl TreeSnapshot {
                 // Listed before and not now: it equals the index again.
                 (Some(_), None) => true,
                 (_, Some(_)) => {
-                    let current = read_entry(&self.root.join(path))?;
-                    current != Entry::Directory && before != Some(&current)
+                    let limit = before.map_or(0, Entry::len);
+                    match read_entry(&self.root.join(path), limit)? {
+                        // A file longer than anything it was before.
+                        None => true,
+                        Some(current) => current != Entry::Directory && before != Some(&current),
+                    }
                 }
             };
             if changed {
@@ -401,15 +555,20 @@ impl TreeSnapshot {
     }
 
     /// Put back what `changes` changed, and only that, then confirm nothing
-    /// differs from the snapshot.
+    /// differs from the snapshot. Submodules are left alone.
+    ///
+    /// Tracked and recorded paths go back first, ignore files among them, so
+    /// the ignore rules are the ones the tree had before. Only then is a path
+    /// the command left untracked removed, and only where git still lists it
+    /// as untracked and it did not exist before; anything else is left in
+    /// place and named in the error.
     fn restore(&self, changes: &[TreeChange]) -> Result<(), String> {
         let mut from_index = Vec::new();
+        let mut created = Vec::new();
         for change in changes {
-            let path = self.root.join(&change.path);
             match &change.before {
-                Some(entry) => write_entry(&path, entry)?,
-                // It did not exist before the command made it.
-                None if change.untracked => write_entry(&path, &Entry::Absent)?,
+                Some(entry) => write_entry(&self.root.join(&change.path), entry)?,
+                None if change.untracked => created.push(change),
                 None => from_index.push(change.path.as_str()),
             }
         }
@@ -420,27 +579,47 @@ impl TreeSnapshot {
             args.extend_from_slice(chunk);
             git_in(&self.root, &args)?;
         }
+        let now = tree_status(&self.root)?;
+        let mut kept = Vec::new();
+        for change in created {
+            if now.get(&change.path) == Some(&true) && !self.existed(&change.path) {
+                write_entry(&self.root.join(&change.path), &Entry::Absent)?;
+            } else {
+                kept.push(change.clone());
+            }
+        }
         let left = self.changes()?;
         if left.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "these still differ from before it ran: {}",
-                listed_paths(&left)
-            ))
+            return Ok(());
         }
+        let mut why = format!(
+            "these still differ from before it ran: {}",
+            listed_paths(&left)
+        );
+        let kept: Vec<TreeChange> = kept
+            .into_iter()
+            .filter(|k| left.iter().any(|l| l.path == k.path))
+            .collect();
+        if !kept.is_empty() {
+            why.push_str(&format!(
+                "; not removed, because they may have existed before it ran: {}",
+                listed_paths(&kept)
+            ));
+        }
+        Err(why)
     }
 }
 
 /// Up to ten paths, backquoted, and how many more.
 fn listed_paths(changes: &[TreeChange]) -> String {
-    let mut shown: Vec<String> = changes
-        .iter()
-        .take(10)
-        .map(|c| format!("`{}`", c.path))
-        .collect();
-    if changes.len() > 10 {
-        shown.push(format!("and {} more", changes.len() - 10));
+    listed(&changes.iter().map(|c| c.path.as_path()).collect::<Vec<_>>())
+}
+
+/// Up to ten paths, backquoted, and how many more.
+fn listed(paths: &[&Utf8Path]) -> String {
+    let mut shown: Vec<String> = paths.iter().take(10).map(|p| format!("`{p}`")).collect();
+    if paths.len() > 10 {
+        shown.push(format!("and {} more", paths.len() - 10));
     }
     shown.join(", ")
 }
@@ -451,16 +630,41 @@ fn listed_paths(changes: &[TreeChange]) -> String {
 /// is not the command's. Only a failure of the last step, the `git diff`
 /// that follows the command, is reconsidered; the command's own failure
 /// stands.
-fn attribute(def: &CheckDef, ran: &mut StepsOutcome, changes: &[TreeChange]) {
+///
+/// A submodule the command changed fails the check whatever `git diff`
+/// said, since the snapshot that would tell whose change it was does not
+/// look inside submodules for attribution, and it is never restored.
+fn attribute(
+    def: &CheckDef,
+    ran: &mut StepsOutcome,
+    changes: &[TreeChange],
+    submodules: &[Utf8PathBuf],
+) {
+    let command = def.steps.first().map_or_else(String::new, Step::display);
     let diff_step = def.steps.len().checked_sub(1);
-    if ran.outcome != Outcome::Fail
-        || ran.failed_at.map(|(step, _)| step) != diff_step
-        || def.steps.last().is_none_or(|s| s.program != "git")
-    {
+    let diff_failed = ran.outcome == Outcome::Fail
+        && ran.failed_at.map(|(step, _)| step) == diff_step
+        && def.steps.last().is_some_and(|s| s.program == "git");
+    if !submodules.is_empty() && matches!(ran.outcome, Outcome::Pass | Outcome::Fail) {
+        let paths: Vec<&Utf8Path> = submodules.iter().map(Utf8PathBuf::as_path).collect();
+        let changed = format!(
+            "`{command}` changed submodule(s) {}, which are left as it left them: \
+             submodules are never restored",
+            listed(&paths)
+        );
+        ran.summary = if ran.outcome == Outcome::Pass || diff_failed {
+            changed
+        } else {
+            // The command's own failure, which stands, and this as well.
+            format!("{}; {changed}", ran.summary)
+        };
+        ran.outcome = Outcome::Fail;
+        return;
+    }
+    if !diff_failed {
         return;
     }
     let stale: Vec<TreeChange> = changes.iter().filter(|c| c.stale).cloned().collect();
-    let command = def.steps.first().map_or_else(String::new, Step::display);
     if stale.is_empty() {
         ran.outcome = Outcome::Pass;
         ran.summary = format!(
@@ -1071,19 +1275,19 @@ impl Engine {
         ran: Result<StepsOutcome, String>,
     ) -> Result<Result<StepsOutcome, String>, String> {
         let command = def.steps.first().map_or_else(String::new, Step::display);
-        let restored = tokio::task::spawn_blocking(move || {
+        let (changes, submodules) = tokio::task::spawn_blocking(move || {
             let changes = snapshot.changes()?;
             snapshot
                 .restore(&changes)
-                .map(|()| changes.clone())
-                .map_err(|e| format!("{e}; it changed {}", listed_paths(&changes)))
+                .map_err(|e| format!("{e}; it changed {}", listed_paths(&changes)))?;
+            Ok::<_, String>((changes, snapshot.changed_submodules()?))
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|restored| restored)
         .map_err(|e| format!("the tree could not be restored after `{command}`: {e}"))?;
         Ok(ran.map(|mut ran| {
-            attribute(def, &mut ran, &restored);
+            attribute(def, &mut ran, &changes, &submodules);
             ran
         }))
     }
@@ -1597,17 +1801,141 @@ mod tests {
     fn a_diff_the_command_did_not_make_is_not_its_failure() {
         let def = freshness_def();
         let mut ran = failed(1, 1, false);
-        attribute(&def, &mut ran, &[change("out/new.txt", false)]);
+        attribute(&def, &mut ran, &[change("out/new.txt", false)], &[]);
         assert_eq!(ran.outcome, Outcome::Pass, "{}", ran.summary);
 
         let mut ran = failed(1, 1, false);
-        attribute(&def, &mut ran, &[change("generated.txt", true)]);
+        attribute(&def, &mut ran, &[change("generated.txt", true)], &[]);
         assert_eq!(ran.outcome, Outcome::Fail);
         assert!(ran.summary.contains("`generated.txt`"), "{}", ran.summary);
 
         // The command's own failure stands, whatever it changed.
         let mut ran = failed(0, 1, false);
-        attribute(&def, &mut ran, &[]);
+        attribute(&def, &mut ran, &[], &[]);
         assert_eq!(ran.outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn a_submodule_the_command_changed_fails_whatever_git_diff_said() {
+        let def = freshness_def();
+        let sub = [Utf8PathBuf::from("vendor/lib")];
+        // `git diff` saw the submodule, and nothing else changed.
+        let mut ran = failed(1, 1, false);
+        attribute(&def, &mut ran, &[], &sub);
+        assert_eq!(ran.outcome, Outcome::Fail);
+        assert!(ran.summary.contains("`vendor/lib`"), "{}", ran.summary);
+        assert!(!ran.summary.contains("before"), "{}", ran.summary);
+
+        // `git diff` did not see it.
+        let mut ran = failed(1, 1, false);
+        ran.outcome = Outcome::Pass;
+        ran.failed_at = None;
+        attribute(&def, &mut ran, &[], &sub);
+        assert_eq!(ran.outcome, Outcome::Fail);
+
+        // The command's own failure is kept, and the submodule named too.
+        let mut ran = failed(0, 1, false);
+        let own = ran.summary.clone();
+        attribute(&def, &mut ran, &[], &sub);
+        assert_eq!(ran.outcome, Outcome::Fail);
+        assert!(ran.summary.starts_with(&own), "{}", ran.summary);
+        assert!(ran.summary.contains("`vendor/lib`"), "{}", ran.summary);
+    }
+
+    #[test]
+    fn a_command_that_empties_gitignore_never_deletes_what_it_ignored() {
+        let mut repo = vibe_check_testkit::TestRepo::init();
+        repo.write(".gitignore", ".env\nsecret/\n");
+        repo.commit("base");
+        repo.write(".env", "TOKEN=1\n");
+        repo.write("secret/key", "key\n");
+
+        let snapshot = TreeSnapshot::take(repo.root()).unwrap();
+        // The command truncates `.gitignore`, so both now look untracked,
+        // and creates a file of its own.
+        repo.write(".gitignore", "");
+        repo.write("out/new.txt", "created\n");
+        let changes = snapshot.changes().unwrap();
+        assert!(changes.iter().any(|c| c.path == ".env"), "{changes:?}");
+        snapshot.restore(&changes).unwrap();
+
+        assert_eq!(read(&repo, ".env").unwrap(), "TOKEN=1\n");
+        assert_eq!(read(&repo, "secret/key").unwrap(), "key\n");
+        assert_eq!(read(&repo, ".gitignore").unwrap(), ".env\nsecret/\n");
+        assert_eq!(read(&repo, "out/new.txt"), None);
+    }
+
+    #[test]
+    fn a_path_ignored_only_outside_the_tree_is_kept_and_reported() {
+        let mut repo = vibe_check_testkit::TestRepo::init();
+        repo.write("a.txt", "a\n");
+        repo.commit("base");
+        let exclude = repo.root().join(".git/info/exclude");
+        std::fs::write(&exclude, ".env\n").unwrap();
+        repo.write(".env", "TOKEN=1\n");
+
+        let snapshot = TreeSnapshot::take(repo.root()).unwrap();
+        // Nothing in the tree puts this ignore rule back.
+        std::fs::write(&exclude, "").unwrap();
+        let changes = snapshot.changes().unwrap();
+        let why = snapshot.restore(&changes).unwrap_err();
+        assert!(
+            why.contains("not removed") && why.contains("`.env`"),
+            "{why}"
+        );
+        assert_eq!(read(&repo, ".env").unwrap(), "TOKEN=1\n");
+    }
+
+    #[test]
+    fn an_untracked_file_over_the_limit_is_refused_by_its_length() {
+        let mut repo = vibe_check_testkit::TestRepo::init();
+        repo.write("a.txt", "a\n");
+        repo.commit("base");
+        // Sparse: its length is over the limit without its bytes being on
+        // disk, and refusing it must not read them.
+        let huge = std::fs::File::create(repo.root().join("huge.bin")).unwrap();
+        huge.set_len(MAX_SNAPSHOT_BYTES + 1).unwrap();
+        let Err(why) = TreeSnapshot::take(repo.root()) else {
+            panic!("a tree over the limit was recorded");
+        };
+        assert!(why.contains("256 MiB"), "{why}");
+    }
+
+    /// A repository with `sub` as a checked-out submodule holding `lib.txt`.
+    fn with_submodule() -> (vibe_check_testkit::TestRepo, vibe_check_testkit::TestRepo) {
+        let mut upstream = vibe_check_testkit::TestRepo::init();
+        upstream.write("lib.txt", "v1\n");
+        upstream.commit("lib");
+        let mut repo = vibe_check_testkit::TestRepo::init();
+        repo.write("a.txt", "a\n");
+        repo.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            upstream.root().as_str(),
+            "sub",
+        ]);
+        repo.commit("base");
+        (repo, upstream)
+    }
+
+    #[test]
+    fn a_change_inside_a_submodule_is_seen_and_not_restored() {
+        let (repo, _upstream) = with_submodule();
+        let snapshot = TreeSnapshot::take(repo.root()).unwrap();
+        assert!(snapshot.changed_submodules().unwrap().is_empty());
+
+        repo.write("sub/lib.txt", "v2\n");
+        let changes = snapshot.changes().unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+        snapshot.restore(&changes).unwrap();
+        assert_eq!(
+            snapshot.changed_submodules().unwrap(),
+            [Utf8PathBuf::from("sub")]
+        );
+        // Left as the command left it.
+        assert_eq!(read(&repo, "sub/lib.txt").unwrap(), "v2\n");
     }
 }
