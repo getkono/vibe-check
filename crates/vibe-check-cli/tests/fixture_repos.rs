@@ -184,6 +184,34 @@ fn the_github_format_writes_the_errored_and_executed_counts_to_github_output() {
 }
 
 #[test]
+fn a_waived_error_still_counts_as_errored_in_github_output() {
+    // Fixture commits are dated 2020-01-01 (UTC), so the waiver is live.
+    let waived = format!(
+        "{ZIZMOR_ONLY}[[waive]]\ncheck = \"repo.zizmor\"\nreason = \"tool outage\"\nuntil = 2020-01-01\n"
+    );
+    let mut f = Fixture::new(&waived);
+    // zizmor runs and prints a document that cannot be read: an ERROR, which
+    // the waiver turns into WAIVED.
+    f.stubs.add(
+        "zizmor",
+        "if [ \"$1\" = \"--version\" ]; then echo \"zizmor-stub 1.0\"; exit 0; fi\n\
+         printf 'not sarif'\nexit 0",
+    );
+    f.repo.write(".github/workflows/ci.yml", "on: push\n");
+    f.repo.commit("ci: a workflow");
+    let (out, written) = github_outputs(&f, &["--no-cache"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(written, "errored=1\nexecuted=0\n");
+    let json = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(outcome_of(&json, "repo.zizmor"), "waived");
+    assert!(
+        stdout(&json).contains("\"waived_outcome\": \"error\""),
+        "{}",
+        stdout(&json)
+    );
+}
+
+#[test]
 fn a_run_served_from_the_result_cache_executed_nothing() {
     let f = Fixture::new(TYPOS_ONLY);
     let (first, written) = github_outputs(&f, &[]);

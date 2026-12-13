@@ -238,17 +238,34 @@ async fn run_checks(
 /// ran (#171).
 ///
 /// `errored` counts results in ERROR: a check that could not run built
-/// nothing worth caching. `executed` counts the checks that ran a tool in this
+/// nothing worth caching. A waiver changes whether the error blocks, not that
+/// nothing ran, so a waived ERROR counts too, and so does a waived result
+/// whose underlying outcome is unknown: it fails closed. `executed` counts the checks that ran a tool in this
 /// run (pass, fail, pre-existing), so a run served wholly from the result
 /// cache, which built nothing either, is not mistaken for a warm one. A
 /// missing line, because the write failed or the binary never got this far,
 /// reads as "do not save" on the other side: it fails closed.
 fn step_outputs(report: &vibe_check_core::result::Report) -> String {
     use vibe_check_core::result::Outcome;
-    let count =
-        |pred: fn(Outcome) -> bool| report.results.iter().filter(|r| pred(r.outcome)).count();
-    let errored = count(|o| o == Outcome::Error);
-    let executed = count(|o| matches!(o, Outcome::Pass | Outcome::Fail | Outcome::PreExisting));
+    let errored = report
+        .results
+        .iter()
+        .filter(|r| match r.outcome {
+            Outcome::Error => true,
+            Outcome::Waived => r.waived_outcome != Some(Outcome::Fail),
+            _ => false,
+        })
+        .count();
+    let executed = report
+        .results
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.outcome,
+                Outcome::Pass | Outcome::Fail | Outcome::PreExisting
+            )
+        })
+        .count();
     format!("errored={errored}\nexecuted={executed}\n")
 }
 
@@ -599,6 +616,30 @@ mod tests {
             assert!(refuse_pull_request_target(&env(event)).is_ok());
         }
         assert!(refuse_pull_request_target(&BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn a_waived_error_counts_as_errored_and_a_waived_failure_does_not() {
+        use vibe_check_core::result::{CheckResult, Outcome, Report};
+        let waived = |under: Option<Outcome>| {
+            let mut r = CheckResult::new("c", "c", Outcome::Waived, "waived");
+            r.waived_outcome = under;
+            r
+        };
+        let with = |result: CheckResult| {
+            let mut report = Report::default();
+            report
+                .results
+                .push(CheckResult::new("p", "p", Outcome::Pass, "ok"));
+            report.results.push(result);
+            step_outputs(&report)
+        };
+        assert_eq!(
+            with(waived(Some(Outcome::Error))),
+            "errored=1\nexecuted=1\n"
+        );
+        assert_eq!(with(waived(None)), "errored=1\nexecuted=1\n");
+        assert_eq!(with(waived(Some(Outcome::Fail))), "errored=0\nexecuted=1\n");
     }
 
     #[test]

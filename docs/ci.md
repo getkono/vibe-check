@@ -74,9 +74,10 @@ A run saves the dependency cache only when all of these hold:
 
 - vibe-check exited 0 or 1. Exit 2 means the configuration was rejected and
   nothing ran.
-- No check ended in ERROR. A check that could not run built nothing, and its
-  near-empty directories would be restored by every later run. The binary
-  writes this count (`errored`) to the step's outputs itself, from the report.
+- No check ended in ERROR, waived or not. A check that could not run built
+  nothing, and its near-empty directories would be restored by every later
+  run; a waiver changes whether the error blocks, not that. The binary writes
+  this count (`errored`) to the step's outputs itself, from the report.
 - At least one check ran a tool (`executed`), rather than every result being
   served from the result cache.
 - The restore did not already match an entry for the same inputs. That entry
