@@ -1,0 +1,15 @@
+version = 1
+
+[python]
+manager = "uv"
+check = "ruff"
+typecheck = "mypy"
+test = "pytest"
+
+[repo]
+commits = "none"
+actions = []
+shell = []
+toml = "none"
+typos = false
+deps = "none"

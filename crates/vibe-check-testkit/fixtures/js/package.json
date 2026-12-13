@@ -1,0 +1,11 @@
+{
+	"name": "fixture-js",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"test": "bun test"
+	},
+	"devDependencies": {
+		"typescript": "5.9.3"
+	}
+}

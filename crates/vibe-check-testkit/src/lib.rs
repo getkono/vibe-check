@@ -1,7 +1,9 @@
 //! Test doubles and fixture builders.
 //!
 //! - [`TestRepo`] materializes a real git repository from plain files, with
-//!   **reproducible commit hashes and dates**.
+//!   **reproducible commit hashes and dates**, and copies in the fixture
+//!   repositories under `fixtures/` (`js`, `python`, `go`, `mixed`): real
+//!   projects that pass their pinned tools, each with its `vibe-check.toml`.
 //! - [`FakeExec`] returns canned tool output and records the plans it was
 //!   given, so engine logic is testable without the tools installed.
 //! - [`ToolStubs`] puts stub executables on a private `PATH`, so the binary
