@@ -94,6 +94,25 @@ impl Step {
         }
     }
 
+    /// `cargo ARGS --locked`, run on `tool`: a cargo step that may not
+    /// rewrite `Cargo.lock`.
+    ///
+    /// Without `--locked`, cargo updates a lockfile that does not match the
+    /// manifests and carries on, so whichever check ran first would rewrite
+    /// the committed `Cargo.lock` and every check would then pass on a
+    /// resolution nobody committed. With it, a stale or missing lockfile
+    /// fails the step, and cargo's error names `Cargo.lock`. Every Rust
+    /// step that resolves the dependency graph is built here so that none
+    /// can leave the flag out; `--locked` follows `args`, so `args` must end
+    /// before any `--` and, for cargo-deny, before its subcommand.
+    ///
+    /// `cargo fmt` is not built here: it reads the workspace with
+    /// `cargo metadata --no-deps`, which resolves nothing and never writes
+    /// the lockfile, and it accepts no `--locked`.
+    fn cargo(tool: &str, args: &[&str]) -> Self {
+        Self::new(tool, "cargo", args).lits(&["--locked"])
+    }
+
     fn with(mut self, tool: &str) -> Self {
         self.with.push(tool.to_owned());
         self
@@ -613,8 +632,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 "rust.clippy",
                 "clippy with warnings denied",
                 vec![
-                    Step::new(
-                        "cargo",
+                    Step::cargo(
                         "cargo",
                         &[
                             "clippy",
@@ -630,8 +648,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             );
             def.output = OutputFormat::CargoJson;
             def.fix = vec![
-                Step::new(
-                    "cargo",
+                Step::cargo(
                     "cargo",
                     &[
                         "clippy",
@@ -652,14 +669,12 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     "rust.test",
                     "tests with cargo-nextest, then doctests",
                     vec![
-                        Step::new(
+                        Step::cargo(
                             "cargo-nextest",
-                            "cargo",
                             &["nextest", "run", "--workspace", "--no-tests=pass"],
                         )
                         .lits(features),
-                        Step::new("cargo", "cargo", &["test", "--workspace", "--doc"])
-                            .lits(features),
+                        Step::cargo("cargo", &["test", "--workspace", "--doc"]).lits(features),
                     ],
                     all_files(),
                 );
@@ -670,7 +685,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 let def = b.add(
                     "rust.test",
                     "tests with cargo test",
-                    vec![Step::new("cargo", "cargo", &["test", "--workspace"]).lits(features)],
+                    vec![Step::cargo("cargo", &["test", "--workspace"]).lits(features)],
                     all_files(),
                 );
                 def.output = OutputFormat::RustTests;
@@ -683,8 +698,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 "rust.docs",
                 "rustdoc with warnings denied",
                 vec![
-                    Step::new(
-                        "cargo",
+                    Step::cargo(
                         "cargo",
                         &["doc", "--workspace", "--no-deps", "--message-format=json"],
                     )
@@ -700,20 +714,12 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "rust.deny",
                 "cargo-deny bans, licenses and sources",
-                vec![Step::new(
-                    "cargo-deny",
-                    "cargo",
-                    &[
-                        "deny",
-                        "--workspace",
-                        "--format",
-                        "json",
-                        "check",
-                        "bans",
-                        "licenses",
-                        "sources",
-                    ],
-                )],
+                // `--locked` is a cargo-deny option, not one of `check`'s,
+                // so it goes before the subcommand.
+                vec![
+                    Step::cargo("cargo-deny", &["deny", "--workspace", "--format", "json"])
+                        .lits(&["check", "bans", "licenses", "sources"]),
+                ],
                 // Path dependencies outside the scope carry licenses, sources
                 // and bans of their own.
                 all_files(),
@@ -724,18 +730,10 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "rust.advisories",
                 "cargo-deny security advisories",
-                vec![Step::new(
-                    "cargo-deny",
-                    "cargo",
-                    &[
-                        "deny",
-                        "--workspace",
-                        "--format",
-                        "json",
-                        "check",
-                        "advisories",
-                    ],
-                )],
+                vec![
+                    Step::cargo("cargo-deny", &["deny", "--workspace", "--format", "json"])
+                        .lits(&["check", "advisories"]),
+                ],
                 Inputs::Uncacheable,
             );
             def.output = OutputFormat::CargoDeny;
@@ -763,9 +761,8 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 "rust.msrv",
                 "build the library and binaries at the declared rust-version",
                 vec![
-                    Step::new(
+                    Step::cargo(
                         "cargo-hack",
-                        "cargo",
                         &["hack", "check", "--rust-version", "--workspace"],
                     )
                     .arg(Arg::ExcludeWithoutRustVersion)
@@ -778,10 +775,17 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.exclusive = Some("cargo".to_owned());
         }
         if rust.semver {
+            // cargo-semver-checks has no `--locked`, and resolves the
+            // workspace with plain `cargo metadata`, which rewrites a stale
+            // `Cargo.lock`. `cargo fetch --locked` first fails on one
+            // instead, and against a lockfile that matches, the resolution
+            // after it leaves the file as it is. The baseline it builds from
+            // the merge base is its own checkout, not this tree.
             let def = b.add(
                 "rust.semver",
                 "cargo-semver-checks against the merge base",
                 vec![
+                    Step::cargo("cargo", &["fetch"]),
                     Step::new(
                         "cargo-semver-checks",
                         "cargo",
@@ -806,9 +810,8 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "rust.powerset",
                 "every feature combination builds",
-                vec![Step::new(
+                vec![Step::cargo(
                     "cargo-hack",
-                    "cargo",
                     &[
                         "hack",
                         "check",
@@ -831,14 +834,13 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             // measured under either runner, as `cargo llvm-cov` leaves them
             // out unless asked.
             let step = match rust.test {
-                RustTest::Nextest => Step::new(
+                RustTest::Nextest => Step::cargo(
                     "cargo-llvm-cov",
-                    "cargo",
                     &["llvm-cov", "nextest", "--workspace", "--no-tests=pass"],
                 )
                 .with("cargo-nextest"),
                 RustTest::Cargo | RustTest::None => {
-                    Step::new("cargo-llvm-cov", "cargo", &["llvm-cov", "--workspace"])
+                    Step::cargo("cargo-llvm-cov", &["llvm-cov", "--workspace"])
                 }
             };
             let def = b.add(
@@ -856,7 +858,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             b.add(
                 "rust.unused-deps",
                 "unused dependencies",
-                vec![Step::new("cargo-shear", "cargo", &["shear"])],
+                vec![Step::cargo("cargo-shear", &["shear"])],
                 all_files(),
             );
         }
@@ -1674,13 +1676,13 @@ command = ["cargo", "run", "--", "schema"]
     fn msrv_builds_libraries_and_binaries_with_the_configured_features() {
         assert_eq!(
             msrv(Features::All),
-            "cargo hack check --rust-version --workspace {exclude-without-rust-version} \
-             --message-format=json --all-features"
+            "cargo hack check --rust-version --workspace --locked \
+             {exclude-without-rust-version} --message-format=json --all-features"
         );
         assert_eq!(
             msrv(Features::Default),
-            "cargo hack check --rust-version --workspace {exclude-without-rust-version} \
-             --message-format=json"
+            "cargo hack check --rust-version --workspace --locked \
+             {exclude-without-rust-version} --message-format=json"
         );
     }
 
@@ -1722,6 +1724,11 @@ command = ["cargo", "run", "--", "schema"]
             }
             for step in &def.steps {
                 let line = step.display();
+                // `cargo fetch` has no member selection either: it fetches
+                // for the whole workspace.
+                if line == "cargo fetch --locked" {
+                    continue;
+                }
                 assert!(
                     line.split(' ').any(|a| a == "--workspace" || a == "--all"),
                     "{} does not cover the workspace: {line}",
@@ -1729,6 +1736,112 @@ command = ["cargo", "run", "--", "schema"]
                 );
             }
         }
+    }
+
+    /// Every check, with every Rust option that adds one switched on.
+    fn every_rust_check(test: &str) -> Vec<CheckDef> {
+        build(
+            &Config::parse(&format!(
+                "version = 1\n[rust]\ntest = \"{test}\"\nmsrv = true\nsemver = true\n\
+                 powerset = true\ncoverage = 80\nunused-deps = true\n"
+            ))
+            .unwrap(),
+        )
+        .into_iter()
+        .filter(|d| d.ecosystem == Ecosystem::Rust)
+        .collect()
+    }
+
+    /// The tools whose cargo subcommand takes no `--locked`: their check
+    /// runs `cargo fetch --locked` before them instead.
+    const NO_LOCKED_FLAG: [&str; 1] = ["cargo-semver-checks"];
+
+    #[test]
+    fn no_cargo_step_can_rewrite_the_lockfile() {
+        for test in ["nextest", "cargo"] {
+            let defs = every_rust_check(test);
+            let ids: Vec<&str> = defs.iter().map(|d| d.check.as_str()).collect();
+            for check in [
+                "rust.clippy",
+                "rust.test",
+                "rust.docs",
+                "rust.deny",
+                "rust.advisories",
+                "rust.msrv",
+                "rust.semver",
+                "rust.powerset",
+                "rust.coverage",
+                "rust.unused-deps",
+            ] {
+                assert!(ids.contains(&check), "{check} is planned under {test}");
+            }
+            for def in &defs {
+                // `cargo fmt` resolves nothing and takes no `--locked`.
+                if def.check == "rust.fmt" {
+                    continue;
+                }
+                // `--fix` steps run before `steps`, so only a check step can
+                // be guarded by an earlier one.
+                let steps = def.steps.iter().enumerate().map(|(i, s)| (Some(i), s));
+                for (index, step) in steps.chain(def.fix.iter().map(|s| (None, s))) {
+                    let line = step.display();
+                    let args: Vec<String> = step.args.iter().map(ToString::to_string).collect();
+                    let before_separator = args.iter().take_while(|a| *a != "--");
+                    if step
+                        .tool
+                        .as_deref()
+                        .is_some_and(|t| NO_LOCKED_FLAG.contains(&t))
+                    {
+                        let guard = index.is_some_and(|i| {
+                            def.steps[..i]
+                                .iter()
+                                .any(|s| s.display() == "cargo fetch --locked")
+                        });
+                        assert!(
+                            guard,
+                            "{}: nothing checks the lockfile before {line}",
+                            def.check
+                        );
+                        continue;
+                    }
+                    assert_eq!(step.program, "cargo", "{}: {line}", def.check);
+                    assert!(
+                        before_separator.clone().any(|a| a == "--locked"),
+                        "{}: {line} can rewrite Cargo.lock",
+                        def.check
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_deny_takes_locked_before_its_subcommand() {
+        for check in ["rust.deny", "rust.advisories"] {
+            let def = rust_def(check, "");
+            let args: Vec<String> = def.steps[0].args.iter().map(ToString::to_string).collect();
+            let locked = args.iter().position(|a| a == "--locked");
+            let subcommand = args.iter().position(|a| a == "check");
+            assert!(
+                locked.is_some() && locked < subcommand,
+                "{check}: {}",
+                def.steps[0].display()
+            );
+        }
+    }
+
+    #[test]
+    fn semver_checks_the_lockfile_before_cargo_semver_checks_resolves() {
+        let def = rust_def("rust.semver", "semver = true\n");
+        let lines: Vec<String> = def.steps.iter().map(Step::display).collect();
+        assert_eq!(
+            lines,
+            [
+                "cargo fetch --locked",
+                "cargo semver-checks --workspace --baseline-rev {base}",
+            ]
+        );
+        assert_eq!(def.tools(), ["cargo", "cargo-semver-checks"]);
     }
 
     #[test]
@@ -2029,7 +2142,7 @@ command = ["cargo", "run", "--", "schema"]
         let def = rust_def("rust.coverage", "coverage = 80\n");
         assert_eq!(
             def.steps[0].display(),
-            "cargo llvm-cov nextest --workspace --no-tests=pass --all-features \
+            "cargo llvm-cov nextest --workspace --no-tests=pass --locked --all-features \
              --fail-under-lines 80"
         );
         assert_eq!(def.steps[0].with, ["cargo-nextest"]);
@@ -2042,7 +2155,7 @@ command = ["cargo", "run", "--", "schema"]
             );
             assert_eq!(
                 def.steps[0].display(),
-                "cargo llvm-cov --workspace --fail-under-lines 80",
+                "cargo llvm-cov --workspace --locked --fail-under-lines 80",
                 "{test}"
             );
             assert_eq!(def.tools(), ["cargo-llvm-cov"], "{test}");
@@ -2071,7 +2184,7 @@ command = ["cargo", "run", "--", "schema"]
         let line = rust_def("rust.powerset", "powerset = true\n").steps[0].display();
         assert_eq!(
             line,
-            "cargo hack check --feature-powerset --workspace --message-format=json"
+            "cargo hack check --feature-powerset --workspace --message-format=json --locked"
         );
     }
 }
