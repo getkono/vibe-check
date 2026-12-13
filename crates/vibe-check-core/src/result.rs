@@ -460,13 +460,28 @@ mod tests {
         assert!(cut.ends_with("line 11…"), "{cut}");
 
         let wide = "é".repeat(DETAIL_MAX_BYTES);
-        let cut = plain.with_detail(Some(&wide)).detail.unwrap();
+        let cut = plain.clone().with_detail(Some(&wide)).detail.unwrap();
         assert!(
             cut.len() <= DETAIL_MAX_BYTES + '…'.len_utf8(),
             "{}",
             cut.len()
         );
         assert!(cut.ends_with('…'));
+
+        // Byte DETAIL_MAX_BYTES falls inside a character: the cut backs off
+        // to that character's start instead of panicking in `truncate`.
+        let skewed = format!("a{}", "é".repeat(DETAIL_MAX_BYTES));
+        assert!(!skewed.is_char_boundary(DETAIL_MAX_BYTES));
+        let cut = plain.clone().with_detail(Some(&skewed)).detail.unwrap();
+        assert_eq!(cut, format!("a{}…", "é".repeat(DETAIL_MAX_BYTES / 2 - 1)));
+
+        let crabs = format!("ab{}", "🦀".repeat(DETAIL_MAX_BYTES / 4));
+        assert!(!crabs.is_char_boundary(DETAIL_MAX_BYTES));
+        let cut = plain.with_detail(Some(&crabs)).detail.unwrap();
+        assert_eq!(
+            cut,
+            format!("ab{}…", "🦀".repeat((DETAIL_MAX_BYTES - 2) / 4))
+        );
     }
 
     #[test]
