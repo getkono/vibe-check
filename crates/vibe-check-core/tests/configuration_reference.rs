@@ -121,6 +121,8 @@ fn the_walk_sees_nested_keys_and_options() {
     assert_eq!(get("repo.actions").1, ["actionlint", "zizmor"]);
     assert!(get("waive.until").1.is_empty());
     get("go.scope.path");
+    assert_eq!(get("js.scope.package-manager").1, ["bun", "pnpm", "npm"]);
+    assert_eq!(get("js.scope.test").1, ["script", "none"]);
     get("repo.freshness.command");
 }
 

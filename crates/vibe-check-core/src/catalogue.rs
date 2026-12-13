@@ -786,16 +786,20 @@ fn js_inputs() -> Inputs {
 
 fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(js) = &config.js else { return };
-    let (pm, install, exec): (&str, &[&str], &[&str]) = match js.package_manager {
-        PackageManager::Bun => (
-            "bun",
-            &["install", "--frozen-lockfile"],
-            &["x", "--no-install"],
-        ),
-        PackageManager::Pnpm => ("pnpm", &["install", "--frozen-lockfile"], &["exec"]),
-        PackageManager::Npm => ("npm", &["ci"], &["exec", "--no", "--"]),
-    };
-    for scope in scopes(&js.scope) {
+    // Each unit runs under the choices in effect for it, a `[[js.scope]]`'s
+    // overrides over `[js]`. They shape the steps, and so the definition the
+    // result cache key hashes: a scope switched to another package manager
+    // never reuses a result cached under the old one.
+    for (scope, settings) in js.units() {
+        let (pm, install, exec): (&str, &[&str], &[&str]) = match settings.package_manager {
+            PackageManager::Bun => (
+                "bun",
+                &["install", "--frozen-lockfile"],
+                &["x", "--no-install"],
+            ),
+            PackageManager::Pnpm => ("pnpm", &["install", "--frozen-lockfile"], &["exec"]),
+            PackageManager::Npm => ("npm", &["ci"], &["exec", "--no", "--"]),
+        };
         let install_id = instance_id("js.install", &scope);
         let mut b = Builder {
             ecosystem: Ecosystem::Js,
@@ -811,7 +815,7 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             all_files(),
         );
         def.exclusive = Some(format!("js-install:{}", def.scope));
-        if js.check == JsCheck::Biome {
+        if settings.check == JsCheck::Biome {
             let def = b.add(
                 "js.biome",
                 "biome format and lint",
@@ -825,7 +829,7 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             def.output = OutputFormat::Biome;
             def.fix = vec![Step::new("biome", "biome", &["check", "--write", "."])];
         }
-        if js.typecheck == JsTypecheck::Tsc {
+        if settings.typecheck == JsTypecheck::Tsc {
             let def = b.add(
                 "js.typecheck",
                 "tsc --noEmit",
@@ -850,7 +854,7 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
                     .lits(&["--noEmit", "--pretty", "false"]),
             ];
         }
-        if js.test == JsTest::Script {
+        if settings.test == JsTest::Script {
             let def = b.add(
                 "js.test",
                 "the package's test script",
@@ -1342,7 +1346,7 @@ pub fn known_check_ids() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{GoConfig, JsConfig, PythonConfig, RustConfig};
+    use crate::config::{GoConfig, JsConfig, JsScope, PythonConfig, RustConfig};
 
     fn everything() -> Config {
         Config::parse(
@@ -1646,7 +1650,7 @@ command = ["cargo", "run", "--", "schema"]
                 check: JsCheck::None,
                 typecheck: JsTypecheck::None,
                 test: JsTest::Script,
-                scope: vec![Scope { path: "web".into() }],
+                scope: vec![JsScope::at("web")],
             }),
             python: Some(PythonConfig {
                 manager: crate::config::PythonManager::Uv,
@@ -1668,6 +1672,49 @@ command = ["cargo", "run", "--", "schema"]
         let test = defs.iter().find(|d| d.check == "js.test").unwrap();
         assert_eq!(test.requires, ["js.install@web"]);
         assert_eq!(test.instance_id(), "js.test@web");
+    }
+
+    #[test]
+    fn each_js_scope_runs_under_its_own_choices() {
+        let config = Config::parse(
+            "version = 1\n[js]\npackage-manager = \"bun\"\n\
+             [[js.scope]]\npath = \"docs\"\n\
+             [[js.scope]]\npath = \"ui\"\npackage-manager = \"npm\"\n\
+             [[js.scope]]\npath = \"e2e\"\ncheck = \"none\"\ntypecheck = \"none\"\n\
+             test = \"none\"\n",
+        )
+        .unwrap();
+        let defs = build(&config);
+        let program = |id: &str| {
+            let def = defs.iter().find(|d| d.instance_id() == id).unwrap();
+            def.steps[0].display()
+        };
+        assert_eq!(program("js.install@docs"), "bun install --frozen-lockfile");
+        assert_eq!(program("js.install@ui"), "npm ci");
+        assert_eq!(program("js.test@docs"), "bun run test");
+        assert_eq!(program("js.test@ui"), "npm run test");
+        let e2e: Vec<String> = defs
+            .iter()
+            .filter(|d| d.scope == "e2e")
+            .map(CheckDef::instance_id)
+            .collect();
+        assert_eq!(
+            e2e,
+            ["js.install@e2e"],
+            "every check turned off but the install"
+        );
+
+        // The override reaches the definition, which the result cache key
+        // hashes: the same scope under another manager is another check.
+        let bun_ui =
+            build(&Config::parse("version = 1\n[js]\n[[js.scope]]\npath = \"ui\"\n").unwrap());
+        let test_of = |defs: &[CheckDef]| {
+            defs.iter()
+                .find(|d| d.instance_id() == "js.test@ui")
+                .cloned()
+                .unwrap()
+        };
+        assert_ne!(test_of(&defs), test_of(&bun_ui));
     }
 
     #[test]

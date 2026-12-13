@@ -976,6 +976,14 @@ fn init_falls_back_to_the_package_manager_field_and_notes_disagreeing_scopes() {
         ("tools/package-lock.json", "{}"),
     ]);
     assert!(written.contains("package-manager = \"npm\"\n"), "{written}");
+    assert!(
+        written.contains("[[js.scope]]\npath = \"app\"\npackage-manager = \"bun\"\n"),
+        "{written}"
+    );
+    assert!(
+        written.contains("[[js.scope]]\npath = \"web\"\n\n"),
+        "a scope that agrees takes the section's: {written}"
+    );
     assert!(written.contains("# note: JS scopes disagree"), "{written}");
     assert!(
         said.contains("note: JS scopes disagree on the package manager"),
@@ -988,7 +996,7 @@ fn init_falls_back_to_the_package_manager_field_and_notes_disagreeing_scopes() {
 }
 
 #[test]
-fn init_proposes_js_test_only_when_every_package_has_a_test_script() {
+fn init_turns_js_test_off_where_a_package_has_no_test_script() {
     let (said, written) = init_in(&[("package.json", WITH_TEST_SCRIPT)]);
     assert!(written.contains("\ntest = \"script\"\n"), "{written}");
     assert!(!said.contains("note:"), "{said}");
@@ -1011,7 +1019,11 @@ fn init_proposes_js_test_only_when_every_package_has_a_test_script() {
         ("web/package.json", WITH_TEST_SCRIPT),
         ("app/package.json", "{\"scripts\": {\"build\": \"tsc\"}}"),
     ]);
-    assert!(written.contains("\ntest = \"none\"\n"), "{written}");
+    assert!(written.contains("\ntest = \"script\"\n"), "{written}");
+    assert!(
+        written.contains("[[js.scope]]\npath = \"app\"\ntest = \"none\"\n"),
+        "{written}"
+    );
     assert!(
         said.contains("because app/package.json has no `test` script"),
         "{said}"

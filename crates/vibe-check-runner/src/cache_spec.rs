@@ -138,25 +138,51 @@ pub fn spec(request: &SpecRequest<'_>) -> CacheSpec {
         ));
     }
     if let Some(js) = &config.js {
-        let (path, locks): (String, &[&str]) = match js.package_manager {
-            PackageManager::Bun => (
-                home_or("BUN_INSTALL_CACHE_DIR", "~/.bun/install/cache"),
-                &["bun.lock", "bun.lockb"],
-            ),
-            PackageManager::Pnpm => (
-                home_or("PNPM_STORE_DIR", "~/.local/share/pnpm/store"),
-                &["pnpm-lock.yaml"],
-            ),
-            PackageManager::Npm => (
-                home_or("NPM_CONFIG_CACHE", "~/.npm"),
-                &["package-lock.json"],
-            ),
-        };
+        // A `[[js.scope]]` may pick its own package manager, so the entry
+        // caches the store of every manager some unit uses, keyed on all of
+        // their lockfiles and on which managers they are.
+        let units = js.units();
+        let used = [
+            PackageManager::Bun,
+            PackageManager::Pnpm,
+            PackageManager::Npm,
+        ]
+        .into_iter()
+        .filter(|pm| units.iter().any(|(_, s)| s.package_manager == *pm));
+        let mut paths = Vec::new();
+        let mut locks: Vec<&str> = Vec::new();
+        let mut names = String::new();
+        for pm in used {
+            let (path, lock, name): (String, &[&str], &str) = match pm {
+                PackageManager::Bun => (
+                    home_or("BUN_INSTALL_CACHE_DIR", "~/.bun/install/cache"),
+                    &["bun.lock", "bun.lockb"],
+                    "bun",
+                ),
+                PackageManager::Pnpm => (
+                    home_or("PNPM_STORE_DIR", "~/.local/share/pnpm/store"),
+                    &["pnpm-lock.yaml"],
+                    "pnpm",
+                ),
+                PackageManager::Npm => (
+                    home_or("NPM_CONFIG_CACHE", "~/.npm"),
+                    &["package-lock.json"],
+                    "npm",
+                ),
+            };
+            paths.push(path);
+            locks.extend(lock);
+            names.push_str(name);
+            names.push('\0');
+        }
+        // One manager keys on its lockfiles alone, as it always has, so a
+        // repository that does not use overrides keeps its cache key.
+        let extra = if paths.len() > 1 { names.as_str() } else { "" };
         entries.push(entry(
             "js",
             os,
-            vec![path],
-            &digest_files(root, tracked, locks, ""),
+            paths,
+            &digest_files(root, tracked, &locks, extra),
         ));
     }
     if config.python.is_some() {
@@ -215,6 +241,29 @@ mod tests {
         let results = spec.entries.iter().find(|e| e.name == "results").unwrap();
         assert_eq!(results.key, "vibe-check-results-Linux-abc");
         assert_eq!(results.restore_keys, ["vibe-check-results-Linux-"]);
+    }
+
+    #[test]
+    fn the_js_entry_covers_every_package_manager_a_scope_uses() {
+        let js = |config: &str| {
+            build(config, "a")
+                .entries
+                .into_iter()
+                .find(|e| e.name == "js")
+                .unwrap()
+        };
+        let one = js("version = 1\n[js]\n[[js.scope]]\npath = \"a\"\n");
+        assert_eq!(one.paths, ["~/.bun/install/cache"]);
+        let mixed = js("version = 1\n[js]\n[[js.scope]]\npath = \"a\"\n\
+             [[js.scope]]\npath = \"b\"\npackage-manager = \"npm\"\n");
+        assert_eq!(mixed.paths, ["~/.bun/install/cache", "~/.npm"]);
+        assert_ne!(one.key, mixed.key, "the key names the managers in use");
+        let all_npm = js("version = 1\n[js]\npackage-manager = \"npm\"\n");
+        assert_eq!(
+            js("version = 1\n[js]\n[[js.scope]]\npath = \"a\"\npackage-manager = \"npm\"\n").key,
+            all_npm.key,
+            "an override that leaves one manager keys like the section value"
+        );
     }
 
     #[test]

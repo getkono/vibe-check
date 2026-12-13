@@ -209,4 +209,46 @@ mod tests {
             1
         );
     }
+
+    const TWO_JS_SCOPES: &str = "version = 1\n[js]\npackage-manager = \"bun\"\n\
+                                 [[js.scope]]\npath = \"docs\"\n\
+                                 [[js.scope]]\npath = \"ui\"\n";
+
+    fn details(base: &str, head: &str) -> Vec<(String, String)> {
+        compare(&Config::parse(base).unwrap(), &Config::parse(head).unwrap())
+            .into_iter()
+            .map(|w| (w.kind, w.detail))
+            .collect()
+    }
+
+    #[test]
+    fn turning_off_one_js_scopes_check_is_surfaced() {
+        let head = format!("{TWO_JS_SCOPES}test = \"none\"\n");
+        assert_eq!(
+            details(TWO_JS_SCOPES, &head),
+            [(
+                "check-disabled".to_owned(),
+                "`js.test@ui` runs on the merge base and not here".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn changing_one_js_scopes_package_manager_is_surfaced() {
+        let head = format!("{TWO_JS_SCOPES}package-manager = \"npm\"\n");
+        let found = details(TWO_JS_SCOPES, &head);
+        assert!(!found.is_empty());
+        for (kind, detail) in &found {
+            assert_eq!(kind, "check-changed", "{detail}");
+            assert!(detail.contains("@ui`"), "{detail}");
+        }
+        assert!(
+            found
+                .iter()
+                .any(|(_, d)| d.starts_with("`js.test@ui` runs differently")
+                    && d.contains("bun run test")
+                    && d.contains("npm run test")),
+            "{found:?}"
+        );
+    }
 }
