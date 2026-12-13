@@ -246,6 +246,38 @@ async fn read_capped<R: AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
     (kept, truncated)
 }
 
+/// How long the output readers may run on once the process group is gone: a
+/// descendant that left the group (`setsid`) can still hold a pipe open.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// SIGKILL every process in the group `group` leads. An already-empty group
+/// is not an error.
+fn kill_group(group: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = group
+        .and_then(|g| i32::try_from(g).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = group;
+}
+
+/// A reader's capture, waiting at most [`DRAIN_GRACE`]. A reader that is
+/// still blocked after that is abandoned, and what it would have read counts
+/// as truncated.
+async fn drain(task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+    let abort = task.abort_handle();
+    match tokio::time::timeout(DRAIN_GRACE, task).await {
+        Ok(joined) => joined.unwrap_or_default(),
+        Err(_) => {
+            abort.abort();
+            (Vec::new(), true)
+        }
+    }
+}
+
 /// The environment a child sees: the allowlist from `parent`, then `set`.
 #[must_use]
 pub fn child_env(
@@ -291,6 +323,9 @@ impl Exec for SystemExec {
                 }
             }
         })?;
+        // `process_group(0)` made the child the leader of a new group, so its
+        // pid is the group id.
+        let group = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let out_task = tokio::spawn(async move {
@@ -314,13 +349,18 @@ impl Exec for SystemExec {
                 });
             }
             Err(_) => {
+                kill_group(group);
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 (None, true)
             }
         };
-        let (stdout, out_cut) = out_task.await.unwrap_or_default();
-        let (stderr, err_cut) = err_task.await.unwrap_or_default();
+        // The check is over once its direct child is: whatever it left behind
+        // in its group (a backgrounded helper, a test binary orphaned by the
+        // timeout) is killed, so nothing holds the output pipes open.
+        kill_group(group);
+        let (stdout, out_cut) = drain(out_task).await;
+        let (stderr, err_cut) = drain(err_task).await;
         Ok(ProcessOutput {
             exit_code,
             stdout,
@@ -413,6 +453,42 @@ mod tests {
         let out = SystemExec.run(&plan).await.unwrap();
         assert!(out.timed_out);
         assert!(!out.succeeded());
+    }
+
+    /// Without `exec`, `sleep` is a grandchild holding the output pipes, as a
+    /// test binary under cargo or go is. Killing only the direct child left
+    /// the readers blocked until it exited on its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_kills_grandchildren_too() {
+        let mut plan = ProcessPlan::new(
+            "sh",
+            vec!["-c".into(), "sleep 30; echo unreachable".into()],
+            Utf8PathBuf::from("/"),
+        );
+        plan.timeout = Duration::from_millis(200);
+        let out = tokio::time::timeout(Duration::from_secs(10), SystemExec.run(&plan))
+            .await
+            .expect("returned well before the grandchild would have exited")
+            .unwrap();
+        assert!(out.timed_out);
+        assert!(!out.succeeded());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_process_left_behind_does_not_hold_the_run_open() {
+        let plan = ProcessPlan::new(
+            "sh",
+            vec!["-c".into(), "sleep 30 & echo done".into()],
+            Utf8PathBuf::from("/"),
+        );
+        let out = tokio::time::timeout(Duration::from_secs(10), SystemExec.run(&plan))
+            .await
+            .expect("returned once the direct child exited")
+            .unwrap();
+        assert!(out.succeeded());
+        assert_eq!(out.stdout, b"done\n");
     }
 
     #[tokio::test]

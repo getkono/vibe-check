@@ -2357,6 +2357,7 @@ dependencies = [
  "camino",
  "jiff 1.1.1",
  "karet-vcs",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

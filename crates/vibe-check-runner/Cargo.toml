@@ -30,6 +30,9 @@ tracing         = { workspace = true }
 # checks a change touches.
 karet-vcs = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 vibe-check-testkit = { workspace = true }
 
