@@ -1065,16 +1065,19 @@ impl Provisioner {
         &self.map
     }
 
-    /// The `[tools]` key the repository pins `id` under, if it does.
+    /// The `[tools]` key the repository pins `id` under, if it does. The
+    /// aliases are the names mise resolves to the same tool, including the
+    /// asdf plugin names (`nodejs`, `golang`) a `.tool-versions` file uses.
     fn repo_key(&self, id: &str, def: &ToolDef) -> Option<&str> {
-        let alias = match id {
-            "cargo" | "cargo-nightly" => Some("rust"),
-            "npm" => Some("node"),
-            _ => None,
+        let aliases: &[&str] = match id {
+            "cargo" | "cargo-nightly" => &["rust"],
+            "npm" => &["node", "nodejs"],
+            "go" => &["golang"],
+            _ => &[],
         };
-        [Some(id), Some(def.bin.as_str()), alias]
+        [id, def.bin.as_str()]
             .into_iter()
-            .flatten()
+            .chain(aliases.iter().copied())
             .find_map(|name| self.repo_pins.get(name))
             .map(String::as_str)
     }
@@ -2799,6 +2802,24 @@ mod tests {
                 &["exec", "rust", "--", "cargo", "+nightly"].map(str::to_owned)[..]
             )
         );
+    }
+
+    #[test]
+    fn asdf_plugin_names_in_tool_versions_pin_go_and_node() {
+        let pins = repo_mise_pins(&[(
+            ".tool-versions".into(),
+            "golang 1.21.0\nnodejs 18\n".to_owned(),
+        )])
+        .unwrap();
+        let p = provisioner(Provision::Mise, pins);
+        for (tool, key, program) in [("go", "golang", "go"), ("npm", "nodejs", "npm")] {
+            let (run, args) = p.command(root(), Some(tool), program, &[]);
+            assert_eq!(
+                (run.as_str(), &args[..]),
+                ("mise", &["exec", key, "--", program].map(str::to_owned)[..]),
+                "{tool}"
+            );
+        }
     }
 
     #[test]
