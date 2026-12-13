@@ -312,7 +312,7 @@ mod tests {
 
     fn detected(files: &[&str]) -> Detected {
         let paths: Vec<Utf8PathBuf> = files.iter().map(Utf8PathBuf::from).collect();
-        detect(paths.iter().map(Utf8PathBuf::as_path), &[])
+        detect(paths.iter().map(Utf8PathBuf::as_path), &[], &[])
     }
 
     fn ids(planned: &[PlannedCheck]) -> Vec<String> {
@@ -402,6 +402,36 @@ mod tests {
             })
             .is_ok(),
             "a section with no scope covers the whole tree"
+        );
+    }
+
+    #[test]
+    fn a_module_nested_in_an_underscore_scope_is_detected_and_flagged() {
+        let config = Config::parse("version = 1\n[go]\n[[go.scope]]\npath = \"_tools\"\n").unwrap();
+        let go_scopes = config.scopes(Ecosystem::Go).unwrap_or_default();
+        let go = |files: &[&str]| {
+            let paths: Vec<Utf8PathBuf> = files.iter().map(Utf8PathBuf::from).collect();
+            plan(PlanRequest {
+                config: &config,
+                detected: &detect(paths.iter().map(Utf8PathBuf::as_path), &[], go_scopes),
+                changed: None,
+                select: &[],
+            })
+        };
+        assert_eq!(
+            go(&["_tools/go.mod", "_tools/sub/go.mod"]),
+            Err(PlanError::NestedGoModule {
+                evidence: Utf8PathBuf::from("_tools/sub/go.mod"),
+                dir: Utf8PathBuf::from("_tools/sub"),
+                scope: Utf8PathBuf::from("_tools"),
+            }),
+            "`./...` from `_tools` stops at `_tools/sub/go.mod`, so it must be flagged"
+        );
+        let planned = go(&["_tools/go.mod"]).unwrap();
+        assert!(
+            ids(&planned).contains(&"go.test@_tools".to_owned()),
+            "the scope's own module is still detected: {:?}",
+            ids(&planned)
         );
     }
 

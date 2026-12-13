@@ -378,7 +378,9 @@ fn write_new(path: &Utf8Path, text: &str, force: bool) -> Result<(), Failure> {
 
 fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
     let tracked = git::tracked_files(root).map_err(internal)?;
-    let detected = detect(tracked.iter().map(Utf8PathBuf::as_path), &[]);
+    // No configuration exists yet, so there are no `[[go.scope]]` paths, and
+    // Go's skip names apply from the root.
+    let detected = detect(tracked.iter().map(Utf8PathBuf::as_path), &[], &[]);
     let text = init::config_for(&detected);
     // The file written must be one this build accepts.
     Config::parse(&text).map_err(internal)?;

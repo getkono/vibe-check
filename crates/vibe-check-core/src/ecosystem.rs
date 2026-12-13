@@ -12,6 +12,8 @@ use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::config::{Scope, path_components};
+
 /// A language ecosystem vibe-check knows how to check, plus the repo-wide
 /// section that is not tied to one language.
 #[derive(
@@ -106,14 +108,28 @@ pub fn marker_path(ecosystem: Ecosystem, dir: &Utf8Path) -> Option<Utf8PathBuf> 
 /// trees that happen to contain a manifest.
 const IGNORED_COMPONENTS: [&str; 4] = ["node_modules", "vendor", "target", ".venv"];
 
-/// Whether the go tool skips `dir` when expanding `./...`: a directory named
-/// `testdata`, or one whose name begins with `_` or `.`, anywhere on the path.
-/// A `go.mod` there is a fixture, not a module any Go check is meant to reach,
+/// Whether the go tool skips `dir` when expanding `./...` from the innermost
+/// of `go_scopes` holding it (the root `.` when none does): a directory named
+/// `testdata`, or one whose name begins with `_` or `.`, below that start. A
+/// `go.mod` there is a fixture, not a module any Go check is meant to reach,
 /// so it marks nothing (see `go help packages`).
-fn go_skips(dir: &Utf8Path) -> bool {
-    dir.components().any(|c| match c {
+///
+/// The names count only below the start because the go tool only applies
+/// them there: `./...` run inside a scope named `_tools` walks `_tools`, so a
+/// `_tools/sub/go.mod` is a module that scope's checks stop short of, and
+/// planning must see it to say so.
+fn go_skips(dir: &Utf8Path, go_scopes: &[Scope]) -> bool {
+    let parts = path_components(dir);
+    let start = go_scopes
+        .iter()
+        .map(|s| path_components(&s.path))
+        .filter(|scope| parts.starts_with(scope))
+        .map(|scope| scope.len())
+        .max()
+        .unwrap_or(0);
+    parts[start..].iter().any(|c| match c {
         Utf8Component::Normal(name) => {
-            name == "testdata" || name.starts_with('_') || name.starts_with('.')
+            *name == "testdata" || name.starts_with('_') || name.starts_with('.')
         }
         _ => false,
     })
@@ -124,11 +140,14 @@ fn go_skips(dir: &Utf8Path) -> bool {
 /// Paths under `node_modules`, `vendor`, `target` or `.venv` are ignored, and
 /// so is anything the caller lists in `ignore_paths` (prefix match on whole
 /// components). A `go.mod` in a directory `./...` skips (`testdata`, or a
-/// `_`- or `.`-prefixed name) does not mark Go.
+/// `_`- or `.`-prefixed name) does not mark Go, where the names count only
+/// below the innermost of `go_scopes` (the configured `[[go.scope]]` paths)
+/// holding it, or below the root when none does.
 #[must_use]
 pub fn detect<'a>(
     paths: impl IntoIterator<Item = &'a Utf8Path>,
     ignore_paths: &[Utf8PathBuf],
+    go_scopes: &[Scope],
 ) -> Detected {
     let mut detected = Detected::default();
     for path in paths {
@@ -148,7 +167,7 @@ pub fn detect<'a>(
                     Some(parent) if !parent.as_str().is_empty() => parent.to_owned(),
                     _ => Utf8PathBuf::from("."),
                 };
-                if ecosystem == Ecosystem::Go && go_skips(&dir) {
+                if ecosystem == Ecosystem::Go && go_skips(&dir, go_scopes) {
                     continue;
                 }
                 detected.roots.entry(ecosystem).or_default().insert(dir);
@@ -169,7 +188,7 @@ mod tests {
     #[test]
     fn markers_detect_their_ecosystem_and_directory() {
         let files = paths(&["Cargo.toml", "web/package.json", "src/lib.rs", "go.mod"]);
-        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[]);
+        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[], &[]);
         assert!(detected.contains(Ecosystem::Rust));
         assert!(detected.contains(Ecosystem::Go));
         assert!(!detected.contains(Ecosystem::Python));
@@ -197,6 +216,7 @@ mod tests {
         let detected = detect(
             files.iter().map(Utf8PathBuf::as_path),
             &[Utf8PathBuf::from("fixtures")],
+            &[],
         );
         assert_eq!(detected, Detected::default());
     }
@@ -212,7 +232,7 @@ mod tests {
             "svc/go.mod",
             "testdata/package.json",
         ]);
-        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[]);
+        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[], &[]);
         assert_eq!(
             detected.roots[&Ecosystem::Go],
             BTreeSet::from([Utf8PathBuf::from("."), Utf8PathBuf::from("svc")])
@@ -221,6 +241,32 @@ mod tests {
             detected.roots[&Ecosystem::Js],
             BTreeSet::from([Utf8PathBuf::from("testdata")]),
             "only Go's `./...` skips these trees"
+        );
+    }
+
+    #[test]
+    fn go_skip_names_count_only_below_the_scope_holding_the_module() {
+        let files = paths(&[
+            "_tools/go.mod",
+            "_tools/sub/go.mod",
+            "_tools/testdata/go.mod",
+            "_tools/sub/_x/go.mod",
+            "_other/go.mod",
+        ]);
+        let scopes = [Scope {
+            path: Utf8PathBuf::from("./_tools"),
+        }];
+        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[], &scopes);
+        assert_eq!(
+            detected.roots[&Ecosystem::Go],
+            BTreeSet::from([Utf8PathBuf::from("_tools"), Utf8PathBuf::from("_tools/sub")]),
+            "`./...` from `_tools` walks `_tools` itself; only names below it skip"
+        );
+
+        let unscoped = detect(files.iter().map(Utf8PathBuf::as_path), &[], &[]);
+        assert!(
+            !unscoped.contains(Ecosystem::Go),
+            "with no scope `./...` starts at the root, which skips `_tools`"
         );
     }
 }
