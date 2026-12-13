@@ -3,7 +3,8 @@
 //! The configuration is read from the pull request's own head, so a pull
 //! request can turn its own checks off. That is allowed — it is how a
 //! repository changes its mind — but it is never silent: every check disabled,
-//! waiver added, baseline widened or ecosystem ignored is listed in the report.
+//! waiver added, baseline widened, ecosystem ignored or host variable passed
+//! through (`[env]`) is listed in the report.
 
 use std::collections::BTreeSet;
 
@@ -122,6 +123,31 @@ pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
             ));
         }
     }
+
+    // A passed variable hands the host's value to pull-request code, so a
+    // name new to `pass`, or new to `pass-secrets`, is listed.
+    let base_env = base.env.clone().unwrap_or_default();
+    let head_env = head.env.clone().unwrap_or_default();
+    let base_passed = base_env.names();
+    for (kind, head_list, base_list) in [
+        ("env-passed", &head_env.pass, &base_passed),
+        (
+            "env-secret-passed",
+            &head_env.pass_secrets,
+            &base_env.pass_secrets,
+        ),
+    ] {
+        let added: BTreeSet<&String> = head_list
+            .iter()
+            .filter(|name| !base_list.contains(name))
+            .collect();
+        for name in added {
+            out.push(weakening(
+                kind,
+                format!("checks now see the host's `{name}`"),
+            ));
+        }
+    }
     out
 }
 
@@ -207,6 +233,36 @@ mod tests {
             .filter(|k| *k == "check-changed")
             .count(),
             1
+        );
+    }
+
+    #[test]
+    fn passing_a_host_variable_is_surfaced_and_its_value_is_not() {
+        let base = "version = 1\n[env]\npass = [\"FFMPEG_DIR\"]\n";
+        let head = "version = 1\n[env]\npass = [\"FFMPEG_DIR\", \"PKG_CONFIG_PATH\"]\n\
+                    pass-secrets = [\"NPM_TOKEN\"]\n";
+        assert_eq!(
+            details(base, head),
+            [
+                (
+                    "env-passed".to_owned(),
+                    "checks now see the host's `PKG_CONFIG_PATH`".to_owned()
+                ),
+                (
+                    "env-secret-passed".to_owned(),
+                    "checks now see the host's `NPM_TOKEN`".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(kinds("version = 1\n", base), ["env-passed"]);
+        assert!(kinds(head, base).is_empty(), "passing less narrows");
+        assert_eq!(
+            kinds(
+                base,
+                "version = 1\n[env]\npass-secrets = [\"FFMPEG_DIR\"]\n"
+            ),
+            ["env-secret-passed"],
+            "a name moved to the secrets list is surfaced"
         );
     }
 
