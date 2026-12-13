@@ -318,7 +318,7 @@ modify the working tree. After each wave of checks vibe-check reports a
 a wave that ran a `repo.command`, any untracked file that is not ignored and
 appeared or changed during it, and caches no result from that run. Such a file
 is blamed on that wave's commands even when a builtin check running beside them
-wrote it, so a repository with a `[[repo.command]]` should ignore its build
+wrote it (the error names those builtin checks as possible writers), so a repository with a `[[repo.command]]` should ignore its build
 output (`target/`, `node_modules/`, `__pycache__/`). Untracked files already
 there before the wave are not blamed, and in a run without a `repo.command`
 untracked files are not watched at all. It
