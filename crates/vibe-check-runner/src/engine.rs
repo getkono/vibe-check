@@ -24,6 +24,16 @@
 //!    program is not installed, or is a mise shim that could not start it:
 //!    a freshness failure means the command ran and the tree differs, or
 //!    the command itself failed.
+//!
+//!    A check that rewrites tracked files (a freshness command) runs between
+//!    a snapshot of every path `git status` lists and a restore of
+//!    exactly the paths the command changed, pass or fail, so a failed
+//!    command's partial writes never become the next check's diff and a
+//!    change that was in the tree before it ran is kept. Its `git diff`
+//!    failure stands only for a committed file the command itself changed;
+//!    a tree that cannot be recorded or put back is an error. Untracked
+//!    files the command created are removed with the rest, though they do
+//!    not yet decide the result.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -38,7 +48,7 @@
 //! fresh machine.
 //!
 //! Checks run concurrently up to `jobs`, except that checks sharing an
-//! exclusive resource (cargo's `target/`) run one at a time, a check that
+//! exclusive resource (cargo's `target/`, or every `js.install`) run one at a time, a check that
 //! rewrites tracked files (a freshness command) runs alone after all the
 //! others, and a check waits for its prerequisites. Results are sorted by id, so completion order
 //! never reaches the report.
@@ -193,6 +203,278 @@ fn incomparable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
         );
     }
     None
+}
+
+/// The most uncommitted content a [`TreeSnapshot`] holds in memory. A tree
+/// with more is refused rather than left unrestorable.
+const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What one path held on disk.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Entry {
+    Absent,
+    File {
+        bytes: Vec<u8>,
+        permissions: std::fs::Permissions,
+    },
+    Link(Utf8PathBuf),
+    /// A directory git lists as one entry (a nested repository): never
+    /// compared, never restored.
+    Directory,
+}
+
+fn read_entry(path: &Utf8Path) -> Result<Entry, String> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Entry::Absent),
+        Err(e) => return Err(format!("cannot read `{path}`: {e}")),
+    };
+    if meta.is_symlink() {
+        return path
+            .read_link_utf8()
+            .map(Entry::Link)
+            .map_err(|e| format!("cannot read the link `{path}`: {e}"));
+    }
+    if meta.is_dir() {
+        return Ok(Entry::Directory);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
+    Ok(Entry::File {
+        bytes,
+        permissions: meta.permissions(),
+    })
+}
+
+fn write_entry(path: &Utf8Path, entry: &Entry) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("cannot restore `{path}`: {e}");
+    let present = read_entry(path)?;
+    if present == *entry {
+        return Ok(());
+    }
+    match present {
+        Entry::Absent | Entry::Directory => {}
+        Entry::File { .. } | Entry::Link(_) => std::fs::remove_file(path).map_err(failed)?,
+    }
+    match entry {
+        Entry::Absent | Entry::Directory => Ok(()),
+        Entry::File { bytes, permissions } => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(failed)?;
+            }
+            std::fs::write(path, bytes).map_err(failed)?;
+            std::fs::set_permissions(path, permissions.clone()).map_err(failed)
+        }
+        #[cfg(unix)]
+        Entry::Link(target) => std::os::unix::fs::symlink(target, path).map_err(failed),
+        #[cfg(not(unix))]
+        Entry::Link(_) => Err(format!("cannot restore the link `{path}` on this platform")),
+    }
+}
+
+/// `git` in `root`, as the engine's own tree bookkeeping runs it: pathspecs
+/// literal, and the environment that could point it at another repository
+/// removed.
+fn git_in(root: &Utf8Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root.as_str())
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git {}` failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Every path `git status` lists in `root` (tracked files that differ from
+/// `HEAD` in the index or the worktree, and untracked files that are not
+/// ignored), each with whether it is untracked.
+fn tree_status(root: &Utf8Path) -> Result<BTreeMap<Utf8PathBuf, bool>, String> {
+    let out = git_in(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ],
+    )?;
+    let mut listed = BTreeMap::new();
+    for raw in out.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let line = std::str::from_utf8(raw)
+            .map_err(|_| format!("a path is not UTF-8: {}", String::from_utf8_lossy(raw)))?;
+        let (Some(code), Some(path)) = (line.get(..2), line.get(3..)) else {
+            return Err(format!("unreadable `git status` entry: {line}"));
+        };
+        listed.insert(Utf8PathBuf::from(path.trim_end_matches('/')), code == "??");
+    }
+    Ok(listed)
+}
+
+/// One path a command changed, by comparing [`TreeSnapshot::changes`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TreeChange {
+    path: Utf8PathBuf,
+    /// What it held before, or `None` where git listed nothing for it (a
+    /// tracked file equal to the index, or a path that did not exist).
+    before: Option<Entry>,
+    /// Git lists it as untracked now.
+    untracked: bool,
+    /// Git lists it as tracked and differing from the index now: the
+    /// command left a committed file different from what is committed.
+    stale: bool,
+}
+
+/// The state of a worktree before a command that may rewrite it: the content
+/// of every path `git status` lists. A path it does not list equals the
+/// index, or is ignored and never touched, so the listed paths are all that
+/// is needed to tell what the command changed and to put the tree back,
+/// without touching a change that was there before it ran.
+struct TreeSnapshot {
+    root: Utf8PathBuf,
+    entries: BTreeMap<Utf8PathBuf, Entry>,
+}
+
+impl TreeSnapshot {
+    fn take(root: &Utf8Path) -> Result<Self, String> {
+        let mut entries = BTreeMap::new();
+        let mut held = 0_u64;
+        for path in tree_status(root)?.into_keys() {
+            let entry = read_entry(&root.join(&path))?;
+            if let Entry::File { bytes, .. } = &entry {
+                held += bytes.len() as u64;
+                if held > MAX_SNAPSHOT_BYTES {
+                    return Err(format!(
+                        "the tree holds more than {} MiB of uncommitted changes, too much to \
+                         keep while the command runs; commit or stash them",
+                        MAX_SNAPSHOT_BYTES / (1024 * 1024)
+                    ));
+                }
+            }
+            entries.insert(path, entry);
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            entries,
+        })
+    }
+
+    /// Every path whose content differs from the snapshot, sorted.
+    fn changes(&self) -> Result<Vec<TreeChange>, String> {
+        let now = tree_status(&self.root)?;
+        let paths: BTreeSet<&Utf8PathBuf> = self.entries.keys().chain(now.keys()).collect();
+        let mut out = Vec::new();
+        for path in paths {
+            let before = self.entries.get(path);
+            let listed = now.get(path).copied();
+            let changed = match (before, listed) {
+                (Some(Entry::Directory), _) | (None, None) => false,
+                // Listed before and not now: it equals the index again.
+                (Some(_), None) => true,
+                (_, Some(_)) => {
+                    let current = read_entry(&self.root.join(path))?;
+                    current != Entry::Directory && before != Some(&current)
+                }
+            };
+            if changed {
+                out.push(TreeChange {
+                    path: path.clone(),
+                    before: before.cloned(),
+                    untracked: listed == Some(true),
+                    stale: listed == Some(false),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Put back what `changes` changed, and only that, then confirm nothing
+    /// differs from the snapshot.
+    fn restore(&self, changes: &[TreeChange]) -> Result<(), String> {
+        let mut from_index = Vec::new();
+        for change in changes {
+            let path = self.root.join(&change.path);
+            match &change.before {
+                Some(entry) => write_entry(&path, entry)?,
+                // It did not exist before the command made it.
+                None if change.untracked => write_entry(&path, &Entry::Absent)?,
+                None => from_index.push(change.path.as_str()),
+            }
+        }
+        for chunk in from_index.chunks(512) {
+            let mut args = vec!["checkout", "--quiet", "--"];
+            args.extend_from_slice(chunk);
+            git_in(&self.root, &args)?;
+        }
+        let left = self.changes()?;
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "these still differ from before it ran: {}",
+                listed_paths(&left)
+            ))
+        }
+    }
+}
+
+/// Up to ten paths, backquoted, and how many more.
+fn listed_paths(changes: &[TreeChange]) -> String {
+    let mut shown: Vec<String> = changes
+        .iter()
+        .take(10)
+        .map(|c| format!("`{}`", c.path))
+        .collect();
+    if changes.len() > 10 {
+        shown.push(format!("and {} more", changes.len() - 10));
+    }
+    shown.join(", ")
+}
+
+/// Decide a worktree writer's result from what its command itself changed,
+/// not from whatever `git diff` sees: a change that was in the tree before
+/// it ran (a developer's uncommitted edit, or an earlier check's leftovers)
+/// is not the command's. Only a failure of the last step, the `git diff`
+/// that follows the command, is reconsidered; the command's own failure
+/// stands.
+fn attribute(def: &CheckDef, ran: &mut StepsOutcome, changes: &[TreeChange]) {
+    let diff_step = def.steps.len().checked_sub(1);
+    if ran.outcome != Outcome::Fail
+        || ran.failed_at.map(|(step, _)| step) != diff_step
+        || def.steps.last().is_none_or(|s| s.program != "git")
+    {
+        return;
+    }
+    let stale: Vec<TreeChange> = changes.iter().filter(|c| c.stale).cloned().collect();
+    let command = def.steps.first().map_or_else(String::new, Step::display);
+    if stale.is_empty() {
+        ran.outcome = Outcome::Pass;
+        ran.summary = format!(
+            "passed; the changes `git diff` reports were in the tree before `{command}` ran"
+        );
+        ran.findings.clear();
+        ran.log.clear();
+        ran.failed_at = None;
+        ran.incomplete = false;
+    } else {
+        ran.summary = format!(
+            "`{command}` changed {} committed file(s): {}",
+            stale.len(),
+            listed_paths(&stale)
+        );
+    }
 }
 
 /// Why `def` cannot run in `tree` (the worktree root, or the merge-base
@@ -701,17 +983,40 @@ impl Engine {
             );
         }
 
-        if self.options.fix && !def.fix.is_empty() {
-            let fixed = self
-                .run_steps(def, &def.fix, &self.prepared.root, &files)
-                .await;
-            if fixed.outcome == Outcome::Error {
-                return make(Outcome::Error, format!("--fix: {}", fixed.summary));
+        // A check that rewrites tracked files starts from the tree as it was
+        // and leaves it so, pass or fail: what a failed command half-wrote
+        // must not become the next check's diff, and a change that was
+        // there before it ran is neither its finding nor its to discard.
+        let snapshot = if def.exclusive.as_deref() == Some(WORKTREE_WRITER) {
+            let root = self.prepared.root.clone();
+            let taken = tokio::task::spawn_blocking(move || TreeSnapshot::take(&root))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|taken| taken);
+            match taken {
+                Ok(snapshot) => Some(snapshot),
+                Err(e) => {
+                    return make(
+                        Outcome::Error,
+                        format!("cannot record the tree before the command runs: {e}"),
+                    );
+                }
             }
-        }
-        let ran = self
-            .run_steps(def, &def.steps, &self.prepared.root, &files)
-            .await;
+        } else {
+            None
+        };
+        let ran = self.fix_then_run(def, &files).await;
+        let ran = match snapshot {
+            Some(snapshot) => match self.restore_tree(def, snapshot, ran).await {
+                Ok(ran) => ran,
+                Err(why) => return make(Outcome::Error, why),
+            },
+            None => ran,
+        };
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(fix) => return make(Outcome::Error, format!("--fix: {fix}")),
+        };
         let mut result = make(ran.outcome, ran.summary.clone());
         result.findings = ran.findings.clone();
         result.log = ran.log.clone();
@@ -731,6 +1036,54 @@ impl Engine {
             self.cache.put(key, &result);
         }
         result
+    }
+
+    /// `--fix` steps if asked, then the check's steps, in the worktree. `Err`
+    /// is why the fix steps errored.
+    async fn fix_then_run(
+        &self,
+        def: &CheckDef,
+        files: &[Utf8PathBuf],
+    ) -> Result<StepsOutcome, String> {
+        if self.options.fix && !def.fix.is_empty() {
+            let fixed = self
+                .run_steps(def, &def.fix, &self.prepared.root, files)
+                .await;
+            if fixed.outcome == Outcome::Error {
+                return Err(fixed.summary);
+            }
+        }
+        Ok(self
+            .run_steps(def, &def.steps, &self.prepared.root, files)
+            .await)
+    }
+
+    /// Undo what a worktree writer's command changed since `snapshot`, and
+    /// decide its result from those changes alone ([`attribute`]). The outer
+    /// `Err` is a tree that could not be read or put back: the check
+    /// errors, naming what may be left.
+    async fn restore_tree(
+        &self,
+        def: &CheckDef,
+        snapshot: TreeSnapshot,
+        ran: Result<StepsOutcome, String>,
+    ) -> Result<Result<StepsOutcome, String>, String> {
+        let command = def.steps.first().map_or_else(String::new, Step::display);
+        let restored = tokio::task::spawn_blocking(move || {
+            let changes = snapshot.changes()?;
+            snapshot
+                .restore(&changes)
+                .map(|()| changes.clone())
+                .map_err(|e| format!("{e}; it changed {}", listed_paths(&changes)))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|restored| restored)
+        .map_err(|e| format!("the tree could not be restored after `{command}`: {e}"))?;
+        Ok(ran.map(|mut ran| {
+            attribute(def, &mut ran, &restored);
+            ran
+        }))
     }
 
     async fn cleanup(&self) {
@@ -1150,5 +1503,109 @@ mod tests {
                 .flatten()
                 .all(|id| !id.starts_with("repo.freshness."))
         );
+    }
+
+    fn read(repo: &vibe_check_testkit::TestRepo, path: &str) -> Option<String> {
+        std::fs::read_to_string(repo.root().join(path)).ok()
+    }
+
+    #[test]
+    fn a_snapshot_restores_only_what_the_command_changed() {
+        let mut repo = vibe_check_testkit::TestRepo::init();
+        repo.write("generated.txt", "committed\n");
+        repo.write("source.in", "committed\n");
+        repo.write("deleted.txt", "committed\n");
+        repo.write("edited-by-both.txt", "committed\n");
+        repo.commit("base");
+        // Uncommitted work that was there before the command ran.
+        repo.write("source.in", "mine\n");
+        repo.write("edited-by-both.txt", "mine\n");
+        repo.write("notes.md", "untracked and mine\n");
+
+        let snapshot = TreeSnapshot::take(repo.root()).unwrap();
+        // What a command does to the tree.
+        repo.write("generated.txt", "half-writ");
+        repo.write("edited-by-both.txt", "overwritten\n");
+        repo.remove("deleted.txt");
+        repo.write("out/new.txt", "created\n");
+
+        let changes = snapshot.changes().unwrap();
+        let summary: Vec<(&str, bool, bool)> = changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.untracked, c.stale))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("deleted.txt", false, true),
+                ("edited-by-both.txt", false, true),
+                ("generated.txt", false, true),
+                ("out/new.txt", true, false),
+            ]
+        );
+        snapshot.restore(&changes).unwrap();
+
+        assert_eq!(read(&repo, "generated.txt").unwrap(), "committed\n");
+        assert_eq!(read(&repo, "deleted.txt").unwrap(), "committed\n");
+        assert_eq!(read(&repo, "out/new.txt"), None);
+        // The work that was already there is kept, including the edit the
+        // command overwrote.
+        assert_eq!(read(&repo, "source.in").unwrap(), "mine\n");
+        assert_eq!(read(&repo, "edited-by-both.txt").unwrap(), "mine\n");
+        assert_eq!(read(&repo, "notes.md").unwrap(), "untracked and mine\n");
+        assert!(snapshot.changes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_command_that_undoes_an_uncommitted_edit_changed_the_tree_but_nothing_committed() {
+        let mut repo = vibe_check_testkit::TestRepo::init();
+        repo.write("generated.txt", "committed\n");
+        repo.commit("base");
+        repo.write("generated.txt", "mine\n");
+        let snapshot = TreeSnapshot::take(repo.root()).unwrap();
+        repo.write("generated.txt", "committed\n");
+        let changes = snapshot.changes().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(!changes[0].stale && !changes[0].untracked);
+        snapshot.restore(&changes).unwrap();
+        assert_eq!(read(&repo, "generated.txt").unwrap(), "mine\n");
+    }
+
+    fn freshness_def() -> CheckDef {
+        let config = Config::parse(
+            "version = 1\n[repo]\n[[repo.freshness]]\nname = \"gen\"\ncommand = [\"gen\"]\n",
+        )
+        .unwrap();
+        vibe_check_core::catalogue::build(&config)
+            .into_iter()
+            .find(|d| d.check == "repo.freshness.gen")
+            .unwrap()
+    }
+
+    fn change(path: &str, stale: bool) -> TreeChange {
+        TreeChange {
+            path: path.into(),
+            before: None,
+            untracked: !stale,
+            stale,
+        }
+    }
+
+    #[test]
+    fn a_diff_the_command_did_not_make_is_not_its_failure() {
+        let def = freshness_def();
+        let mut ran = failed(1, 1, false);
+        attribute(&def, &mut ran, &[change("out/new.txt", false)]);
+        assert_eq!(ran.outcome, Outcome::Pass, "{}", ran.summary);
+
+        let mut ran = failed(1, 1, false);
+        attribute(&def, &mut ran, &[change("generated.txt", true)]);
+        assert_eq!(ran.outcome, Outcome::Fail);
+        assert!(ran.summary.contains("`generated.txt`"), "{}", ran.summary);
+
+        // The command's own failure stands, whatever it changed.
+        let mut ran = failed(0, 1, false);
+        attribute(&def, &mut ran, &[]);
+        assert_eq!(ran.outcome, Outcome::Fail);
     }
 }
