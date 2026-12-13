@@ -1,0 +1,26 @@
+[package]
+name        = "vibe-check-core"
+description = "Pure core of vibe-check: configuration, the check catalogue, planning, results, waivers, baselines, and report rendering."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+authors.workspace      = true
+publish     = false
+
+# No I/O, no async, no git, no processes. Everything here is a function of
+# values handed in, which is what makes planning and adjudication testable
+# without a repository or a runtime. Side effects live in `vibe-check-runner`.
+[dependencies]
+blake3     = { workspace = true }
+camino     = { workspace = true }
+jiff       = { workspace = true }
+schemars   = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+thiserror  = { workspace = true }
+toml       = { workspace = true }
+
+[lints]
+workspace = true

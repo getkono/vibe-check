@@ -1,0 +1,299 @@
+//! Planning: configuration + detected ecosystems + changed paths → the checks
+//! to run, each with the reason it is there.
+//!
+//! A detected but unconfigured ecosystem is an error, not a silent omission:
+//! a repository that gains a `package.json` and no `[js]` section would
+//! otherwise have its JavaScript go unchecked without anyone deciding that.
+
+use std::collections::BTreeSet;
+
+use camino::Utf8PathBuf;
+use serde::Serialize;
+
+use crate::catalogue::{self, CheckDef};
+use crate::config::Config;
+use crate::ecosystem::{Detected, Ecosystem};
+
+/// What planning reads.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanRequest<'a> {
+    /// The parsed configuration.
+    pub config: &'a Config,
+    /// Ecosystems found in the tracked files.
+    pub detected: &'a Detected,
+    /// Paths the pull request changed, when a merge base is known.
+    pub changed: Option<&'a BTreeSet<Utf8PathBuf>>,
+    /// `--check` selectors; empty means every configured check.
+    pub select: &'a [String],
+}
+
+/// One check in the plan.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct PlannedCheck {
+    /// What to run.
+    pub def: CheckDef,
+    /// Whether findings on the merge base are non-blocking.
+    pub baseline: bool,
+    /// Whether the pull request changed one of the check's inputs; `None`
+    /// when nothing is known about the change (no merge base, or inputs that
+    /// are not files).
+    pub touched: Option<bool>,
+}
+
+/// Why a plan could not be made. Every variant is a configuration or usage
+/// error: exit 2.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PlanError {
+    /// An ecosystem is present and the configuration does not mention it.
+    #[error(
+        "found `{evidence}` but {file} has no [{ecosystem}] section. Run `vibe-check init` \
+         to generate one, add a [{ecosystem}] section, or add \"{ecosystem}\" to `ignore`",
+        file = crate::config::FILE_NAME
+    )]
+    Unconfigured {
+        /// The ecosystem.
+        ecosystem: Ecosystem,
+        /// The marker file that revealed it.
+        evidence: Utf8PathBuf,
+    },
+    /// A `--check`, `--skip`, waiver or baseline key names nothing.
+    #[error(
+        "{origin} names `{target}`, which is not a check this configuration can run; \
+         `vibe-check plan` lists the checks"
+    )]
+    UnknownTarget {
+        /// Where the name came from.
+        origin: String,
+        /// The name.
+        target: String,
+    },
+}
+
+/// Whether `target` names something: an ecosystem, a catalogue id, or an
+/// instance id in `defs`.
+fn names_something(defs: &[CheckDef], target: &str, allow_ecosystem: bool) -> bool {
+    (allow_ecosystem
+        && Ecosystem::LANGUAGES
+            .iter()
+            .chain([&Ecosystem::Repo])
+            .any(|e| e.as_str() == target))
+        || catalogue::known_check_ids().contains(&target)
+        || defs
+            .iter()
+            .any(|d| d.check == target || d.instance_id() == target)
+}
+
+/// Reject a selector, waiver target or baseline key that names nothing.
+///
+/// # Errors
+/// [`PlanError::UnknownTarget`] naming `origin`.
+pub fn check_target(
+    defs: &[CheckDef],
+    origin: &str,
+    target: &str,
+    allow_ecosystem: bool,
+) -> Result<(), PlanError> {
+    if names_something(defs, target, allow_ecosystem) {
+        Ok(())
+    } else {
+        Err(PlanError::UnknownTarget {
+            origin: origin.to_owned(),
+            target: target.to_owned(),
+        })
+    }
+}
+
+/// Make the plan.
+///
+/// # Errors
+/// [`PlanError`] for an unconfigured ecosystem or a name that matches nothing.
+pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
+    let config = request.config;
+    for ecosystem in Ecosystem::LANGUAGES {
+        if request.detected.contains(ecosystem)
+            && !config.configures(ecosystem)
+            && !config.ignore.contains(&ecosystem)
+        {
+            return Err(PlanError::Unconfigured {
+                ecosystem,
+                evidence: request
+                    .detected
+                    .evidence(ecosystem)
+                    .unwrap_or_else(|| Utf8PathBuf::from(ecosystem.as_str())),
+            });
+        }
+    }
+
+    let all = catalogue::build(config);
+    for key in config.baseline.keys() {
+        check_target(&all, "a [baseline] key", key, false)?;
+    }
+    for waiver in &config.waive {
+        check_target(&all, "a [[waive]] entry", &waiver.check, false)?;
+    }
+    for selector in request.select {
+        check_target(&all, "--check", selector, true)?;
+    }
+
+    let mut wanted: BTreeSet<String> = all
+        .iter()
+        .filter(|d| request.select.is_empty() || request.select.iter().any(|s| d.selected_by(s)))
+        .map(CheckDef::instance_id)
+        .collect();
+    // Prerequisites of anything selected come along, transitively.
+    loop {
+        let before = wanted.len();
+        for def in &all {
+            if wanted.contains(&def.instance_id()) {
+                wanted.extend(def.requires.iter().cloned());
+            }
+        }
+        if wanted.len() == before {
+            break;
+        }
+    }
+
+    Ok(all
+        .into_iter()
+        .filter(|d| wanted.contains(&d.instance_id()))
+        .map(|def| {
+            let baseline = config
+                .baseline
+                .get(&def.check)
+                .or_else(|| config.baseline.get(&def.instance_id()))
+                .copied()
+                .unwrap_or(def.baseline_default);
+            let touched = match (&def.inputs, request.changed) {
+                (catalogue::Inputs::Files { .. }, Some(changed)) => {
+                    Some(changed.iter().any(|p| def.inputs.matches(&def.scope, p)))
+                }
+                (catalogue::Inputs::CommitRange, Some(_)) => Some(true),
+                _ => None,
+            };
+            PlannedCheck {
+                def,
+                baseline,
+                touched,
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ecosystem::detect;
+
+    fn detected(files: &[&str]) -> Detected {
+        let paths: Vec<Utf8PathBuf> = files.iter().map(Utf8PathBuf::from).collect();
+        detect(paths.iter().map(Utf8PathBuf::as_path), &[])
+    }
+
+    fn ids(planned: &[PlannedCheck]) -> Vec<String> {
+        planned.iter().map(|p| p.def.instance_id()).collect()
+    }
+
+    #[test]
+    fn a_detected_ecosystem_without_a_section_is_an_error_naming_init() {
+        let config = Config::parse("version = 1\n").unwrap();
+        let err = plan(PlanRequest {
+            config: &config,
+            detected: &detected(&["web/package.json"]),
+            changed: None,
+            select: &[],
+        })
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("web/package.json"), "{message}");
+        assert!(message.contains("vibe-check init"), "{message}");
+        assert!(message.contains("[js]"), "{message}");
+    }
+
+    #[test]
+    fn an_ignored_ecosystem_is_not_an_error() {
+        let config = Config::parse("version = 1\nignore = [\"js\"]\n").unwrap();
+        assert!(
+            plan(PlanRequest {
+                config: &config,
+                detected: &detected(&["package.json"]),
+                changed: None,
+                select: &[],
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn selection_brings_prerequisites_along() {
+        let config = Config::parse("version = 1\n[js]\n").unwrap();
+        let planned = plan(PlanRequest {
+            config: &config,
+            detected: &detected(&["package.json"]),
+            changed: None,
+            select: &["js.test".to_owned()],
+        })
+        .unwrap();
+        assert_eq!(ids(&planned), ["js.install", "js.test"]);
+    }
+
+    #[test]
+    fn a_selector_or_waiver_that_names_nothing_is_an_error() {
+        let config = Config::parse("version = 1\n").unwrap();
+        let err = plan(PlanRequest {
+            config: &config,
+            detected: &Detected::default(),
+            changed: None,
+            select: &["rust.clipy".to_owned()],
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("rust.clipy"));
+
+        let config = Config::parse(
+            "version = 1\n[[waive]]\ncheck = \"nope\"\nreason = \"r\"\nuntil = 2027-01-01\n",
+        )
+        .unwrap();
+        assert!(
+            plan(PlanRequest {
+                config: &config,
+                detected: &Detected::default(),
+                changed: None,
+                select: &[],
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn baseline_defaults_and_overrides() {
+        let config = Config::parse(
+            "version = 1\n[baseline]\n\"repo.typos\" = true\n\"repo.dependable\" = false\n",
+        )
+        .unwrap();
+        let planned = plan(PlanRequest {
+            config: &config,
+            detected: &Detected::default(),
+            changed: None,
+            select: &[],
+        })
+        .unwrap();
+        let baseline = |id: &str| planned.iter().find(|p| p.def.check == id).unwrap().baseline;
+        assert!(baseline("repo.typos"));
+        assert!(!baseline("repo.dependable"));
+        assert!(!baseline("repo.shellcheck"));
+    }
+
+    #[test]
+    fn touched_reflects_the_changed_paths() {
+        let config = Config::parse("version = 1\n[rust]\n").unwrap();
+        let changed = BTreeSet::from([Utf8PathBuf::from("README.md")]);
+        let planned = plan(PlanRequest {
+            config: &config,
+            detected: &detected(&["Cargo.toml"]),
+            changed: Some(&changed),
+            select: &["rust.clippy".to_owned()],
+        })
+        .unwrap();
+        assert_eq!(planned[0].touched, Some(false));
+    }
+}

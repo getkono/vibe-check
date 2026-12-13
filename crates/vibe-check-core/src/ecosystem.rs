@@ -1,0 +1,180 @@
+//! Ecosystems, and detecting them from a repository's file list.
+//!
+//! Detection is a pure function of the tracked paths, so it is the same on
+//! every machine and needs no filesystem access to test. A marker file is what
+//! makes an ecosystem present: `Cargo.toml` for Rust, `package.json` for
+//! JS/TS, `pyproject.toml` for Python, `go.mod` for Go.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use camino::{Utf8Path, Utf8PathBuf};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// A language ecosystem vibe-check knows how to check, plus the repo-wide
+/// section that is not tied to one language.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ecosystem {
+    /// Rust, detected by `Cargo.toml`.
+    Rust,
+    /// JavaScript and TypeScript, detected by `package.json`.
+    Js,
+    /// Python, detected by `pyproject.toml`.
+    Python,
+    /// Go, detected by `go.mod`.
+    Go,
+    /// Repository-wide hygiene: workflows, shell, TOML, typos, commits,
+    /// dependencies. Always applicable, so never "detected".
+    Repo,
+}
+
+impl Ecosystem {
+    /// Every language ecosystem, in a fixed order. `Repo` is excluded because
+    /// it is not detected.
+    pub const LANGUAGES: [Self; 4] = [Self::Rust, Self::Js, Self::Python, Self::Go];
+
+    /// The config section and check-id prefix for this ecosystem.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Js => "js",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Repo => "repo",
+        }
+    }
+
+    /// The file whose presence marks this ecosystem, if it is detectable.
+    #[must_use]
+    pub const fn marker(self) -> Option<&'static str> {
+        match self {
+            Self::Rust => Some("Cargo.toml"),
+            Self::Js => Some("package.json"),
+            Self::Python => Some("pyproject.toml"),
+            Self::Go => Some("go.mod"),
+            Self::Repo => None,
+        }
+    }
+}
+
+impl fmt::Display for Ecosystem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What detection found: for each ecosystem, the directories holding a marker.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize)]
+pub struct Detected {
+    /// Ecosystem to the sorted set of directories (repository-relative, `.`
+    /// for the root) where its marker file was found.
+    pub roots: BTreeMap<Ecosystem, BTreeSet<Utf8PathBuf>>,
+}
+
+impl Detected {
+    /// Whether the ecosystem was found anywhere.
+    #[must_use]
+    pub fn contains(&self, ecosystem: Ecosystem) -> bool {
+        self.roots.contains_key(&ecosystem)
+    }
+
+    /// The first marker file found for an ecosystem, for error messages.
+    #[must_use]
+    pub fn evidence(&self, ecosystem: Ecosystem) -> Option<Utf8PathBuf> {
+        let dir = self.roots.get(&ecosystem)?.iter().next()?;
+        let marker = ecosystem.marker()?;
+        Some(if dir == "." {
+            Utf8PathBuf::from(marker)
+        } else {
+            dir.join(marker)
+        })
+    }
+}
+
+/// Directories whose contents never mark an ecosystem: vendored or generated
+/// trees that happen to contain a manifest.
+const IGNORED_COMPONENTS: [&str; 4] = ["node_modules", "vendor", "target", ".venv"];
+
+/// Detect ecosystems from repository-relative tracked paths.
+///
+/// Paths under `node_modules`, `vendor`, `target` or `.venv` are ignored, and
+/// so is anything the caller lists in `ignore_paths` (prefix match on whole
+/// components).
+#[must_use]
+pub fn detect<'a>(
+    paths: impl IntoIterator<Item = &'a Utf8Path>,
+    ignore_paths: &[Utf8PathBuf],
+) -> Detected {
+    let mut detected = Detected::default();
+    for path in paths {
+        if path
+            .components()
+            .any(|c| IGNORED_COMPONENTS.contains(&c.as_str()))
+            || ignore_paths.iter().any(|p| path.starts_with(p))
+        {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        for ecosystem in Ecosystem::LANGUAGES {
+            if ecosystem.marker() == Some(name) {
+                let dir = match path.parent() {
+                    Some(parent) if !parent.as_str().is_empty() => parent.to_owned(),
+                    _ => Utf8PathBuf::from("."),
+                };
+                detected.roots.entry(ecosystem).or_default().insert(dir);
+            }
+        }
+    }
+    detected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(list: &[&str]) -> Vec<Utf8PathBuf> {
+        list.iter().map(Utf8PathBuf::from).collect()
+    }
+
+    #[test]
+    fn markers_detect_their_ecosystem_and_directory() {
+        let files = paths(&["Cargo.toml", "web/package.json", "src/lib.rs", "go.mod"]);
+        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[]);
+        assert!(detected.contains(Ecosystem::Rust));
+        assert!(detected.contains(Ecosystem::Go));
+        assert!(!detected.contains(Ecosystem::Python));
+        assert_eq!(
+            detected.roots[&Ecosystem::Js],
+            BTreeSet::from([Utf8PathBuf::from("web")])
+        );
+        assert_eq!(
+            detected.evidence(Ecosystem::Js).as_deref(),
+            Some(Utf8Path::new("web/package.json"))
+        );
+        assert_eq!(
+            detected.evidence(Ecosystem::Rust).as_deref(),
+            Some(Utf8Path::new("Cargo.toml"))
+        );
+    }
+
+    #[test]
+    fn vendored_and_ignored_trees_do_not_count() {
+        let files = paths(&[
+            "node_modules/x/package.json",
+            "vendor/go.mod",
+            "fixtures/py/pyproject.toml",
+        ]);
+        let detected = detect(
+            files.iter().map(Utf8PathBuf::as_path),
+            &[Utf8PathBuf::from("fixtures")],
+        );
+        assert_eq!(detected, Detected::default());
+    }
+}

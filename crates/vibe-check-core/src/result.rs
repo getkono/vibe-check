@@ -1,0 +1,332 @@
+//! The result model and the exit-code contract.
+//!
+//! Fail-closed is the one rule that matters: a check that could not run is an
+//! [`Outcome::Error`], and an error blocks exactly like a failure. Nothing
+//! that went wrong is ever reported as a pass.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+/// What happened to one check.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Outcome {
+    /// The check ran and passed.
+    Pass,
+    /// The check ran and found problems. Blocks.
+    Fail,
+    /// The check could not run or could not be read. Blocks.
+    Error,
+    /// Not run: deselected locally with `--skip`, or a local run without a
+    /// merge base for a check that needs one.
+    Skipped,
+    /// Failed or errored, and a live waiver covers it.
+    Waived,
+    /// A previous run passed with identical inputs.
+    Cached,
+    /// Failed, but every finding already exists on the merge base.
+    PreExisting,
+}
+
+impl Outcome {
+    /// Whether this outcome blocks the change.
+    #[must_use]
+    pub const fn is_blocking(self) -> bool {
+        matches!(self, Self::Fail | Self::Error)
+    }
+
+    /// The lowercase name used in every output format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Error => "error",
+            Self::Skipped => "skipped",
+            Self::Waived => "waived",
+            Self::Cached => "cached",
+            Self::PreExisting => "pre-existing",
+        }
+    }
+}
+
+/// One problem a tool reported.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Finding {
+    /// Stable identity across line shifts: see [`fingerprint`].
+    pub fingerprint: String,
+    /// Repository-relative path, when the tool named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 1-based line, when the tool named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The tool's rule identifier, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// What is wrong.
+    pub message: String,
+    /// Whether the same finding exists on the merge base.
+    #[serde(default)]
+    pub pre_existing: bool,
+}
+
+impl Finding {
+    /// A finding with its fingerprint computed for `check`.
+    #[must_use]
+    pub fn new(
+        check: &str,
+        path: Option<String>,
+        line: Option<u32>,
+        rule: Option<String>,
+        message: String,
+    ) -> Self {
+        let fingerprint = fingerprint(check, path.as_deref(), rule.as_deref(), &message);
+        Self {
+            fingerprint,
+            path,
+            line,
+            rule,
+            message,
+            pre_existing: false,
+        }
+    }
+}
+
+/// The identity of a finding: the check, the path, the rule and the message,
+/// but not the line, so a finding that only moved is still the same finding.
+#[must_use]
+pub fn fingerprint(check: &str, path: Option<&str>, rule: Option<&str>, message: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for part in [
+        check,
+        path.unwrap_or(""),
+        rule.unwrap_or(""),
+        message.trim(),
+    ] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("blake3:{}", &hasher.finalize().to_hex()[..32])
+}
+
+/// A waiver that changed an outcome, carried on the result so it is printed.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AppliedWaiver {
+    /// Where the waiver came from: `vibe-check.toml` or a commit trailer.
+    pub source: String,
+    /// The waiver's stated reason.
+    pub reason: String,
+    /// Last day it applies, for config waivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+/// The result of one check instance.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CheckResult {
+    /// Instance id, such as `rust.clippy` or `js.test@web`.
+    pub id: String,
+    /// Catalogue id.
+    pub check: String,
+    /// What happened.
+    pub outcome: Outcome,
+    /// One line explaining the outcome.
+    pub summary: String,
+    /// Findings the tool reported, when its output is structured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<Finding>,
+    /// The tail of the tool's output, for failures and errors.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub log: String,
+    /// The waiver that turned a block into `waived`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiver: Option<AppliedWaiver>,
+    /// Wall-clock duration in milliseconds. Display only.
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+impl CheckResult {
+    /// A result with no findings, log or waiver.
+    #[must_use]
+    pub fn new(id: &str, check: &str, outcome: Outcome, summary: impl Into<String>) -> Self {
+        Self {
+            id: id.to_owned(),
+            check: check.to_owned(),
+            outcome,
+            summary: summary.into(),
+            findings: Vec::new(),
+            log: String::new(),
+            waiver: None,
+            duration_ms: 0,
+        }
+    }
+
+    /// Mark findings that also exist on the merge base, and downgrade a
+    /// failure to [`Outcome::PreExisting`] when every finding does.
+    ///
+    /// A failure with no findings cannot be compared, so it keeps blocking:
+    /// "we could not tell what is new" is not "nothing is new".
+    pub fn apply_baseline(&mut self, base_fingerprints: &BTreeSet<String>) {
+        for finding in &mut self.findings {
+            finding.pre_existing = base_fingerprints.contains(&finding.fingerprint);
+        }
+        if self.outcome == Outcome::Fail
+            && !self.findings.is_empty()
+            && self.findings.iter().all(|f| f.pre_existing)
+        {
+            self.outcome = Outcome::PreExisting;
+            self.summary = format!(
+                "{} finding(s), all already present on the merge base",
+                self.findings.len()
+            );
+        }
+    }
+}
+
+/// A configuration change that makes checking weaker than on the merge base.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Weakening {
+    /// What kind of weakening.
+    pub kind: String,
+    /// What, specifically.
+    pub detail: String,
+}
+
+/// Everything one run produced.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Report {
+    /// Report format version.
+    pub version: u32,
+    /// The merge base, when one was resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The head commit, when the repository has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// One result per planned check instance, sorted by id.
+    pub results: Vec<CheckResult>,
+    /// Configuration changes that weaken checking relative to the merge base.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weakenings: Vec<Weakening>,
+    /// Waivers and skips in force, and other things the reader must see.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
+}
+
+/// Exit status: nothing blocks.
+pub const EXIT_OK: u8 = 0;
+/// Exit status: at least one check failed or could not run.
+pub const EXIT_BLOCKING: u8 = 1;
+/// Exit status: the configuration or command line was rejected.
+pub const EXIT_USAGE: u8 = 2;
+
+impl Report {
+    /// Whether any result blocks.
+    #[must_use]
+    pub fn is_blocking(&self) -> bool {
+        self.results.iter().any(|r| r.outcome.is_blocking())
+    }
+
+    /// The process exit status for this report.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        if self.is_blocking() {
+            EXIT_BLOCKING
+        } else {
+            EXIT_OK
+        }
+    }
+
+    /// How many results have each outcome, in outcome order.
+    #[must_use]
+    pub fn tally(&self) -> Vec<(Outcome, usize)> {
+        let mut counts = std::collections::BTreeMap::new();
+        for result in &self.results {
+            *counts.entry(result.outcome).or_insert(0_usize) += 1;
+        }
+        counts.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failing(findings: Vec<Finding>) -> CheckResult {
+        let mut result = CheckResult::new("c", "c", Outcome::Fail, "failed");
+        result.findings = findings;
+        result
+    }
+
+    #[test]
+    fn only_fail_and_error_block() {
+        for outcome in [
+            Outcome::Pass,
+            Outcome::Skipped,
+            Outcome::Waived,
+            Outcome::Cached,
+            Outcome::PreExisting,
+        ] {
+            assert!(!outcome.is_blocking(), "{outcome:?}");
+        }
+        assert!(Outcome::Fail.is_blocking());
+        assert!(Outcome::Error.is_blocking());
+    }
+
+    #[test]
+    fn an_empty_report_exits_zero_and_a_blocking_one_exits_one() {
+        let mut report = Report::default();
+        assert_eq!(report.exit_code(), EXIT_OK);
+        report
+            .results
+            .push(CheckResult::new("a", "a", Outcome::Error, "missing tool"));
+        assert_eq!(report.exit_code(), EXIT_BLOCKING);
+        assert_ne!(EXIT_USAGE, EXIT_BLOCKING);
+    }
+
+    #[test]
+    fn a_fingerprint_ignores_the_line_but_not_the_message() {
+        let a = Finding::new("x", Some("f.rs".into()), Some(1), None, "unused".into());
+        let b = Finding::new("x", Some("f.rs".into()), Some(9), None, "unused".into());
+        let c = Finding::new("x", Some("f.rs".into()), Some(1), None, "unsafe".into());
+        assert_eq!(a.fingerprint, b.fingerprint);
+        assert_ne!(a.fingerprint, c.fingerprint);
+        let other_check = Finding::new("y", Some("f.rs".into()), Some(1), None, "unused".into());
+        assert_ne!(a.fingerprint, other_check.fingerprint);
+    }
+
+    #[test]
+    fn a_fingerprint_is_not_confused_by_field_boundaries() {
+        assert_ne!(
+            fingerprint("ab", Some("c"), None, "m"),
+            fingerprint("a", Some("bc"), None, "m")
+        );
+    }
+
+    #[test]
+    fn baseline_downgrades_only_when_every_finding_is_old() {
+        let old = Finding::new("c", Some("a".into()), None, None, "old".into());
+        let new = Finding::new("c", Some("a".into()), None, None, "new".into());
+        let base = BTreeSet::from([old.fingerprint.clone()]);
+
+        let mut all_old = failing(vec![old.clone()]);
+        all_old.apply_baseline(&base);
+        assert_eq!(all_old.outcome, Outcome::PreExisting);
+
+        let mut mixed = failing(vec![old, new]);
+        mixed.apply_baseline(&base);
+        assert_eq!(mixed.outcome, Outcome::Fail);
+        assert!(mixed.findings[0].pre_existing);
+        assert!(!mixed.findings[1].pre_existing);
+    }
+
+    #[test]
+    fn a_failure_without_findings_cannot_be_baselined() {
+        let mut result = failing(Vec::new());
+        result.apply_baseline(&BTreeSet::new());
+        assert_eq!(result.outcome, Outcome::Fail);
+    }
+}

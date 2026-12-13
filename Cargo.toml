@@ -95,6 +95,7 @@ categories   = ["development-tools", "command-line-utilities"]
 #
 # Revisit at M3 under #112, once the Action's need for a registry is
 # demonstrated rather than argued from prediction.
+vibe-check-core    = { path = "crates/vibe-check-core" }
 vibe-check-model   = { path = "crates/vibe-check-model" }
 vibe-check-host    = { path = "crates/vibe-check-host" }
 vibe-check-diff    = { path = "crates/vibe-check-diff" }
@@ -161,10 +162,15 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 eyre               = "0.6.12"
 color-eyre         = "0.6.5"
 
+# --- configuration ----------------------------------------------------------
+# `vibe-check.toml` is parsed with `toml` and described with `schemars`, which
+# generates the JSON Schema `vibe-check schema` prints from the same types that
+# reject unknown keys, so the schema cannot drift from what is accepted.
+toml     = "1.2.3"
+schemars = "1.2.3"
+
 # --- digests ----------------------------------------------------------------
-# NOT declared: schemars. The rewrite's config types derive their JSON Schema
-# through it, and it returns in that commit. Declared ahead of its first use it
-# was only an `unused workspace dependency` warning from cargo.
+# Finding fingerprints and result-cache keys.
 blake3 = "1.8.6"
 
 # --- application-only -------------------------------------------------------
