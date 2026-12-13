@@ -433,6 +433,15 @@ pub struct CheckDef {
     /// when `None`, so adding it moved no other check's cache key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_tool: Option<ProjectTool>,
+    /// Whether the steps run in a throwaway copy of the tree rather than in
+    /// the tree itself, for a check whose steps write tracked files on
+    /// purpose (`cargo generate-lockfile`) and must leave the committed ones
+    /// as they are. The copy holds every file the run reads as the tree:
+    /// tracked files, uncommitted edits included, and untracked files that
+    /// are not ignored. Left out of the serialized form when `false`, so
+    /// adding it moved no other check's cache key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
 }
 
 /// A check tool the project can pin itself, by declaring the package that
@@ -620,6 +629,7 @@ impl Builder {
             project_files: Vec::new(),
             solution_steps: Vec::new(),
             project_tool: None,
+            isolated: false,
         });
         let last = self.defs.len() - 1;
         &mut self.defs[last]
@@ -792,7 +802,16 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.output = OutputFormat::CargoDeny;
             def.baseline_default = true;
         }
-        if rust.msrv {
+        let msrv_build = || {
+            Step::cargo(
+                "cargo-hack",
+                &["hack", "check", "--rust-version", "--workspace"],
+            )
+            .arg(Arg::ExcludeWithoutRustVersion)
+            .lits(&["--message-format=json"])
+            .lits(features)
+        };
+        if rust.msrv.locked() {
             // The rust-version is a promise to the crate's users, who build
             // its library and binaries and never its tests, benches or
             // examples: those may use a newer toolchain, as their dev-only
@@ -813,19 +832,41 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "rust.msrv",
                 "build the library and binaries at the declared rust-version",
-                vec![
-                    Step::cargo(
-                        "cargo-hack",
-                        &["hack", "check", "--rust-version", "--workspace"],
-                    )
-                    .arg(Arg::ExcludeWithoutRustVersion)
-                    .lits(&["--message-format=json"])
-                    .lits(features),
-                ],
+                vec![msrv_build()],
                 all_files(),
             );
             def.output = OutputFormat::CargoJson;
             def.exclusive = Some("cargo".to_owned());
+        }
+        if rust.msrv.fresh() {
+            // What a downstream user of a published library builds is not the
+            // committed lockfile but a fresh resolution, and one building
+            // says nothing about the other. `generate-lockfile` resolves
+            // afresh, preferring the versions whose own rust-version the
+            // workspace's meets (`fallback`, resolver 3's default, set here
+            // so an older resolver setting resolves the same way; a cargo
+            // older than 1.84 ignores it and resolves as it always did). It
+            // writes `Cargo.lock`, so the steps run in a throwaway copy of
+            // the tree (`isolated`) and the committed one is never touched;
+            // the build after it is `--locked` to the lockfile just made.
+            // The registry moves under an unchanged tree, so a pass is never
+            // cached.
+            let def = b.add(
+                "rust.msrv-fresh",
+                "build the library and binaries at the declared rust-version against a \
+                 fresh MSRV-aware resolution",
+                vec![
+                    Step::new("cargo", "cargo", &["generate-lockfile"])
+                        .env("CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS", "fallback"),
+                    msrv_build(),
+                ],
+                Inputs::Uncacheable,
+            );
+            def.output = OutputFormat::CargoJson;
+            // Not for `target/`, which the copy has its own of, but for the
+            // MSRV toolchain `rust.msrv` would otherwise install alongside.
+            def.exclusive = Some("cargo".to_owned());
+            def.isolated = true;
         }
         if rust.semver {
             // cargo-semver-checks has no `--locked`, and resolves the
@@ -1409,7 +1450,7 @@ pub fn build(config: &Config) -> Vec<CheckDef> {
 /// `vibe-check tools`.
 #[must_use]
 pub fn every_variant() -> Vec<CheckDef> {
-    use crate::config::{GoConfig, JsConfig, PythonConfig, PythonManager, RustConfig};
+    use crate::config::{GoConfig, JsConfig, Msrv, PythonConfig, PythonManager, RustConfig};
     let rust = |fmt, test| RustConfig {
         fmt,
         clippy: true,
@@ -1418,7 +1459,7 @@ pub fn every_variant() -> Vec<CheckDef> {
         docs: true,
         deny: true,
         advisories: true,
-        msrv: true,
+        msrv: Msrv::Both,
         semver: true,
         powerset: true,
         coverage: Some(80),
@@ -1516,6 +1557,7 @@ pub fn known_check_ids() -> Vec<&'static str> {
         "rust.docs",
         "rust.fmt",
         "rust.msrv",
+        "rust.msrv-fresh",
         "rust.powerset",
         "rust.semver",
         "rust.test",
@@ -1533,7 +1575,7 @@ mod tests {
             r#"
 version = 1
 [rust]
-msrv = true
+msrv = "both"
 semver = true
 powerset = true
 coverage = 80
@@ -1768,6 +1810,53 @@ command = ["cargo", "run", "--", "schema"]
     }
 
     #[test]
+    fn msrv_modes_plan_the_locked_and_fresh_checks() {
+        let planned = |value: &str| -> Vec<String> {
+            build(&Config::parse(&format!("version = 1\n[rust]\nmsrv = {value}\n")).unwrap())
+                .into_iter()
+                .map(|d| d.check)
+                .filter(|c| c.starts_with("rust.msrv"))
+                .collect()
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(planned("false"), none);
+        assert_eq!(planned("true"), ["rust.msrv"]);
+        assert_eq!(planned("\"locked\""), ["rust.msrv"]);
+        assert_eq!(planned("\"fresh\""), ["rust.msrv-fresh"]);
+        assert_eq!(planned("\"both\""), ["rust.msrv", "rust.msrv-fresh"]);
+    }
+
+    #[test]
+    fn msrv_fresh_resolves_afresh_in_a_copy_and_is_never_cached() {
+        let defs = build(&Config::parse("version = 1\n[rust]\nmsrv = \"both\"\n").unwrap());
+        let locked = defs.iter().find(|d| d.check == "rust.msrv").unwrap();
+        let fresh = defs.iter().find(|d| d.check == "rust.msrv-fresh").unwrap();
+        assert!(!locked.isolated);
+        assert!(fresh.isolated);
+        assert_eq!(fresh.inputs, Inputs::Uncacheable);
+        let lines: Vec<String> = fresh.steps.iter().map(Step::display).collect();
+        assert_eq!(
+            lines,
+            [
+                "cargo generate-lockfile".to_owned(),
+                locked.steps[0].display()
+            ]
+        );
+        assert_eq!(
+            fresh.steps[0]
+                .env
+                .get("CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS")
+                .map(String::as_str),
+            Some("fallback")
+        );
+        assert_eq!(fresh.output, locked.output);
+        assert_eq!(fresh.exclusive, locked.exclusive);
+        // A check that runs in the tree is keyed exactly as before.
+        let json = serde_json::to_value(locked).unwrap();
+        assert!(json.get("isolated").is_none(), "{json}");
+    }
+
+    #[test]
     fn every_rust_check_covers_every_workspace_member() {
         let config = Config::parse(
             "version = 1\n[rust]\nmsrv = true\nsemver = true\npowerset = true\n\
@@ -1807,7 +1896,7 @@ command = ["cargo", "run", "--", "schema"]
     fn every_rust_check(test: &str) -> Vec<CheckDef> {
         build(
             &Config::parse(&format!(
-                "version = 1\n[rust]\ntest = \"{test}\"\nmsrv = true\nsemver = true\n\
+                "version = 1\n[rust]\ntest = \"{test}\"\nmsrv = \"both\"\nsemver = true\n\
                  powerset = true\ncoverage = 80\nunused-deps = true\n"
             ))
             .unwrap(),
@@ -1833,6 +1922,7 @@ command = ["cargo", "run", "--", "schema"]
                 "rust.deny",
                 "rust.advisories",
                 "rust.msrv",
+                "rust.msrv-fresh",
                 "rust.semver",
                 "rust.powerset",
                 "rust.coverage",
@@ -1843,6 +1933,12 @@ command = ["cargo", "run", "--", "schema"]
             for def in &defs {
                 // `cargo fmt` resolves nothing and takes no `--locked`.
                 if def.check == "rust.fmt" {
+                    continue;
+                }
+                // Rewriting the lockfile is the point of `rust.msrv-fresh`,
+                // in a copy of the tree (its own test).
+                if def.isolated {
+                    assert_eq!(def.check, "rust.msrv-fresh");
                     continue;
                 }
                 // `--fix` steps run before `steps`, so only a check step can

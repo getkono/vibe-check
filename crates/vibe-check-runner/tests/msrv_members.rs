@@ -1,6 +1,8 @@
 //! `rust.msrv` excludes the workspace members that declare no
 //! `rust-version`, and blocks where no member declares one or a member's
 //! manifest cannot be read, rather than passing a check that built nothing.
+//! `rust.msrv-fresh` resolves afresh and builds in a throwaway copy of the
+//! tree, leaving the committed `Cargo.lock` as it was.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -21,14 +23,29 @@ struct Fixture {
     repo: TestRepo,
     stubs: ToolStubs,
     state: tempfile::TempDir,
+    check: &'static str,
 }
 
 impl Fixture {
-    /// A workspace of `members`, each `(name, rust-version)`.
+    /// A workspace of `members`, each `(name, rust-version)`, checked by
+    /// `rust.msrv`.
     fn new(members: &[(&str, Option<&str>)]) -> Self {
+        Self::with("true", "rust.msrv", members)
+    }
+
+    /// A workspace of `members` under `msrv = MSRV`, checked by `check`.
+    /// The cargo stub's `generate-lockfile` logs the directory it ran in,
+    /// the resolver setting and the scope's `src/lib.rs` as it found them,
+    /// then rewrites `Cargo.lock` there, or fails where a `FAIL_RESOLVE`
+    /// file is in reach.
+    fn with(msrv: &str, check: &'static str, members: &[(&str, Option<&str>)]) -> Self {
         let mut repo = TestRepo::init();
-        repo.write("vibe-check.toml", "version = 1\n[rust]\nmsrv = true\n");
+        repo.write(
+            "vibe-check.toml",
+            format!("version = 1\n[rust]\nmsrv = {msrv}\n"),
+        );
         repo.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        repo.write("Cargo.lock", "# committed\nversion = 4\n");
         for (name, rust_version) in members {
             let floor =
                 rust_version.map_or_else(String::new, |v| format!("rust-version = \"{v}\"\n"));
@@ -44,10 +61,25 @@ impl Fixture {
         let stubs = ToolStubs::new();
         stubs.add(
             "cargo",
-            &format!("echo \"cargo $*\" >> {log}\n[ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\"\nexit 0"),
+            &format!(
+                "echo \"cargo $*\" >> {log}\n\
+                 [ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\"\n\
+                 if [ \"$1\" = generate-lockfile ]; then\n\
+                 echo \"resolved in $(pwd) with $CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS\" >> {log}\n\
+                 echo \"lib.rs: $(cat crates/core/src/lib.rs)\" >> {log}\n\
+                 [ -f FAIL_RESOLVE ] && exit 101\n\
+                 echo '# regenerated' > Cargo.lock\n\
+                 fi\n\
+                 exit 0"
+            ),
         );
         stubs.add("cargo-hack", "echo \"cargo-hack 0.0.0-stub\"\nexit 0");
-        Self { repo, stubs, state }
+        Self {
+            repo,
+            stubs,
+            state,
+            check,
+        }
     }
 
     fn log(&self) -> Vec<String> {
@@ -61,7 +93,7 @@ impl Fixture {
     fn run(&self) -> CheckResult {
         let prepared = prepare::prepare(&Request {
             root: self.repo.root().to_owned(),
-            select: vec!["rust.msrv".to_owned()],
+            select: vec![self.check.to_owned()],
             env: BTreeMap::new(),
             ..Request::default()
         })
@@ -143,4 +175,67 @@ fn an_unparsable_member_manifest_blocks_and_is_named() {
         result.summary
     );
     assert_eq!(f.hack_runs(), Vec::<String>::new());
+}
+
+/// The directory `generate-lockfile` ran in, and the resolver setting it
+/// saw, from the stub's log.
+fn resolved_in(f: &Fixture) -> (String, String) {
+    let line = f
+        .log()
+        .into_iter()
+        .find_map(|l| l.strip_prefix("resolved in ").map(str::to_owned))
+        .expect("generate-lockfile ran");
+    let (dir, resolver) = line.split_once(" with ").unwrap();
+    (dir.to_owned(), resolver.to_owned())
+}
+
+fn committed_lockfile(f: &Fixture) -> String {
+    std::fs::read_to_string(f.repo.root().join("Cargo.lock")).unwrap()
+}
+
+#[test]
+fn fresh_resolves_and_builds_in_a_copy_and_leaves_the_tree_alone() {
+    let f = Fixture::with(
+        "\"fresh\"",
+        "rust.msrv-fresh",
+        &[("core", Some("1.80")), ("xtask", None)],
+    );
+    // An uncommitted edit is part of the tree under test, so the copy has it.
+    f.repo
+        .write("crates/core/src/lib.rs", "pub fn edited() {}\n");
+    let result = f.run();
+    assert_eq!(result.outcome, Outcome::Pass, "{result:#?}");
+    assert_eq!(
+        f.hack_runs(),
+        [
+            "cargo hack check --rust-version --workspace --locked --exclude xtask \
+             --message-format=json --all-features"
+        ]
+    );
+    let (dir, resolver) = resolved_in(&f);
+    assert_eq!(resolver, "fallback");
+    assert_ne!(Utf8Path::new(&dir), f.repo.root());
+    assert!(!Utf8Path::new(&dir).exists(), "the copy {dir} is removed");
+    assert!(
+        f.log().iter().any(|l| l == "lib.rs: pub fn edited() {}"),
+        "{:#?}",
+        f.log()
+    );
+    assert_eq!(committed_lockfile(&f), "# committed\nversion = 4\n");
+}
+
+#[test]
+fn a_fresh_resolution_that_fails_blocks() {
+    let f = Fixture::with("\"both\"", "rust.msrv-fresh", &[("core", Some("1.80"))]);
+    // Untracked and not ignored: in the tree, so in the copy.
+    f.repo.write("FAIL_RESOLVE", "");
+    let result = f.run();
+    assert_eq!(result.outcome, Outcome::Fail, "{result:#?}");
+    assert!(
+        result.summary.contains("cargo generate-lockfile"),
+        "{}",
+        result.summary
+    );
+    assert_eq!(f.hack_runs(), Vec::<String>::new());
+    assert_eq!(committed_lockfile(&f), "# committed\nversion = 4\n");
 }

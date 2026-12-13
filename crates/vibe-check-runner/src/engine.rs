@@ -37,7 +37,10 @@
 //!    That includes a repository's own command (a freshness command) whose
 //!    program is not installed, or is a mise shim that could not start it:
 //!    a freshness failure means the command ran and the tree differs, or
-//!    the command itself failed.
+//!    the command itself failed. A check whose steps rewrite tracked files
+//!    on purpose (`rust.msrv-fresh`'s `cargo generate-lockfile`) runs them
+//!    in a throwaway copy of the tree instead, removed when it finishes; a
+//!    copy that cannot be made is an error.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -321,6 +324,62 @@ fn link_installed(head: &Utf8Path, base: &Utf8Path, scope: &Utf8Path) -> Result<
             "cannot link the head's {target} into the merge-base checkout: {e}"
         )),
     }
+}
+
+/// Copy `files` (paths relative to `root`, as the run lists the tree) from
+/// `root` into `dest`, for a check that runs in a throwaway copy
+/// ([`CheckDef::isolated`]). A file listed but gone from disk is left out,
+/// as it is from the tree; a symlink is copied as a link; a directory (a
+/// submodule checkout) is copied whole but for its `.git`. Anything that
+/// cannot be copied is an error: a partial copy is not the tree under test.
+///
+/// # Errors
+/// Where a file cannot be read or written.
+fn copy_tree(root: &Utf8Path, files: &[Utf8PathBuf], dest: &Utf8Path) -> Result<(), String> {
+    fn copy_one(from: &Utf8Path, to: &Utf8Path) -> std::io::Result<()> {
+        let meta = match from.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if meta.is_symlink() {
+            let target = from.read_link_utf8()?;
+            #[cfg(unix)]
+            return std::os::unix::fs::symlink(&target, to);
+            #[cfg(windows)]
+            return if from.is_dir() {
+                std::os::windows::fs::symlink_dir(&target, to)
+            } else {
+                std::os::windows::fs::symlink_file(&target, to)
+            };
+        }
+        if meta.is_dir() {
+            std::fs::create_dir_all(to)?;
+            let mut entries: Vec<Utf8PathBuf> = from
+                .read_dir_utf8()?
+                .map(|e| e.map(camino::Utf8DirEntry::into_path))
+                .collect::<std::io::Result<_>>()?;
+            entries.sort();
+            for entry in entries {
+                let Some(name) = entry.file_name() else {
+                    continue;
+                };
+                if name != ".git" {
+                    copy_one(&entry, &to.join(name))?;
+                }
+            }
+            return Ok(());
+        }
+        std::fs::copy(from, to).map(|_| ())
+    }
+    for file in files {
+        copy_one(&root.join(file), &dest.join(file))
+            .map_err(|e| format!("cannot copy {file} into a copy of the tree: {e}"))?;
+    }
+    Ok(())
 }
 
 /// The last lines of a process's output, stdout read as `format` would
@@ -858,6 +917,25 @@ impl Engine {
         }
     }
 
+    /// A throwaway copy of the tree under test, for an
+    /// [`CheckDef::isolated`] check: removed when the returned directory
+    /// drops. Canonical, for the reason [`Self::base_tree`] is.
+    async fn isolated_tree(&self) -> Result<(tempfile::TempDir, Utf8PathBuf), String> {
+        let dir = tempfile::tempdir().map_err(|e| format!("no temporary directory: {e}"))?;
+        let at = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| "temporary directory is not UTF-8".to_owned())?
+            .canonicalize_utf8()
+            .map_err(|e| format!("cannot resolve the temporary directory: {e}"))?
+            .join("tree");
+        let root = self.prepared.root.clone();
+        let files = self.prepared.tracked.clone();
+        let target = at.clone();
+        tokio::task::spawn_blocking(move || copy_tree(&root, &files, &target))
+            .await
+            .map_err(|e| e.to_string())??;
+        Ok((dir, at))
+    }
+
     /// A checkout of the merge base, made once per run.
     async fn base_tree(&self) -> Result<Utf8PathBuf, String> {
         self.base_tree
@@ -1105,9 +1183,15 @@ impl Engine {
                 return make(Outcome::Error, format!("--fix: {}", fixed.summary));
             }
         }
-        let ran = self
-            .run_steps(def, false, &self.prepared.root, &files)
-            .await;
+        let ran = if def.isolated {
+            match self.isolated_tree().await {
+                Ok((_dir, tree)) => self.run_steps(def, false, &tree, &files).await,
+                Err(e) => return make(Outcome::Error, e),
+            }
+        } else {
+            self.run_steps(def, false, &self.prepared.root, &files)
+                .await
+        };
         let mut result = make(ran.outcome, ran.summary.clone());
         result.findings = ran.findings.clone();
         result.log = ran.log.clone();
