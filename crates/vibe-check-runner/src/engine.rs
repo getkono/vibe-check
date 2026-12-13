@@ -39,7 +39,11 @@
 //!    package but not its version, and under one that adds the version the
 //!    entry reported, and only by a run that ran the entry. The first key
 //!    exists only for a check whose inputs are every tracked file, the
-//!    lockfile that pinned that version among them.
+//!    lockfile that pinned that version among them. A prerequisite (an
+//!    install) is served from the cache only when every check that requires
+//!    it is too, or is decided without running its steps: the result cache
+//!    is restored without `node_modules` or `.venv`, so a dependent that
+//!    runs needs its install to have run in this invocation.
 //! 8. Run `--fix` steps if asked, then the check's steps. A step that failed
 //!    because a tool could not be provisioned is an error, not a failure, and
 //!    so is a step whose tool says it ignored part of its configuration
@@ -644,6 +648,19 @@ fn unavailable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
     }
 }
 
+/// How far [`Engine::run_check`] goes, and whether the cache may serve it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pass {
+    /// As far as the cache, before its prerequisites have run: whether it
+    /// would be served from the cache or decided without running its steps.
+    Plan,
+    /// The whole check, served from the cache where it holds a pass.
+    Run,
+    /// The whole check, never served from the cache: a check that requires
+    /// it will run ([`Engine::reruns`]).
+    Rerun,
+}
+
 impl Engine {
     fn head_sha(&self) -> Option<&str> {
         self.prepared.head.as_ref().map(|h| h.sha.as_str())
@@ -1196,20 +1213,23 @@ impl Engine {
         result.apply_baseline(&fingerprint_counts(&base.findings), reason.as_deref());
     }
 
+    /// The check's result, run as `pass` says; `None` only for
+    /// [`Pass::Plan`], where the check would run its steps.
     async fn run_check(
         &self,
         planned: &PlannedCheck,
         prior: &BTreeMap<String, Outcome>,
-    ) -> CheckResult {
+        pass: Pass,
+    ) -> Option<CheckResult> {
         let def = &planned.def;
         let id = def.instance_id();
         let make = |outcome, summary: String| CheckResult::new(&id, &def.check, outcome, summary);
 
         if self.prepared.skip.iter().any(|s| def.selected_by(s)) {
-            return make(Outcome::Skipped, "skipped with --skip".to_owned());
+            return Some(make(Outcome::Skipped, "skipped with --skip".to_owned()));
         }
         if def.needs_base && (self.prepared.merge_base.is_none() || self.head_sha().is_none()) {
-            return if self.prepared.ci {
+            return Some(if self.prepared.ci {
                 make(
                     Outcome::Error,
                     "needs a merge base and none was resolved; fetch full history \
@@ -1221,41 +1241,42 @@ impl Engine {
                     Outcome::Skipped,
                     "needs a merge base; none was resolved locally (pass --base)".to_owned(),
                 )
-            };
+            });
         }
-        for required in &def.requires {
+        // A plan is made before the prerequisites run.
+        for required in def.requires.iter().filter(|_| pass != Pass::Plan) {
             match prior.get(required) {
                 Some(Outcome::Pass | Outcome::Cached | Outcome::Skipped) => {}
                 Some(other) => {
-                    return make(
+                    return Some(make(
                         Outcome::Error,
                         format!(
                             "prerequisite `{required}` did not pass ({})",
                             other.as_str()
                         ),
-                    );
+                    ));
                 }
                 None => {
-                    return make(
+                    return Some(make(
                         Outcome::Error,
                         format!("prerequisite `{required}` did not run"),
-                    );
+                    ));
                 }
             }
         }
         if def.ecosystem == Ecosystem::Rust
             && let Some(e) = self.toolchain_errors.get(&def.instance_id())
         {
-            return make(Outcome::Error, e.clone());
+            return Some(make(Outcome::Error, e.clone()));
         }
         // Before the cache: a project file need not be tracked, so removing
         // one can leave the cache key unchanged.
         if let Err(why) = project::find(def, &self.prepared.root) {
-            return make(Outcome::Error, why);
+            return Some(make(Outcome::Error, why));
         }
         let project = match self.project_tool(def) {
             Ok(project) => project,
-            Err(why) => return make(Outcome::Error, why),
+            Err(why) => return Some(make(Outcome::Error, why)),
         };
         // The cache key hashes the planned definition: the routed one names
         // the entry by its absolute path, which moves with the checkout. The
@@ -1280,7 +1301,7 @@ impl Engine {
         for tool in steps_tools {
             match self.tool_version(tool, &def.scope).await {
                 Ok(version) => versions.push((tool.to_owned(), version)),
-                Err(e) => return make(Outcome::Error, e),
+                Err(e) => return Some(make(Outcome::Error, e)),
             }
         }
         // From here on every result names the version each tool reported.
@@ -1291,7 +1312,11 @@ impl Engine {
         let inputs = self.input_files(def);
         let files = Self::operands(def, &inputs);
         if def.steps.iter().any(|s| s.args.contains(&Arg::Files)) && files.is_empty() {
-            return made(Outcome::Pass, "no matching files".to_owned(), &versions);
+            return Some(made(
+                Outcome::Pass,
+                "no matching files".to_owned(),
+                &versions,
+            ));
         }
 
         let hashed = (!self.options.fix).then(|| match def.inputs {
@@ -1317,8 +1342,9 @@ impl Engine {
                 },
             )
         };
-        let cached =
-            |key: &Option<String>| key.as_ref().is_some_and(|k| self.cache.get(k).is_some());
+        let cached = |key: &Option<String>| {
+            pass != Pass::Rerun && key.as_ref().is_some_and(|k| self.cache.get(k).is_some())
+        };
         // A routed check's pass is stored under two keys: this one, which a
         // run can compute before the install's entry exists, and the one
         // below, which adds the version the installed entry reported. Both
@@ -1332,7 +1358,11 @@ impl Engine {
             unresolved.push((project.package.clone(), "unresolved".to_owned()));
             let key = key_for(unresolved);
             // The cached pass names the version its run's entry reported.
-            if let Some(stored) = key.as_ref().and_then(|k| self.cache.get(k)) {
+            if let Some(stored) = key
+                .as_ref()
+                .filter(|_| pass != Pass::Rerun)
+                .and_then(|k| self.cache.get(k))
+            {
                 let mut shown = versions.clone();
                 shown.extend(
                     stored
@@ -1340,13 +1370,19 @@ impl Engine {
                         .get(&project.package)
                         .map(|v| (project.package.clone(), v.clone())),
                 );
-                return made(
+                return Some(made(
                     Outcome::Cached,
                     "inputs unchanged since a cached pass".to_owned(),
                     &shown,
-                );
+                ));
             }
             keys.extend(key);
+        }
+        // Its other key names the version of an entry only the install
+        // provides: a plan that cannot serve it from the cache by now
+        // runs it.
+        if pass == Pass::Plan && project.is_some() {
+            return None;
         }
 
         // Past the cache: the project's install is what provides its own
@@ -1355,12 +1391,12 @@ impl Engine {
             Some(project) => {
                 let bin = match self.project_bin(planned_def, project) {
                     Ok(bin) => bin,
-                    Err(why) => return made(Outcome::Error, why, &versions),
+                    Err(why) => return Some(made(Outcome::Error, why, &versions)),
                 };
                 let routed = route(planned_def, project, bin.as_str());
                 match self.project_version(&routed, project, &bin).await {
                     Ok(version) => versions.push((project.package.clone(), version)),
-                    Err(e) => return made(Outcome::Error, e, &versions),
+                    Err(e) => return Some(made(Outcome::Error, e, &versions)),
                 }
                 Some(routed)
             }
@@ -1372,23 +1408,26 @@ impl Engine {
 
         let key = key_for(versions.clone());
         if cached(&key) {
-            return make(
+            return Some(make(
                 Outcome::Cached,
                 "inputs unchanged since a cached pass".to_owned(),
-            );
+            ));
+        }
+        if pass == Pass::Plan {
+            return None;
         }
         keys.extend(key);
 
         if self.options.fix && !def.fix.is_empty() {
             let fixed = self.run_steps(def, true, &self.prepared.root, &files).await;
             if fixed.outcome == Outcome::Error {
-                return make(Outcome::Error, format!("--fix: {}", fixed.summary));
+                return Some(make(Outcome::Error, format!("--fix: {}", fixed.summary)));
             }
         }
         let ran = if def.isolated {
             match self.isolated_tree().await {
                 Ok((_dir, tree)) => self.run_steps(def, false, &tree, &files).await,
-                Err(e) => return make(Outcome::Error, e),
+                Err(e) => return Some(make(Outcome::Error, e)),
             }
         } else {
             self.run_steps(def, false, &self.prepared.root, &files)
@@ -1414,7 +1453,28 @@ impl Engine {
                 pending.push((key, result.clone()));
             }
         }
-        result
+        Some(result)
+    }
+
+    /// The prerequisites in `wave` that must run whatever the cache holds:
+    /// each that a planned check requires which will run its steps, and so
+    /// needs what the prerequisite leaves on disk (`node_modules`, `.venv`),
+    /// which a pass served from the cache does not. A check whose plan
+    /// panicked counts as one that runs.
+    async fn reruns(&self, wave: &[usize]) -> BTreeSet<usize> {
+        let planned = &self.prepared.planned;
+        let mut out = BTreeSet::new();
+        for &index in wave {
+            let id = planned[index].def.instance_id();
+            for dependent in planned.iter().filter(|p| p.def.requires.contains(&id)) {
+                let plan = caught(self.run_check(dependent, &BTreeMap::new(), Pass::Plan)).await;
+                if !matches!(plan, Ok(Some(_))) {
+                    out.insert(index);
+                    break;
+                }
+            }
+        }
+        out
     }
 
     async fn cleanup(&self) {
@@ -1694,7 +1754,13 @@ pub async fn run(
         }
         let mut set = tokio::task::JoinSet::new();
         let prior = Arc::new(outcomes.clone());
+        let reruns = engine.reruns(&wave).await;
         for index in wave {
+            let pass = if reruns.contains(&index) {
+                Pass::Rerun
+            } else {
+                Pass::Run
+            };
             let engine = Arc::clone(&engine);
             let semaphore = Arc::clone(&semaphore);
             let prior = Arc::clone(&prior);
@@ -1712,8 +1778,14 @@ pub async fn run(
                 };
                 let _permit = semaphore.acquire().await;
                 let started = Stopwatch::start();
-                let mut result = match caught(engine.run_check(planned, &prior)).await {
-                    Ok(result) => result,
+                let mut result = match caught(engine.run_check(planned, &prior, pass)).await {
+                    Ok(Some(result)) => result,
+                    Ok(None) => CheckResult::new(
+                        &id,
+                        &planned.def.check,
+                        Outcome::Error,
+                        "the check did not report a result",
+                    ),
                     Err(_) => CheckResult::new(
                         &id,
                         &planned.def.check,
