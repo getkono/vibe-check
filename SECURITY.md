@@ -5,10 +5,10 @@ be a flaw in every repository that uses it. Please report one privately.
 
 ## Reporting a vulnerability
 
-Use **Report a vulnerability** on the repository's
-[Security tab](https://github.com/getkono/vibe-check/security). If that form
-is not available, open an issue asking for a private contact, and leave the
-details out of it.
+Use GitHub's private vulnerability reporting: **Report a vulnerability** on
+the repository's [Security tab](https://github.com/getkono/vibe-check/security).
+If that button is missing, open an issue asking for a private contact, and
+leave the details out of it.
 
 Include the version (`vibe-check --version`), what an attacker controls (a
 pull request, a configuration file, a tool's output), and what they gain.
