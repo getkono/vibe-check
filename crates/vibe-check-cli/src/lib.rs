@@ -386,7 +386,9 @@ fn render_tools(format: ToolsFormat) -> Result<String, Failure> {
             out.push_str(
                 "Check tools are provisioned through mise at the version below, unless the \
                  repository's own `mise.toml` pins the same tool. Toolchains come from their \
-                 native installer, driven by the repository's pin files.\n\n",
+                 native installer, driven by the repository's pin files. Fallback toolchains \
+                 follow the repository's `mise.toml` pin where it has one, and are otherwise \
+                 provisioned through mise at the version below.\n\n",
             );
             out.push_str("| Tool | Kind | Source | Version | Used by |\n|---|---|---|---|---|\n");
             for (id, def) in map.iter() {
@@ -397,6 +399,14 @@ fn render_tools(format: ToolsFormat) -> Result<String, Failure> {
                         def.floats.as_ref().map_or_else(
                             || "repository pin".to_owned(),
                             |channel| format!("floats with {channel}"),
+                        ),
+                    ),
+                    ToolKind::Fallback => (
+                        "fallback toolchain",
+                        format!("`{}`", def.mise.clone().unwrap_or_default()),
+                        format!(
+                            "{}, unless the repository pins it",
+                            def.pin.clone().unwrap_or_default()
                         ),
                     ),
                     ToolKind::Check => (

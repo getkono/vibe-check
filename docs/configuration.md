@@ -124,7 +124,7 @@ workspace's `exclude`, or give each workspace its own `rust.scope`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. |
+| `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. The repository's `mise.toml` pin for bun or pnpm wins; without one, vibe-check provisions the version in [integrations](integrations.md) through mise. npm comes with node, which the repository provides. |
 | `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome. |
 | `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. |
 | `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |

@@ -18,6 +18,12 @@ pub const TOOLS_TOML: &str = include_str!("tools.toml");
 pub enum ToolKind {
     /// A language toolchain, run from `PATH` (or the repository's mise pin).
     Toolchain,
+    /// A toolchain that falls back to mise: the repository's own mise pin
+    /// wins, as for [`ToolKind::Toolchain`], and where it pins none, mise
+    /// provisions it at the pinned version, as for [`ToolKind::Check`]. Only
+    /// for a toolchain whose standalone release needs nothing else on `PATH`
+    /// (bun, pnpm; not npm, which comes with node).
+    Fallback,
     /// A check tool, provisioned through mise at the pinned version.
     Check,
 }
@@ -26,12 +32,12 @@ pub enum ToolKind {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolDef {
-    /// Toolchain or check tool.
+    /// Toolchain, fallback toolchain, or check tool.
     pub kind: ToolKind,
-    /// The mise backend, for check tools.
+    /// The mise backend, for check and fallback tools.
     #[serde(default)]
     pub mise: Option<String>,
-    /// The pinned version, for check tools.
+    /// The pinned version, for check and fallback tools.
     #[serde(default)]
     pub pin: Option<String>,
     /// For a toolchain that ignores the repository's pin files, the channel
@@ -90,8 +96,9 @@ pub enum Provision {
 /// Under mise, every command names the one tool it needs: `mise exec KEY --`
 /// where the repository pins the tool (KEY as its `mise.toml` writes it, so
 /// mise reads the version and options from there), `mise exec BACKEND@PIN --`
-/// for a check tool it does not pin, and the bare program, run from `PATH`,
-/// for a toolchain it does not pin or a program no tool-map entry provides.
+/// for a check or fallback tool it does not pin, and the bare program, run
+/// from `PATH`, for a toolchain it does not pin or a program no tool-map
+/// entry provides.
 /// Never a bare `mise exec --`: that installs every tool the repository's
 /// mise configuration pins, so one unrelated pin that does not resolve fails
 /// every check. Naming tools makes mise install those tools only; the
@@ -272,7 +279,9 @@ impl Provisioner {
         let (id, def) = tool.and_then(|t| self.map.get(t).map(|d| (t, d)))?;
         match (self.repo_key(id, def), def.kind, &def.mise, &def.pin) {
             (Some(key), ..) => Some(key.to_owned()),
-            (None, ToolKind::Check, Some(backend), Some(pin)) => Some(format!("{backend}@{pin}")),
+            (None, ToolKind::Check | ToolKind::Fallback, Some(backend), Some(pin)) => {
+                Some(format!("{backend}@{pin}"))
+            }
             _ => None,
         }
     }
@@ -379,6 +388,14 @@ impl Provisioner {
                 (Some(backend), Some(pin), ToolKind::Check) => format!(
                     "install it with `mise use {backend}@{pin}`, or run with mise on PATH so \
                      vibe-check can provision it ({})",
+                    def.url
+                ),
+                // Named by its registry name, so the pin `mise use` writes is
+                // the `[tools]` key the provisioner looks the tool up by.
+                (Some(_), Some(pin), ToolKind::Fallback) => format!(
+                    "pin it in the repository with `mise use {tool}@{pin}` (or the version \
+                     it needs), or run with mise on PATH so vibe-check can provision \
+                     {tool} {pin} ({})",
                     def.url
                 ),
                 _ => format!("install {} ({})", def.description, def.url),
@@ -714,7 +731,7 @@ mod tests {
     fn check_tools_are_pinned_and_toolchains_are_not() {
         for (id, def) in map().iter() {
             match def.kind {
-                ToolKind::Check => assert!(
+                ToolKind::Check | ToolKind::Fallback => assert!(
                     def.mise.is_some() && def.pin.is_some() && def.floats.is_none(),
                     "{id}"
                 ),
@@ -794,6 +811,61 @@ mod tests {
             ("make".to_owned(), Vec::new()),
             "a program no tool provides runs from PATH"
         );
+    }
+
+    #[test]
+    fn a_js_package_manager_the_repository_does_not_pin_is_provisioned() {
+        let map = map();
+        let fallbacks: Vec<&str> = map
+            .iter()
+            .filter(|(_, def)| def.kind == ToolKind::Fallback)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(fallbacks, ["bun", "pnpm"]);
+        let p = provisioner(Provision::Mise, BTreeMap::new());
+        for (tool, spec) in [
+            ("bun", "core:bun@1.4.5"),
+            ("pnpm", "aqua:pnpm/pnpm@12.29.0"),
+        ] {
+            assert_eq!(
+                p.command(Some(tool), tool, &["install".into()]),
+                (
+                    "mise".to_owned(),
+                    ["exec", spec, "--", tool, "install"]
+                        .map(str::to_owned)
+                        .to_vec()
+                ),
+                "{tool}"
+            );
+        }
+        assert_eq!(
+            p.command(Some("npm"), "npm", &[]),
+            ("npm".to_owned(), Vec::new()),
+            "npm comes with node, which vibe-check does not provision"
+        );
+    }
+
+    #[test]
+    fn a_js_package_manager_pin_in_the_repository_wins() {
+        let pins = pins_of("[tools]\nbun = \"1.2.0\"\n\"aqua:pnpm/pnpm\" = \"10\"\n").unwrap();
+        let p = provisioner(Provision::Mise, pins);
+        let (_, args) = p.command(Some("bun"), "bun", &["test".into()]);
+        assert_eq!(args, ["exec", "bun", "--", "bun", "test"]);
+        let (_, args) = p.command(Some("pnpm"), "pnpm", &[]);
+        assert_eq!(args, ["exec", "aqua:pnpm/pnpm", "--", "pnpm"]);
+    }
+
+    #[test]
+    fn a_missing_js_package_manager_names_the_pin_to_add() {
+        let p = provisioner(Provision::Path, BTreeMap::new());
+        assert_eq!(
+            p.command(Some("bun"), "bun", &[]),
+            ("bun".to_owned(), Vec::new())
+        );
+        let hint = p.install_hint("bun");
+        assert!(hint.contains("`mise use bun@1.4.5`"), "{hint}");
+        let hint = p.install_hint("pnpm");
+        assert!(hint.contains("`mise use pnpm@12.29.0`"), "{hint}");
     }
 
     #[test]

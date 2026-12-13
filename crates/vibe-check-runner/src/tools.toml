@@ -5,6 +5,11 @@
 # pin file (rustup + rust-toolchain.toml, uv + .python-version, node/bun/go via
 # the repository's mise.toml), and run from PATH.
 #
+# `kind = "fallback"` tools are toolchains a standalone, checksummed release
+# provides on its own (bun, pnpm). The repository's own mise.toml pin wins, as
+# for any toolchain; where it pins none, they are provisioned through mise at
+# the version here, so a scope that names one does not need it on PATH.
+#
 # `kind = "check"` tools are provisioned through mise at the version here,
 # unless the repository's own mise.toml pins the same tool, which wins.
 #
@@ -83,15 +88,23 @@ version     = ["cargo-shear", "--version"]
 description = "Rust unused dependency detection"
 url         = "https://github.com/Boshen/cargo-shear"
 
+# mise's core bun backend checks the download against the release's
+# SHASUMS256.txt.
 [bun]
-kind        = "toolchain"
+kind        = "fallback"
+mise        = "core:bun"
+pin         = "1.4.5"
 bin         = "bun"
 version     = ["bun", "--version"]
 description = "bun runtime and package manager"
 url         = "https://bun.sh"
 
+# The standalone pnpm release bundles its own Node.js; mise's aqua backend
+# verifies its GitHub artifact attestation.
 [pnpm]
-kind        = "toolchain"
+kind        = "fallback"
+mise        = "aqua:pnpm/pnpm"
+pin         = "12.29.0"
 bin         = "pnpm"
 version     = ["pnpm", "--version"]
 description = "pnpm package manager"
