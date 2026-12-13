@@ -171,6 +171,18 @@ fn an_unknown_config_key_is_a_usage_error() {
 }
 
 #[test]
+fn a_mise_tools_key_read_as_a_flag_is_a_usage_error_naming_it() {
+    let mut f = Fixture::new(TYPOS_ONLY);
+    f.repo
+        .write("mise.toml", "[tools]\n\"-Cclean/rust\" = \"1.90\"\n");
+    f.repo.commit("chore: mise");
+    let out = f.run(&["--no-cache"]);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("-Cclean/rust"), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("PASS"), "{}", stdout(&out));
+}
+
+#[test]
 fn a_live_waiver_waives_and_an_expired_one_blocks_again() {
     // Fixture commits are dated 2020-01-01 (UTC), whatever today is.
     let live = format!(
