@@ -36,6 +36,11 @@ pub enum Arg {
     Range,
     /// Every tracked file the check's inputs select, as separate arguments.
     Files,
+    /// `--exclude NAME` for each member of the scope's Cargo workspace that
+    /// declares no `rust-version`, read from the manifests at run time. The
+    /// runner fails the step when a manifest cannot be read, or when no
+    /// member declares one, since there would be nothing left to check.
+    ExcludeWithoutRustVersion,
 }
 
 impl fmt::Display for Arg {
@@ -46,6 +51,7 @@ impl fmt::Display for Arg {
             Self::Head => f.write_str("{head}"),
             Self::Range => f.write_str("{base}..{head}"),
             Self::Files => f.write_str("{files}"),
+            Self::ExcludeWithoutRustVersion => f.write_str("{exclude-without-rust-version}"),
         }
     }
 }
@@ -593,6 +599,13 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             // rewriting `Cargo.toml` for the length of the run, while
             // checks outside the cargo lock read that file. `features`
             // applies, so feature-gated code is built at the floor too.
+            //
+            // A member that declares no rust-version promises no floor, and
+            // cargo-hack refuses `--rust-version` on one, so the runner
+            // excludes those by name. Excluding rather than naming the
+            // members to build leaves membership to cargo: a member the
+            // runner's manifest reading missed is still checked, and fails
+            // loudly if it has no rust-version, instead of going unchecked.
             let def = b.add(
                 "rust.msrv",
                 "build the library and binaries at the declared rust-version",
@@ -600,14 +613,10 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     Step::new(
                         "cargo-hack",
                         "cargo",
-                        &[
-                            "hack",
-                            "check",
-                            "--rust-version",
-                            "--workspace",
-                            "--message-format=json",
-                        ],
+                        &["hack", "check", "--rust-version", "--workspace"],
                     )
+                    .arg(Arg::ExcludeWithoutRustVersion)
+                    .lits(&["--message-format=json"])
                     .lits(features),
                 ],
                 all_files(),
@@ -1342,11 +1351,13 @@ command = ["cargo", "run", "--", "schema"]
     fn msrv_builds_libraries_and_binaries_with_the_configured_features() {
         assert_eq!(
             msrv(Features::All),
-            "cargo hack check --rust-version --workspace --message-format=json --all-features"
+            "cargo hack check --rust-version --workspace {exclude-without-rust-version} \
+             --message-format=json --all-features"
         );
         assert_eq!(
             msrv(Features::Default),
-            "cargo hack check --rust-version --workspace --message-format=json"
+            "cargo hack check --rust-version --workspace {exclude-without-rust-version} \
+             --message-format=json"
         );
     }
 

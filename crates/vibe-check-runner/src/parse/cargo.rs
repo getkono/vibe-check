@@ -1,5 +1,7 @@
 //! Parsers for cargo and the Rust tools that run under it.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 use vibe_check_core::result::Finding;
 
@@ -119,15 +121,104 @@ fn doctest(name: &str) -> Option<(&str, &str, u32)> {
     Some((path, item, line))
 }
 
+/// libtest's captured output for each failed test: the lines under its
+/// `---- name stdout ----` header, up to the next header, the `failures:`
+/// list that follows the last one, or the `test result:` line. A name
+/// captured twice (two test binaries) keeps its first block.
+fn libtest_outputs(lines: &[&str]) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    let mut current: Option<(&str, Vec<String>)> = None;
+    for line in lines {
+        let header = line
+            .strip_prefix("---- ")
+            .and_then(|l| l.strip_suffix(" stdout ----"));
+        if header.is_some() || *line == "failures:" || line.starts_with("test result: ") {
+            if let Some((name, block)) = current.take() {
+                out.entry(name.to_owned()).or_insert(block);
+            }
+            current = header.map(|name| (name, Vec::new()));
+        } else if let Some((_, block)) = &mut current {
+            block.push((*line).to_owned());
+        }
+    }
+    if let Some((name, block)) = current {
+        out.entry(name.to_owned()).or_insert(block);
+    }
+    out
+}
+
+/// The output nextest echoes under a failed test's status line: `  stdout ───`
+/// and `  stderr ───` sections whose lines are indented by four, ending at
+/// the first line that is neither blank nor so indented. Stderr, where the
+/// panic is, when it holds anything; stdout otherwise.
+fn nextest_output(after: &[&str]) -> Vec<String> {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut in_stderr = None;
+    for line in after {
+        match line.strip_prefix("  ").filter(|l| !l.starts_with(' ')) {
+            Some(header) if header.starts_with("stdout ─") => {
+                in_stderr = Some(false);
+                continue;
+            }
+            Some(header) if header.starts_with("stderr ─") => {
+                in_stderr = Some(true);
+                continue;
+            }
+            _ => {}
+        }
+        let Some(in_stderr) = in_stderr else {
+            break;
+        };
+        let content = if line.trim().is_empty() {
+            ""
+        } else if let Some(content) = line.strip_prefix("    ") {
+            content
+        } else {
+            break;
+        };
+        if in_stderr {
+            stderr.push(content.to_owned());
+        } else {
+            stdout.push(content.to_owned());
+        }
+    }
+    if stderr.iter().any(|l| !l.is_empty()) {
+        stderr
+    } else {
+        stdout
+    }
+}
+
+/// Why a test failed, from its captured output: from the first panic on,
+/// which carries the message and its location, or the whole output when
+/// nothing panicked (a test returning `Err`). libtest's hint to set
+/// `RUST_BACKTRACE` is dropped. [`Finding::with_detail`] bounds it.
+fn failure_cause(output: &[String]) -> Option<String> {
+    let start = output
+        .iter()
+        .position(|l| l.contains(" panicked at "))
+        .unwrap_or(0);
+    let cause: Vec<&str> = output[start..]
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !l.starts_with("note: run with `RUST_BACKTRACE="))
+        .collect();
+    Some(cause.join("\n")).filter(|c| !c.trim().is_empty())
+}
+
 /// Failed tests in cargo-nextest's or libtest's human output.
 ///
 /// One finding per failed test, with the test's id as its identity: nextest's
 /// `binary-id test::path`, or libtest's `test::path`. A doctest becomes a
-/// finding on its file and line.
+/// finding on its file and line. Each carries the cause of its failure as its
+/// detail, from the output nextest echoes under its status line or the block
+/// libtest prints for it, which stays out of the fingerprint.
 pub(crate) fn failed_tests(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Finding> {
     let text = strip_ansi(&format!("{stdout}\n{stderr}"));
+    let lines: Vec<&str> = text.lines().collect();
+    let captured = libtest_outputs(&lines);
     let mut sink = Sink::dedup();
-    for line in text.lines() {
+    for (at, line) in lines.iter().enumerate() {
         let finding = if let Some((status, id)) = nextest_line(line) {
             ctx.finding(
                 None,
@@ -135,8 +226,9 @@ pub(crate) fn failed_tests(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Fin
                 Some(status.to_ascii_lowercase()),
                 format!("`{id}` failed"),
             )
+            .with_detail(failure_cause(&nextest_output(&lines[at + 1..])).as_deref())
         } else if let Some(name) = libtest_line(line) {
-            match doctest(name) {
+            let finding = match doctest(name) {
                 Some((path, item, line)) => ctx.finding(
                     Some(path),
                     Some(line),
@@ -144,7 +236,8 @@ pub(crate) fn failed_tests(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Fin
                     format!("doctest `{item}` failed"),
                 ),
                 None => ctx.finding(None, None, None, format!("`{name}` failed")),
-            }
+            };
+            finding.with_detail(captured.get(name).and_then(|o| failure_cause(o)).as_deref())
         } else {
             continue;
         };
@@ -271,6 +364,47 @@ mod tests {
              FAIL [   0.007s] demo tests::fails\n",
         );
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn each_libtest_failure_carries_its_own_block() {
+        let stdout = "test a ... FAILED\ntest b ... FAILED\ntest c ... FAILED\n\nfailures:\n\n\
+                      ---- a stdout ----\nprinted first\n\
+                      thread 'a' (7) panicked at src/a.rs:1:2:\nboom\n\
+                      note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\
+                      ---- b stdout ----\nError: \"no home\"\n\n\
+                      failures:\n    a\n    b\n    c\n\ntest result: FAILED. 0 passed; 3 failed\n";
+        let found = failed_tests(&ctx(), stdout, "");
+        let details: Vec<Option<&str>> = found.iter().map(|f| f.detail.as_deref()).collect();
+        assert_eq!(
+            details,
+            [
+                Some("thread 'a' (7) panicked at src/a.rs:1:2:\nboom"),
+                Some("Error: \"no home\""),
+                None,
+            ]
+        );
+        let bare = failed_tests(&ctx(), "test a ... FAILED\n", "");
+        assert_eq!(found[0].fingerprint, bare[0].fingerprint);
+    }
+
+    #[test]
+    fn a_nextest_failure_carries_stderr_or_else_stdout() {
+        let stderr = "        FAIL [   0.007s] demo a\n  stdout ───\n    hello\n\n  stderr ───\n\n    \
+                      thread 'a' panicked at src/a.rs:1:2:\n    boom\n\
+                      \x20 Cancelling due to test failure\n        \
+                      FAIL [   0.007s] demo b\n  stdout ───\n    only stdout\n\
+                      error: test run failed\n        \
+                      FAIL [   0.007s] demo a\n";
+        let found = failed_tests(&ctx(), "", stderr);
+        let details: Vec<Option<&str>> = found.iter().map(|f| f.detail.as_deref()).collect();
+        assert_eq!(
+            details,
+            [
+                Some("thread 'a' panicked at src/a.rs:1:2:\nboom"),
+                Some("only stdout"),
+            ]
+        );
     }
 
     #[test]

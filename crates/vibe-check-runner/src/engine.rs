@@ -46,6 +46,7 @@ use vibe_check_core::ecosystem::Ecosystem;
 use vibe_check_core::plan::PlannedCheck;
 use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
 
+use crate::cargo_workspace;
 use crate::clock::Stopwatch;
 use crate::exec::{Exec, ExecError, ProcessOutput, keyed_env};
 use crate::git;
@@ -271,10 +272,13 @@ impl Engine {
         }
     }
 
+    /// A step's arguments, with `tree` the checkout it runs in (the
+    /// worktree root, or the merge-base checkout).
     fn expand(
         &self,
         def: &CheckDef,
         step: &Step,
+        tree: &Utf8Path,
         base: Option<&str>,
         files: &[Utf8PathBuf],
     ) -> Result<Vec<String>, String> {
@@ -298,6 +302,9 @@ impl Engine {
                             .map_or_else(|_| f.to_string(), ToString::to_string)
                     }
                 })),
+                Arg::ExcludeWithoutRustVersion => args.extend(
+                    cargo_workspace::exclude_without_rust_version(&tree.join(&def.scope))?,
+                ),
             }
         }
         Ok(args)
@@ -314,7 +321,7 @@ impl Engine {
         let base = self.prepared.merge_base.as_deref();
         let mut last: Option<ProcessOutput> = None;
         for (index, step) in steps.iter().enumerate() {
-            let args = match self.expand(def, step, base, files) {
+            let args = match self.expand(def, step, tree, base, files) {
                 Ok(args) => args,
                 Err(e) => {
                     return StepsOutcome::error(
