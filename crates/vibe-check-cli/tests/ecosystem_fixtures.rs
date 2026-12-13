@@ -82,12 +82,17 @@ for f in $found; do
 done
 exit 1"#;
 
-/// uv: syncs nothing, type-checks clean, and as `uv run pytest` fails every
-/// test file containing `assert False`.
+/// uv: `uv sync` makes an empty `.venv`, appending the directory it ran in
+/// to `syncs.log` beside the stub, and `uv run` errors without one. It
+/// type-checks clean, and as `uv run pytest` fails every test file
+/// containing `assert False`.
 const UV: &str = r#"case "$1" in
   --version) echo "uv 0.0.0-stub" ;;
-  sync) exit 0 ;;
+  sync)
+    pwd >> "$(dirname "$0")/syncs.log"
+    mkdir -p .venv ;;
   run)
+    [ -d .venv ] || { echo "error: no .venv: uv sync did not run" >&2; exit 2; }
     [ "$2" = "pytest" ] || exit 0
     found=$(grep -rl 'assert False' tests | sort)
     [ -z "$found" ] && { echo "1 passed"; exit 0; }
@@ -712,6 +717,83 @@ fn a_fresh_checkout_serves_project_tools_from_the_cache_and_installs_once_the_tr
     assert_eq!(tsc["tools"]["typescript"], "Version 5.9.3", "{tsc}");
     let biome = result(&third, "js.biome");
     assert_eq!(biome["tools"]["@biomejs/biome"], PROJECT_BIOME, "{biome}");
+}
+
+/// Lines in the log `name` a stub appends to, beside it.
+fn log_lines(f: &Fixture, name: &str) -> usize {
+    std::fs::read_to_string(f.stubs.dir().join(name))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn a_fresh_checkout_runs_the_install_when_a_check_that_requires_it_misses_the_cache() {
+    let mut f = Fixture::new("js");
+    let index = std::fs::read_to_string(f.repo.root().join("src/index.ts")).unwrap();
+    f.repo
+        .write("src/index.ts", format!("{index}const x: number = \"s\";\n"));
+    f.repo.commit("feat: a type error");
+    let (code, first) = f.run(&[]);
+    assert_eq!(code, 1, "{first}");
+    assert_eq!(result(&first, "js.install")["outcome"], "pass");
+    assert_eq!(result(&first, "js.typecheck")["outcome"], "fail");
+    assert_eq!(log_lines(&f, "installs.log"), 1);
+
+    // A re-run in a fresh checkout with the result cache restored: the
+    // install's pass is cached, the failed type check's is not, so the
+    // install runs again and the type check reads what it installed.
+    std::fs::remove_dir_all(f.repo.root().join("node_modules")).unwrap();
+    let (code, second) = f.run(&[]);
+    assert_eq!(code, 1, "{second}");
+    assert_eq!(result(&second, "js.install")["outcome"], "pass", "{second}");
+    assert_eq!(log_lines(&f, "installs.log"), 2);
+    let tsc = result(&second, "js.typecheck");
+    assert_eq!(tsc["outcome"], "fail", "{tsc}");
+    assert_eq!(
+        findings(tsc),
+        [("src/index.ts".to_owned(), "TS2322".to_owned(), false)]
+    );
+    // The test script passed the first time, so it is still served cached.
+    assert_eq!(result(&second, "js.test")["outcome"], "cached");
+}
+
+#[test]
+fn a_fresh_checkout_runs_the_sync_when_a_check_that_requires_it_misses_the_cache() {
+    let mut f = Fixture::new("python");
+    f.repo.write(
+        "tests/test_broken.py",
+        "def test_broken() -> None:\n    assert False\n",
+    );
+    f.repo.commit("test: a failing test");
+    let (code, first) = f.run(&[]);
+    assert_eq!(code, 1, "{first}");
+    assert_eq!(result(&first, "python.sync")["outcome"], "pass");
+    assert_eq!(result(&first, "python.test")["outcome"], "fail");
+    assert_eq!(log_lines(&f, "syncs.log"), 1);
+
+    // As above, with no `.venv`: the sync runs again, so pytest runs in
+    // the environment it made.
+    std::fs::remove_dir_all(f.repo.root().join(".venv")).unwrap();
+    let (code, second) = f.run(&[]);
+    assert_eq!(code, 1, "{second}");
+    assert_eq!(
+        result(&second, "python.sync")["outcome"],
+        "pass",
+        "{second}"
+    );
+    assert_eq!(log_lines(&f, "syncs.log"), 2);
+    let test = result(&second, "python.test");
+    assert_eq!(test["outcome"], "fail", "{test}");
+    assert_eq!(
+        findings(test),
+        [(
+            "tests/test_broken.py".to_owned(),
+            "failed".to_owned(),
+            false
+        )]
+    );
+    assert_eq!(result(&second, "python.typecheck")["outcome"], "cached");
 }
 
 /// `src/index.ts` with a `debugger` statement biome reports.

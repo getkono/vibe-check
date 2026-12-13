@@ -70,7 +70,10 @@ The action:
 ### How the action caches
 
 The **result cache** is keyed on the head commit and saved after every run
-that reached the binary.
+that reached the binary. It holds results, not what an install leaves on
+disk, so an install (`js.install`, `python.sync`) is served from it only when
+every check that requires it is too; when any of them runs, the install runs
+first in the same invocation.
 
 The **dependency cache** (the build and tool directories `ci cache-spec`
 names) is saved under a key of the form
