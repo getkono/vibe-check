@@ -109,7 +109,7 @@ mod tests {
 
     fn detected(files: &[&str]) -> Detected {
         let paths: Vec<Utf8PathBuf> = files.iter().map(Utf8PathBuf::from).collect();
-        detect(paths.iter().map(Utf8PathBuf::as_path), &[])
+        detect(paths.iter().map(Utf8PathBuf::as_path), &[], &[])
     }
 
     #[test]

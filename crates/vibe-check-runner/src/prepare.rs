@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_core::config::{self, Config};
-use vibe_check_core::ecosystem::{Detected, detect};
+use vibe_check_core::ecosystem::{Detected, Ecosystem, detect};
 use vibe_check_core::plan::{self, PlanRequest, PlannedCheck};
 use vibe_check_core::result::Weakening;
 use vibe_check_core::waiver::{DecisionTime, Waivers, parse_trailers};
@@ -129,6 +129,7 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     let detected = detect(
         tracked.iter().map(Utf8PathBuf::as_path),
         &config.ignore_paths,
+        config.scopes(Ecosystem::Go).unwrap_or_default(),
     );
     let mut notices = Vec::new();
 
