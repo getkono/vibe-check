@@ -64,13 +64,22 @@ These need repository or organisation admin rights and are not automated.
    request triggers CI.
    Releases work without it.
 
-## If master becomes protected
+4. **Protect `master`.** A ruleset on the default branch that requires one
+   status check, **`Required checks`** from GitHub Actions, and merges through
+   a merge queue. That job in `ci.yml` passes only when every other job did,
+   including `vibe-check`, which builds the tool from the commit under test and
+   runs it on this repository. Require that one check, not each job, so a
+   renamed or added job cannot drop out of the requirement.
+
+## Master's protection
 
 Nothing in the release chain pushes to `master`; it writes tags and releases
-only. A ruleset or merge queue on `master` does not affect it, but a ruleset
+only. The ruleset and merge queue on `master` do not affect it, but a ruleset
 that restricts tags would.
 
-Use a merge queue rather than "require branches to be up to date": the queue
-re-checks against current `master` without making anyone wait. `ci.yml`
-already runs on `merge_group`, which must exist before the queue is enabled,
-or queued pull requests never get their required check.
+The merge queue, rather than "require branches to be up to date", is what keeps
+two green pull requests from merging into a red `master`: the queue re-runs
+`ci.yml` on each pull request merged onto the current `master` and the entries
+ahead of it, without making anyone wait. `ci.yml` runs on `merge_group` for
+that reason; without the trigger, queued pull requests never get their
+required check.

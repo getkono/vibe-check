@@ -1,6 +1,6 @@
 [package]
-name        = "vibe-check-cli"
-description = "An opinionated polyglot check runner: detects ecosystems, runs the best tool for each check with correct caching, and reports one result."
+name                   = "vibe-check-cli"
+description            = "An opinionated polyglot check runner: detects ecosystems, runs the best tool for each check with correct caching, and reports one result."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -32,7 +32,7 @@ categories.workspace   = true
 # specified when packaging; dependency `vibe-check-core` does not specify a
 # version" (it named `vibe-check-diff` before the runner rewrite). That is why `publish = true`
 # carries no live publishing hazard.
-publish     = true
+publish = true
 
 # The library target keeps its own name so that renaming the package (#98) did
 # not ripple into `use vibe_check::…` at two call sites. Three names,

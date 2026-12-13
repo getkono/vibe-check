@@ -55,7 +55,9 @@ done
 
 # 4. The tag namespace dist/install.sh builds its download URL from, and the
 #    draft release the release chain attaches assets to before publishing.
-grep -qxF 'git_tag_name       = "v{{ version }}"' release-plz.toml ||
+#    Any spacing around `=`: taplo aligns entries (.taplo.toml), so the padding
+#    moves whenever a neighbouring key does.
+grep -qxE 'git_tag_name[[:space:]]*=[[:space:]]*"v\{\{ version \}\}"' release-plz.toml ||
   fail "release-plz.toml's git_tag_name is not \"v{{ version }}\", which dist/install.sh downloads from."
 grep -qE '^git_release_draft[[:space:]]*=[[:space:]]*true' release-plz.toml ||
   fail "release-plz.toml does not create draft releases; an immutable published release cannot take the binaries."

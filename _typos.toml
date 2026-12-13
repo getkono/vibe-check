@@ -1,0 +1,15 @@
+# typos, which `repo.typos` runs.
+[files]
+# Test input that misspells on purpose: the fixture trees, and the test that
+# writes `teh` into a scratch repository for a stand-in typos to find.
+extend-exclude = [
+  "crates/vibe-check-runner/tests/fixtures/",
+  "crates/vibe-check-testkit/fixtures/",
+  "crates/vibe-check-cli/tests/fixture_repos.rs",
+]
+
+[default.extend-words]
+# A crate name (deny.toml bans it).
+ratatui = "ratatui"
+# `Step::lits`, literal arguments (crates/vibe-check-core/src/catalogue.rs).
+lits = "lits"
