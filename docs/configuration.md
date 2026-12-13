@@ -273,7 +273,7 @@ ruff. `python.typecheck` and `python.test` already run through `uv run`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `repo.commits` | `"conventional"`, `"none"` | `"conventional"` | `repo.commits`: every commit in the pull request follows Conventional Commits (convco). A commit `git revert` made is exempt (`--ignore-reverts`). |
+| `repo.commits` | `"conventional"`, `"none"` | `"conventional"` | `repo.commits`: every commit in the pull request follows Conventional Commits (convco). A commit whose whole message is git's revert template is exempt: the subject `Revert "<subject>"`, a blank line, and `This reverts commit <full hash>.`, with nothing else (convco `--ignore-message-pattern`). The message alone decides, so a hand-written commit in that exact form is exempt too; each exempt commit is listed under Notices. A revert with an edited message, a sign-off, or a merge parent is checked. |
 | `repo.actions` | list of `"actionlint"`, `"zizmor"` | `["actionlint", "zizmor"]` | `repo.actionlint` and `repo.zizmor` on GitHub Actions workflows. |
 | `repo.shell` | list of `"shellcheck"`, `"shfmt"` | `["shellcheck"]` | `repo.shellcheck` and `repo.shfmt` on shell scripts. |
 | `repo.toml` | `"taplo"`, `"none"` | `"taplo"` | `repo.taplo`: TOML formatting. |

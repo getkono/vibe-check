@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use vibe_check_core::catalogue;
 use vibe_check_core::config::{self, Config};
 use vibe_check_core::ecosystem::{Detected, detect};
 use vibe_check_core::plan::{self, PlanRequest, PlannedCheck};
@@ -230,6 +231,28 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     notices.extend(waivers.notices.iter().cloned());
     for skip in &request.skip {
         notices.push(format!("`{skip}` skipped with --skip (local runs only)"));
+    }
+    // convco skips these without a word, so each is listed like a waiver.
+    if let (Some(mb), Some(h)) = (&merge_base, &head)
+        && defs.iter().any(|d| d.check == "repo.commits")
+    {
+        match git::commit_messages(&root, mb, &h.sha) {
+            Ok(commits) => notices.extend(
+                commits
+                    .iter()
+                    .filter(|(_, message)| catalogue::is_git_revert(message))
+                    .map(|(sha, message)| {
+                        format!(
+                            "`repo.commits` exempts {sha} `{}`: its message is git's revert \
+                             template",
+                            message.lines().next().unwrap_or_default()
+                        )
+                    }),
+            ),
+            Err(e) => notices.push(format!(
+                "could not list the revert commits `repo.commits` exempts: {e}"
+            )),
+        }
     }
 
     Ok(Prepared {

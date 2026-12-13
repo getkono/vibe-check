@@ -292,6 +292,39 @@ fn run_git(root: &Utf8Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     Ok(out.stdout)
 }
 
+/// Each commit in `base..head`, newest first, as its full hash and raw
+/// message. A message that is not UTF-8 is read lossily.
+///
+/// # Errors
+/// [`GitError`] when git fails.
+pub fn commit_messages(
+    root: &Utf8Path,
+    base: &str,
+    head: &str,
+) -> Result<Vec<(String, String)>, GitError> {
+    let range = format!("{base}..{head}");
+    let out = run_git(
+        root,
+        &[
+            "log",
+            "--no-show-signature",
+            "-z",
+            "--format=%H%n%B",
+            &range,
+            "--",
+        ],
+    )?;
+    Ok(out
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|raw| {
+            let text = String::from_utf8_lossy(raw);
+            let (sha, message) = text.split_once('\n')?;
+            Some((sha.to_owned(), message.to_owned()))
+        })
+        .collect())
+}
+
 /// Tracked files plus untracked files that are not ignored, sorted.
 ///
 /// # Errors

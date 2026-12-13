@@ -1013,10 +1013,38 @@ fn the_commit_range_reaches_the_tool() {
     let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
     assert_eq!(code(&out), 1);
     assert!(
-        stdout(&out).contains(&format!("check --ignore-reverts {base}..{head}")),
+        stdout(&out).contains(&format!(
+            "check --ignore-message-pattern {} {base}..{head}",
+            vibe_check_core::catalogue::GIT_REVERT_PATTERN
+        )),
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+fn each_revert_commit_exempt_from_conventional_commits_is_listed() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let mut f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "x\n");
+    let added = f.repo.commit("feat: add c");
+    f.repo.git(&["revert", "--no-edit", &added]);
+    let reverted = f.repo.rev_parse("HEAD");
+    f.repo.write("d.txt", "x\n");
+    let hand = f.repo.commit("Revert \"feat: add c\"\n\nanything else");
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "`repo.commits` exempts {reverted} `Revert \"feat: add c\"`"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains(&format!("exempts {hand}")), "{text}");
+    assert!(!text.contains(&format!("exempts {added}")), "{text}");
 }
 
 #[test]
