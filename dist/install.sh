@@ -1,60 +1,55 @@
 #!/usr/bin/env bash
-# Resolve, download, and verify the pinned binary.
+# Install the vibe-check release this ref of the action names, and verify it
+# twice: against the SHA256SUMS of the immutable release, and against the
+# build-provenance attestation the release workflow signed.
 set -euo pipefail
 
-# GITHUB_ACTION_PATH is a Windows path on windows-latest. Git Bash tolerates it
-# as an argument but not in every construction, so normalize it once.
+# The only repository and workflow whose binaries this action will run.
+REPO="getkono/vibe-check"
+SIGNER="${REPO}/.github/workflows/release-binaries.yml"
+
+# GITHUB_ACTION_PATH and RUNNER_TEMP are Windows paths on windows-latest. Git
+# Bash tolerates them as arguments but not in every construction (GNU tar reads
+# `D:\...` as a remote host), so normalize them once.
 ACTION_PATH="$(cygpath -u "$GITHUB_ACTION_PATH" 2>/dev/null || printf '%s' "$GITHUB_ACTION_PATH")"
+TEMP_DIR="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")"
 
 summary() { printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; }
+out() { printf '%s\n' "$*" >> "$GITHUB_OUTPUT"; }
 
-# --- the air-gapped path ----------------------------------------------------
-# Environment, not an input, so it does not touch the frozen surface. The digest
-# is deliberately NOT consulted: the operator supplied the bytes and owns their
-# provenance. The summary says so, rather than implying a check that did not run.
+# --- a caller-supplied binary -----------------------------------------------
+# Environment, not an input. Nothing is verified: whoever supplied the bytes owns
+# their provenance, and the summary says so rather than implying a check.
 if [ -n "${VIBE_CHECK_BINARY:-}" ]; then
   if [ ! -x "$VIBE_CHECK_BINARY" ]; then
     echo "::error::VIBE_CHECK_BINARY=${VIBE_CHECK_BINARY} is not an executable file"
     exit 1
   fi
-  echo "path=${VIBE_CHECK_BINARY}" >> "$GITHUB_OUTPUT"
-  # Machine-readable, next to the prose that says the same thing. A caller whose
-  # claim is "a digest-verified binary ran" cannot check that claim against a
-  # summary line, and this path reaches a passing job having verified nothing
-  # about the chain.
-  echo "digest-verified=false" >> "$GITHUB_OUTPUT"
+  out "path=${VIBE_CHECK_BINARY}"
+  out "version=$("$VIBE_CHECK_BINARY" --version | awk '{print $2}')"
   summary "### vibe-check"
   summary ""
-  summary "Binary supplied by \`VIBE_CHECK_BINARY\` (\`${VIBE_CHECK_BINARY}\`)."
-  summary "The committed digest was **not** consulted."
+  summary "Binary supplied by \`VIBE_CHECK_BINARY\` (\`${VIBE_CHECK_BINARY}\`); not downloaded and **not verified**."
   exit 0
 fi
 
-# --- what this ref of the action is pinned to -------------------------------
-# Read from the ACTION's own tree at the ref the caller used, which is the whole
-# point: a digest fetched from the same release as the binary moves with the
-# asset and verifies transport and nothing else.
-lock="${ACTION_PATH}/dist/RELEASE"
-sums="${ACTION_PATH}/dist/SHA256SUMS"
-if [ ! -f "$lock" ] || [ ! -f "$sums" ]; then
-  echo "::error::the ref '${ACTION_REF:-?}' of ${ACTION_REPO:-getkono/vibe-check} carries no pinned release."
-  cat >&2 <<'EOF'
-dist/RELEASE and dist/SHA256SUMS are written by the release workflow onto the
-commit that the action tags point at. A branch ref (@master), or a source
-release tag (@binaries-v0.1.0), will not have them.
-
-Use an action tag:  uses: getkono/vibe-check@v0.1.0
-EOF
+# --- which release this ref names -------------------------------------------
+# The version in the action's own tree. Every release tag `vX.Y.Z` is cut at a
+# commit whose `[workspace.package] version` is X.Y.Z (the release workflow
+# asserts it), so a tag, the moving `v0`, and a commit SHA of either all name
+# the same release without the tree having to carry anything about binaries
+# built after it.
+version="$(awk '
+  /^\[workspace\.package\]/ { p = 1; next }
+  /^\[/                       { p = 0 }
+  p && /^version[[:space:]]*=/ { split($0, q, "\""); print q[2]; exit }
+' "${ACTION_PATH}/Cargo.toml")"
+if ! grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' <<<"$version"; then
+  echo "::error::could not read [workspace.package] version from the action's Cargo.toml (got '${version}')"
   exit 1
 fi
-tag="$(awk '$1=="tag"{print $2}' "$lock")"
-version="$(awk '$1=="version"{print $2}' "$lock")"
-if [ -z "$tag" ] || [ -z "$version" ]; then
-  echo "::error::dist/RELEASE is malformed"
-  exit 1
-fi
+tag="v${version}"
 
-# --- which archive this runner needs ----------------------------------------
 case "${RUNNER_OS}/${RUNNER_ARCH}" in
   Linux/X64) target=x86_64-unknown-linux-musl ;;
   Linux/ARM64) target=aarch64-unknown-linux-musl ;;
@@ -62,87 +57,100 @@ case "${RUNNER_OS}/${RUNNER_ARCH}" in
   macOS/ARM64) target=aarch64-apple-darwin ;;
   Windows/X64) target=x86_64-pc-windows-msvc ;;
   *)
-    echo "::error::no vibe-check binary for ${RUNNER_OS}/${RUNNER_ARCH}."
-    echo "Set VIBE_CHECK_BINARY to a locally built binary on this runner." >&2
+    echo "::error::no vibe-check binary for ${RUNNER_OS}/${RUNNER_ARCH}; set VIBE_CHECK_BINARY to one you built"
     exit 1
     ;;
 esac
 asset="vibe-check-${version}-${target}.tar.gz"
 
-expected="$(awk -v a="$asset" '$2==a{print $1}' "$sums")"
-if [ -z "$expected" ]; then
-  echo "::error::${asset} has no committed digest in dist/SHA256SUMS at this ref"
-  exit 1
-fi
-
 # --- download, anonymously --------------------------------------------------
-# No Authorization header. The release is public, so a token buys nothing and
-# spends the caller's rate limit in a repository whose other jobs need it.
-#
-# Retry with backoff, because this is an unpinned network dependency inside
-# someone else's CI and a slow CDN must not fail their pull request. `--fail`
-# throughout, so an HTML error page is never mistaken for a tarball.
-url="https://github.com/getkono/vibe-check/releases/download/${tag}/${asset}"
-dest="${RUNNER_TEMP}/${asset}"
-ok=false
-for attempt in 1 2 3 4 5; do
-  if curl -fsSL --connect-timeout 10 --max-time 300 -o "$dest" "$url"; then
-    ok=true
-    break
-  fi
-  delay=$(( attempt * attempt * 3 ))
-  echo "download attempt ${attempt} failed; retrying in ${delay}s" >&2
-  sleep "$delay"
-done
-if [ "$ok" != true ]; then
-  # Exit 1, never 0. Reusing 0 for "we could not tell" makes every outage look
-  # like a clean bill of health, which is the failure this tool exists to
-  # remove from other people's pipelines.
-  echo "::error::could not download ${url} after 5 attempts"
+# The release is public, so a token buys nothing for the download itself.
+# Retried with backoff: a slow CDN must not fail someone else's pull request.
+# `--fail` throughout, so an HTML error page is never mistaken for a file.
+base="https://github.com/${REPO}/releases/download/${tag}"
+work="${TEMP_DIR}/vibe-check-${version}"
+mkdir -p "$work"
+fetch() {
+  local name="$1" attempt
+  for attempt in 1 2 3 4 5; do
+    if curl -fsSL --connect-timeout 10 --max-time 300 -o "${work}/${name}" "${base}/${name}"; then
+      return 0
+    fi
+    echo "download of ${name} failed (attempt ${attempt}); retrying" >&2
+    sleep "$((attempt * attempt * 3))"
+  done
+  echo "::error::could not download ${base}/${name}"
+  {
+    echo "This ref of the action names release ${tag}. If that release does not"
+    echo "exist, the ref is not a release: pin a release tag (or its commit SHA),"
+    echo "or set VIBE_CHECK_BINARY to a binary you built."
+  } >&2
+  return 1
+}
+fetch "$asset"
+fetch SHA256SUMS
+
+# --- verify: digest ---------------------------------------------------------
+expected="$(awk -v a="$asset" '{ n = $2; sub(/^\*/, "", n) } n == a { print $1 }' "${work}/SHA256SUMS")"
+if [ -z "$expected" ]; then
+  echo "::error::${tag}'s SHA256SUMS has no row for ${asset}"
   exit 1
 fi
-
-# --- verify against the COMMITTED digest ------------------------------------
 if command -v sha256sum >/dev/null 2>&1; then
-  actual="$(sha256sum "$dest" | cut -d' ' -f1)"
+  actual="$(sha256sum "${work}/${asset}" | cut -d' ' -f1)"
 else
-  actual="$(shasum -a 256 "$dest" | cut -d' ' -f1)"
+  actual="$(shasum -a 256 "${work}/${asset}" | cut -d' ' -f1)"
 fi
 if [ "$actual" != "$expected" ]; then
-  echo "::error::digest mismatch for ${asset}"
-  {
-    echo "  expected (committed at ${ACTION_REF:-this ref}): ${expected}"
-    echo "  actual   (downloaded from ${tag}):               ${actual}"
-    echo "The release asset does not match what this ref of the action was"
-    echo "published against. Do not re-run; report it."
-  } >&2
+  echo "::error::digest mismatch for ${asset}: SHA256SUMS says ${expected}, downloaded ${actual}. Do not re-run; report it."
   exit 1
 fi
-# Written here rather than beside `path=` below, so it records the comparison
-# that just succeeded and cannot drift onto a path that skipped it.
-echo "digest-verified=true" >> "$GITHUB_OUTPUT"
+
+# --- verify: provenance -----------------------------------------------------
+# The digest proves the bytes are the ones the release lists. The attestation
+# proves the release workflow in this repository built them. No fallback when
+# `gh` is missing: an unverified binary is what VIBE_CHECK_BINARY is for.
+if ! command -v gh >/dev/null 2>&1; then
+  echo "::error::the GitHub CLI (gh) is not on PATH, so the build attestation cannot be verified; install it or set VIBE_CHECK_BINARY"
+  exit 1
+fi
+if ! gh attestation verify "${work}/${asset}" --repo "$REPO" --signer-workflow "$SIGNER" >"${work}/attestation.log" 2>&1; then
+  cat "${work}/attestation.log" >&2
+  echo "::error::${asset} has no valid build-provenance attestation from ${SIGNER}. Do not re-run; report it."
+  exit 1
+fi
 
 # --- unpack -----------------------------------------------------------------
 ext=""
 if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
-stage="${RUNNER_TEMP}/vibe-check-${version}"
+stage="${work}/bin"
 mkdir -p "$stage"
-tar -xzf "$dest" -C "$stage" --strip-components=1
+tar -xzf "${work}/${asset}" -C "$stage" --strip-components=1
 bin="${stage}/vibe-check${ext}"
 chmod +x "$bin" 2>/dev/null || true
-"$bin" --version
 
-echo "path=${bin}" >> "$GITHUB_OUTPUT"
+reported="$("$bin" --version | awk '{print $2}')"
+if [ "$reported" != "$version" ]; then
+  echo "::error::${asset} reports version '${reported}', not ${version}"
+  exit 1
+fi
 
-# The provenance block, written by the ACTION rather than the binary — so it is
-# present and useful even when the binary itself fails, which is what makes it
-# the observable for the distribution chain's own verification.
-summary "### vibe-check"
+out "path=${bin}"
+out "version=${version}"
+# Later steps in the caller's job can run `vibe-check` too.
+# GITHUB_PATH is read by the runner, so it gets the native form.
+if command -v cygpath >/dev/null 2>&1; then
+  cygpath -w "$stage" >> "$GITHUB_PATH"
+else
+  printf '%s\n' "$stage" >> "$GITHUB_PATH"
+fi
+
+summary "### vibe-check ${version}"
 summary ""
 summary "| | |"
 summary "|---|---|"
-summary "| version | \`${version}\` |"
 summary "| release | \`${tag}\` |"
 summary "| target | \`${target}\` |"
-summary "| sha256 | \`${actual}\` — matches the digest committed at \`${ACTION_REF:-?}\` |"
+summary "| sha256 | \`${actual}\` (matches the release's SHA256SUMS) |"
+summary "| provenance | attested by \`${SIGNER}\` |"
 summary ""
