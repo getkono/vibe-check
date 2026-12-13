@@ -54,6 +54,23 @@ fn internal(error: impl std::fmt::Display) -> Failure {
     Failure::Internal(eyre::eyre!(error.to_string()))
 }
 
+/// A `::stop-commands::` token the checked tools cannot predict, so none of
+/// their output can switch workflow commands back on (#146).
+///
+/// It is drawn after every tool has exited, from the OS-seeded keys of std's
+/// `RandomState`: 128 bits of SipHash output under secret keys, which needs no
+/// new dependency. The token reaches only stdout, never a report field or a
+/// cache key, so it does not touch determinism.
+fn stop_commands_token() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let state = RandomState::new();
+    format!(
+        "vibe-check-{:016x}{:016x}",
+        state.hash_one(0_u8),
+        state.hash_one(1_u8)
+    )
+}
+
 fn env_snapshot() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
@@ -186,7 +203,7 @@ async fn run_checks(
         RunFormat::Human => print(&report::human(&report)),
         RunFormat::Json => print(&report::json(&report)),
         RunFormat::Github => {
-            print(&report::github(&report));
+            print(&report::github(&report, &stop_commands_token()));
             if let Some(path) = env.get("GITHUB_STEP_SUMMARY").filter(|p| !p.is_empty()) {
                 use std::io::Write;
                 let written = std::fs::OpenOptions::new()
@@ -506,6 +523,17 @@ mod tests {
             assert!(refuse_pull_request_target(&env(event)).is_ok());
         }
         assert!(refuse_pull_request_target(&BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn every_run_gets_a_fresh_stop_commands_token() {
+        let (a, b) = (stop_commands_token(), stop_commands_token());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), "vibe-check-".len() + 32, "{a}");
+        assert!(
+            a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+            "{a}"
+        );
     }
 
     #[test]
