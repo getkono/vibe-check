@@ -303,9 +303,13 @@ command = ["cargo", "run", "-q", "--bin", "gen-openapi"]
 ### `[[repo.command]]`
 
 Runs a command the repository already gates on, and passes when it exits 0.
-It runs alongside the other checks rather than alone at the end, so it must be
-read-only: a command that changes a tracked file is an error naming the file.
-For a command that regenerates committed files, use `[[repo.freshness]]`. The
+It runs alongside the other checks rather than alone at the end, so it must not
+modify the working tree. After each wave of checks vibe-check reports a
+`vibe-check.tree` error naming any tracked file whose state changed and any new
+untracked file that is not ignored, and caches no result from that run. It
+cannot see an edit that is undone before the wave ends, though concurrent
+checks may already have read it. A command that writes files, even ones it
+restores, belongs in `[[repo.freshness]]`, which runs alone. The
 result cache keys it on every file in the repository.
 
 | Key | Type | Default | Meaning |

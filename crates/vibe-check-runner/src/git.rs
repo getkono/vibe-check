@@ -318,14 +318,15 @@ pub fn tracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
     Ok(files)
 }
 
-/// The tracked files `git status` lists as differing from `HEAD` or the
-/// index, each with its two-letter status, sorted. Untracked files are left
-/// out. Read-only: `--no-optional-locks` keeps git from refreshing the
-/// index, so asking writes nothing to the repository.
+/// The files `git status` lists: tracked files differing from `HEAD` or the
+/// index, and untracked files that are not ignored (status `??`), each
+/// with its two-letter status, sorted. Read-only: `--no-optional-locks`
+/// keeps git from refreshing the index, so asking writes nothing to the
+/// repository.
 ///
 /// # Errors
 /// [`GitError`] when git fails or a path is not UTF-8.
-pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, GitError> {
+pub fn worktree_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, GitError> {
     let out = run_git(
         root,
         &[
@@ -333,7 +334,7 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
             "status",
             "--porcelain=v1",
             "-z",
-            "--untracked-files=no",
+            "--untracked-files=all",
         ],
     )?;
     let utf8 = |raw: &[u8]| {
@@ -750,13 +751,15 @@ mod tests {
     }
 
     #[test]
-    fn tracked_changes_list_modified_and_renamed_files_but_not_untracked_ones() {
+    fn worktree_changes_list_modified_renamed_and_untracked_but_not_ignored_files() {
         let (repo, _) = diverged();
-        assert!(tracked_changes(repo.root()).unwrap().is_empty());
+        assert!(worktree_changes(repo.root()).unwrap().is_empty());
         repo.write("src/lib.rs", "pub fn edited() {}\n");
-        repo.write("new.txt", "x");
+        repo.write("new/clippy.toml", "x");
+        repo.write("ignored/out.txt", "x");
+        repo.write("ignored/.gitignore", "*\n");
         repo.git(&["mv", "src/renamed.rs", "src/moved.rs"]);
-        let changes: Vec<(String, String)> = tracked_changes(repo.root())
+        let changes: Vec<(String, String)> = worktree_changes(repo.root())
             .unwrap()
             .into_iter()
             .map(|(status, path)| (status, path.into()))
@@ -765,6 +768,7 @@ mod tests {
             changes,
             [
                 (" M".to_owned(), "src/lib.rs".to_owned()),
+                ("??".to_owned(), "new/clippy.toml".to_owned()),
                 ("R ".to_owned(), "src/moved.rs".to_owned()),
                 ("R ".to_owned(), "src/renamed.rs".to_owned()),
             ]

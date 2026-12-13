@@ -876,6 +876,17 @@ fn a_repo_command_that_rewrites_a_tracked_file_is_an_error() {
     assert!(summary.contains("`vibe-check.toml`"), "{summary}");
 }
 
+#[test]
+fn a_repo_command_that_leaves_an_untracked_file_is_an_error() {
+    let f = repo_command_fixture("echo x > clippy.toml");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let tree = result_of(&out, "vibe-check.tree");
+    assert_eq!(tree["outcome"], "error", "{tree}");
+    let summary = tree["summary"].as_str().unwrap();
+    assert!(summary.contains("`clippy.toml`"), "{summary}");
+}
+
 /// A freshness check whose command runs `bun`, as the Sunrise trial's did.
 fn bun_freshness_fixture() -> Fixture {
     let config = format!(

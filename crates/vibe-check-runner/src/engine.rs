@@ -60,10 +60,15 @@
 //! A check runner must leave the tree it checks as it found it: a file a
 //! check rewrote (a `mise.lock` provisioning extended, say) is no longer
 //! the commit under test, and a later freshness diff or commit picks it up.
-//! So `git status` is read, and each listed file hashed, before the Rust
-//! toolchains are provisioned and again after that and after each wave of
-//! checks; a tracked file whose state changed is an error,
-//! [`TREE_CHECK`], naming the file and what ran while it changed. The
+//! So `git status` is read, untracked files that are not ignored included,
+//! and each listed file hashed, before the Rust toolchains are provisioned
+//! and again after that and after each wave of checks; a file whose state
+//! changed (a tracked file edited, or an untracked one left behind, such as
+//! a config file a concurrent check would read) is an error,
+//! [`TREE_CHECK`], naming the file and what ran while it changed. It sees
+//! only what lasts to the end of a wave: an edit restored before the wave
+//! ends goes unseen, so a command that rewrites files belongs among the
+//! freshness commands, which run alone. The
 //! guard only reads: it never restores or deletes anything. It stops
 //! before the checks that rewrite tracked files on purpose (freshness
 //! commands, whose own diff reports what they changed), and is off under
@@ -113,13 +118,13 @@ const LOG_LINES: usize = 60;
 /// ran. Not a catalogue check, so nothing selects, skips or waives it.
 pub const TREE_CHECK: &str = "vibe-check.tree";
 
-/// Each tracked file `git status` lists, to its status and a hash of its
-/// content: a file that was already modified and changed again still
-/// differs.
+/// Each file `git status` lists (changed tracked files and untracked ones
+/// not ignored), to its status and a hash of its content: a file that was
+/// already modified and changed again still differs.
 type TreeState = BTreeMap<Utf8PathBuf, String>;
 
 fn tree_state(root: &Utf8Path) -> Result<TreeState, String> {
-    let changes = git::tracked_changes(root).map_err(|e| e.to_string())?;
+    let changes = git::worktree_changes(root).map_err(|e| e.to_string())?;
     Ok(changes
         .into_iter()
         .map(|(status, path)| {
@@ -192,8 +197,8 @@ impl TreeGuard {
                 TREE_CHECK,
                 Outcome::Error,
                 format!(
-                    "could not read the state of the tracked files, so whether a check \
-                     changed one is unknown: {e}"
+                    "could not read the state of the working tree, so whether a check \
+                     changed a file is unknown: {e}"
                 ),
             )
         } else if self.changed.is_empty() {
@@ -205,8 +210,8 @@ impl TreeGuard {
                 TREE_CHECK,
                 Outcome::Error,
                 format!(
-                    "the run changed tracked files, so the tree is no longer the commit \
-                     under test: {}",
+                    "the run changed tracked files or left untracked ones, so the tree \
+                     is no longer the commit under test: {}",
                     files.join(", ")
                 ),
             )
