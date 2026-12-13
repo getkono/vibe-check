@@ -280,6 +280,7 @@ ruff. `python.typecheck` and `python.test` already run through `uv run`.
 | `repo.typos` | bool | `true` | `repo.typos`: spell check with typos. |
 | `repo.deps` | `"dependable"`, `"none"` | `"dependable"` | `repo.dependable`: dependency vulnerability scan. Baselined by default. |
 | `repo.freshness` | array of tables | `[]` | Generated files that must be up to date; see below. |
+| `repo.command` | array of tables | `[]` | The repository's own read-only gates; see below. |
 
 ### `[[repo.freshness]]`
 
@@ -297,6 +298,27 @@ not start, is an error naming the cause, never a stale-file failure.
 [[repo.freshness]]
 name = "openapi"
 command = ["cargo", "run", "-q", "--bin", "gen-openapi"]
+```
+
+### `[[repo.command]]`
+
+Runs a command the repository already gates on, and passes when it exits 0.
+It runs alongside the other checks rather than alone at the end, so it must be
+read-only: a command that changes a tracked file is an error naming the file.
+For a command that regenerates committed files, use `[[repo.freshness]]`. The
+result cache keys it on every file in the repository.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `repo.command.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.command.<name>`. Unique. |
+| `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
+| `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. |
+
+```toml
+[[repo.command]]
+name = "build-lean"
+command = ["cargo", "build", "-p", "core", "--no-default-features"]
+group = "cargo"
 ```
 
 ## Scopes

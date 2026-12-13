@@ -837,6 +837,45 @@ fn a_stale_generated_file_blocks_and_no_other_check_reads_the_rewrite() {
     assert_eq!(outcome_of(&out, "repo.typos"), "pass");
 }
 
+/// `repo.command.lines` runs the repository's own `lines` gate, a stub whose
+/// body each test supplies.
+fn repo_command_fixture(body: &str) -> Fixture {
+    let config = format!(
+        "{TYPOS_ONLY}[[repo.command]]\nname = \"lines\"\ncommand = [\"lines\", \"--max\", \"3\"]\n"
+    );
+    let f = Fixture::new(&config);
+    f.stubs.add("lines", body);
+    f
+}
+
+#[test]
+fn a_repo_command_passes_on_exit_zero_under_its_own_name() {
+    let f = repo_command_fixture("[ \"$1 $2\" = '--max 3' ]");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.command.lines");
+    assert_eq!(result["outcome"], "pass", "{result}");
+}
+
+#[test]
+fn a_repo_command_that_exits_non_zero_blocks() {
+    let f = repo_command_fixture("echo 'src/big.rs is over the ceiling' >&2\nexit 1");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.command.lines"), "fail");
+}
+
+#[test]
+fn a_repo_command_that_rewrites_a_tracked_file_is_an_error() {
+    let f = repo_command_fixture("echo rewritten > vibe-check.toml");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let tree = result_of(&out, "vibe-check.tree");
+    assert_eq!(tree["outcome"], "error", "{tree}");
+    let summary = tree["summary"].as_str().unwrap();
+    assert!(summary.contains("`vibe-check.toml`"), "{summary}");
+}
+
 /// A freshness check whose command runs `bun`, as the Sunrise trial's did.
 fn bun_freshness_fixture() -> Fixture {
     let config = format!(
