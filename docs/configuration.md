@@ -192,15 +192,15 @@ generated files that are committed. A command that exits non-zero also fails.
 A command whose program is not installed, or whose toolchain a mise shim could
 not start, is an error naming the cause, never a stale-file failure.
 
-Each freshness check starts from the tree as it found it and puts it back
-afterwards, pass or fail: files the command changed are restored, and files it
-created that git does not ignore are removed. A file that existed before it ran,
-ignored or not, is never removed: one the restored ignore rules do not cover is
-left in place and the check is an error naming it. Uncommitted changes that were
-there before it ran are kept, and do not count as its diff. A change to a
-submodule fails the check and is not restored. A tree that cannot be recorded
-or restored, or that holds more than 256 MiB of uncommitted content, is an
-error.
+After each freshness check, pass or fail, committed files that had no
+uncommitted changes and that the command changed are restored through git
+(`git checkout-index`), and only those: vibe-check removes nothing and writes no
+file itself. A change to one of them fails the check, and so does a change to a
+submodule, which is not restored. Uncommitted changes that were there before it
+ran do not count as its diff. Untracked files it created are left in place and
+named in the summary. A change it stages, or makes to a file that already had
+uncommitted changes, is left as it is and the check is an error naming it, and
+so is a tree that cannot be recorded or restored.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

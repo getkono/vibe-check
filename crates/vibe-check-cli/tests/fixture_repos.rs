@@ -603,22 +603,46 @@ fn a_failed_freshness_command_leaves_nothing_for_the_next_one_to_diff() {
     assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
     assert_eq!(outcome_of(&out, "repo.freshness.broken"), "fail");
     assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
-    assert_eq!(f.repo.git(&["status", "--porcelain"]), "");
+    // The committed file is back; the file it created is left, and named.
+    assert_eq!(f.repo.git(&["status", "--porcelain"]), "?? stray.json\n");
+    let summary = result_of(&out, "repo.freshness.broken")["summary"].clone();
+    assert!(
+        summary.as_str().unwrap().contains("`stray.json`"),
+        "{summary}"
+    );
 }
 
 #[test]
 fn uncommitted_work_is_kept_and_not_counted_against_the_command() {
-    let f = freshness_fixture();
-    // A hand edit to the generated file and a new note, neither committed.
-    f.repo.write("generated.txt", "mine\n");
+    let mut f = freshness_fixture();
+    f.repo.write("readme.md", "committed\n");
+    f.repo.commit("docs: readme");
+    // A hand edit to a committed file and a new note, neither committed.
+    f.repo.write("readme.md", "mine\n");
     f.repo.write("notes.md", "mine\n");
     let out = f.run(&["--no-cache", "--format", "json"]);
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
-    // `gen` writes the committed content back, which is fresh.
+    // `git diff` sees the hand edit, which is not the command's.
     assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
     let read = |path: &str| std::fs::read_to_string(f.repo.root().join(path)).unwrap();
-    assert_eq!(read("generated.txt"), "mine\n");
+    assert_eq!(read("readme.md"), "mine\n");
     assert_eq!(read("notes.md"), "mine\n");
+}
+
+#[test]
+fn a_command_that_rewrites_uncommitted_work_errors() {
+    let f = freshness_fixture();
+    // `gen` writes the committed content over a hand edit: whether the
+    // file is stale cannot be told, and the edit is the command's to lose.
+    f.repo.write("generated.txt", "mine\n");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "error");
+    let summary = result_of(&out, "repo.freshness.gen")["summary"].clone();
+    assert!(
+        summary.as_str().unwrap().contains("`generated.txt`"),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -660,6 +684,23 @@ fn a_command_that_changes_a_submodule_fails() {
     assert_eq!(outcome_of(&out, "repo.freshness.gen"), "fail");
     let summary = result_of(&out, "repo.freshness.gen")["summary"].clone();
     assert!(summary.as_str().unwrap().contains("`sub`"), "{summary}");
+}
+
+#[test]
+fn a_command_that_swaps_a_directory_for_a_link_overwrites_nothing() {
+    let mut f = freshness_fixture();
+    f.repo.write("d/a.txt", "committed\n");
+    f.repo.commit("docs: d");
+    f.repo.write("keep/u.txt", "mine\n");
+    f.stubs.add("gen", "mv d d.old\nln -s keep d");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "fail");
+    let read = |path: &str| std::fs::read_to_string(f.repo.root().join(path)).ok();
+    assert_eq!(read("keep/u.txt").as_deref(), Some("mine\n"));
+    assert_eq!(read("keep/a.txt"), None);
+    assert_eq!(read("d/a.txt").as_deref(), Some("committed\n"));
+    assert_eq!(read("d.old/a.txt").as_deref(), Some("committed\n"));
 }
 
 #[test]
