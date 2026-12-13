@@ -1,0 +1,3 @@
+-:- [build-failed] package `example.com/fx` did not build
+-:- [build-failed] package `example.com/fx/pkg/calc` did not build
+pkg/calc/broken.go:3 [build] undefined: undefined

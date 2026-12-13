@@ -1,0 +1,3 @@
+FAIL	example.com/fx [build failed]
+FAIL	example.com/fx/pkg/calc [build failed]
+FAIL

@@ -1,0 +1,1 @@
+go.mod:- [GO-2021-0113] `golang.org/x/text` is affected by GO-2021-0113, and the code calls it

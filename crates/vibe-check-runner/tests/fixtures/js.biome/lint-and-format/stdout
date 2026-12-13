@@ -1,0 +1,6 @@
+::warning title=lint/correctness/noUnusedVariables,file=/repo/src/a.ts,line=5,endLine=5,col=7,endColumn=8::This variable x is unused.
+::error title=format,file=/repo/package.json,line=1,endLine=1,col=2,endColumn=2::File content differs from formatting output
+::error title=lint/suspicious/noDebugger,file=/repo/src/a.ts,line=2,endLine=2,col=3,endColumn=12::This is an unexpected use of the debugger statement.
+::error title=lint/suspicious/noDoubleEquals,file=/repo/src/a.ts,line=3,endLine=3,col=12,endColumn=14::Using == may be unsafe if you are relying on type coercion.
+::error title=format,file=/repo/src/a.ts,line=1,endLine=1,col=2,endColumn=2::File content differs from formatting output
+::error title=format,file=/repo/tsconfig.json,line=1,endLine=1,col=2,endColumn=2::File content differs from formatting output
