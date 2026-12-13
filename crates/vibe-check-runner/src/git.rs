@@ -3,10 +3,12 @@
 //!
 //! Reads go through `karet-vcs`, whose `range_changes` forces rename
 //! detection on regardless of `diff.renames`, so a developer's git config
-//! cannot change which checks a change touches; where it cannot list a change,
-//! `git diff-tree -M` lists it instead. `gix::Repository` is not
-//! `Sync`, so these are blocking functions that open the repository per call;
-//! the engine calls them before it fans out, or from a blocking task.
+//! cannot change which checks a change touches. `git diff-tree -M` lists the
+//! change too and the two lists are joined, because `range_changes` drops or
+//! cannot read a path whose type changes to or from a submodule.
+//! `gix::Repository` is not `Sync`, so these are blocking functions that open
+//! the repository per call; the engine calls them before it fans out, or from
+//! a blocking task.
 //!
 //! The merge base is always computed, never taken from a webhook payload: the
 //! base tip an event reports drifts as the base branch moves.
@@ -97,12 +99,16 @@ pub fn merge_base(root: &Utf8Path, base: &str, head: &str) -> Result<String, Git
 /// Paths `head` changed since it diverged from `base`, both sides of a
 /// rename included.
 ///
-/// When `range_changes` fails, git lists the change instead: a pull request
-/// that turns a submodule into a file or symlink at the same path makes
-/// `range_changes` read the commit the gitlink records, which lives in the
-/// submodule's repository and not in this one, so it fails where git, which
-/// never reads a gitlink's commit, does not. Only when both fail is the
-/// listing an error, and the error names both.
+/// The listing is what `range_changes` lists together with what git lists,
+/// because `range_changes` mishandles gitlinks both ways. It drops every
+/// modification whose new mode is a gitlink, so a file turned into a
+/// submodule at the same path, or a submodule that now records another
+/// commit, is missing from its list; git lists both. And a pull request that
+/// turns a submodule into a file or symlink makes `range_changes` read the
+/// commit the gitlink records, which lives in the submodule's repository and
+/// not in this one, so it fails where git, which never reads a gitlink's
+/// commit, does not; then git's list is the listing. A git failure is always
+/// an error, and when both fail the error names both.
 ///
 /// # Errors
 /// [`GitError`] on an unresolvable revision or a non-UTF-8 path.
@@ -121,7 +127,7 @@ pub fn changed_paths(
             });
         }
     };
-    let mut paths = BTreeSet::new();
+    let mut paths = listed_by_git(root, base, head)?;
     for change in changes {
         paths.insert(to_utf8(change.path)?);
         if let Some(old) = change.old_path {
@@ -948,6 +954,36 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn a_file_that_becomes_a_submodule_is_listed() {
+        let mut lib = TestRepo::init();
+        lib.write("lib.txt", "first\n");
+        lib.commit("chore: first");
+        let mut repo = TestRepo::init();
+        repo.write("vendor/lib", "a file\n");
+        let base = repo.commit("chore: base");
+        repo.git(&["rm", "--quiet", "vendor/lib"]);
+        repo.add_submodule("vendor/lib", &lib);
+        repo.commit("feat: vendor lib as a submodule");
+        let paths: Vec<String> = changed_paths(repo.root(), &base, "HEAD")
+            .unwrap()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(paths, [".gitmodules", "vendor/lib"]);
+    }
+
+    #[test]
+    fn a_submodule_that_records_another_commit_is_listed() {
+        let (repo, _lib, base) = with_submodule();
+        let paths: Vec<String> = changed_paths(repo.root(), &base, "HEAD")
+            .unwrap()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(paths, ["vendor/lib"]);
     }
 
     #[test]
