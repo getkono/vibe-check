@@ -1237,10 +1237,12 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
         defs: Vec::new(),
     };
     if repo.commits == Commits::Conventional {
+        // `git revert` writes `Revert "<subject>"`, which no repository can
+        // make conventional, so convco's own revert exemption is always on.
         let def = b.add(
             "repo.commits",
             "conventional commits on the pull request",
-            vec![Step::new("convco", "convco", &["check"]).arg(Arg::Range)],
+            vec![Step::new("convco", "convco", &["check", "--ignore-reverts"]).arg(Arg::Range)],
             Inputs::CommitRange,
         );
         def.output = OutputFormat::Convco;
@@ -1965,7 +1967,10 @@ command = ["cargo", "run", "--", "schema"]
         let defs = build(&Config::parse("version = 1\n").unwrap());
         let commits = defs.iter().find(|d| d.check == "repo.commits").unwrap();
         assert!(commits.needs_base);
-        assert_eq!(commits.steps[0].display(), "convco check {base}..{head}");
+        assert_eq!(
+            commits.steps[0].display(),
+            "convco check --ignore-reverts {base}..{head}"
+        );
     }
 
     #[test]

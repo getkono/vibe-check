@@ -1013,7 +1013,7 @@ fn the_commit_range_reaches_the_tool() {
     let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
     assert_eq!(code(&out), 1);
     assert!(
-        stdout(&out).contains(&format!("check {base}..{head}")),
+        stdout(&out).contains(&format!("check --ignore-reverts {base}..{head}")),
         "{}",
         stdout(&out)
     );
