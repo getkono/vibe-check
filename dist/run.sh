@@ -7,10 +7,12 @@ set -uo pipefail
 cd "$GITHUB_WORKSPACE" || exit 1
 
 # Split on whitespace, deliberately without shell quoting: the input is data,
-# and nothing in it is ever evaluated.
+# and nothing in it is ever evaluated. `-d ''` reads to the end of the input
+# rather than its first line, so a multi-line YAML `|` value keeps every line;
+# read's non-zero status at end of input is expected and ignored.
 extra=()
 if [ -n "${INPUT_ARGS:-}" ]; then
-  read -r -a extra <<<"$INPUT_ARGS"
+  read -r -d '' -a extra <<<"$INPUT_ARGS"
 fi
 
 # `${extra[@]+...}` rather than `"${extra[@]}"`, which bash 3.2 (macOS) treats
