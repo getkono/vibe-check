@@ -610,6 +610,82 @@ fn init_writes_a_config_that_plans_and_refuses_to_overwrite() {
     );
 }
 
+/// Run `init` in a fresh repository holding `files`, returning its stdout and
+/// the configuration it wrote.
+fn init_in(files: &[(&str, &str)]) -> (String, String) {
+    let mut repo = TestRepo::init();
+    for (path, text) in files {
+        repo.write(path, text);
+    }
+    repo.commit("chore: init");
+    let f = Fixture {
+        repo,
+        stubs: ToolStubs::new(),
+        home: tempfile::tempdir().unwrap(),
+    };
+    let out = f.sub(&["init"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let written = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    (stdout(&out), written)
+}
+
+#[test]
+fn init_takes_the_js_package_manager_from_each_lockfile() {
+    for (lockfile, pm) in [
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("pnpm-lock.yaml", "pnpm"),
+        ("package-lock.json", "npm"),
+    ] {
+        let lock = format!("crates/ffi/web/{lockfile}");
+        let (said, written) =
+            init_in(&[("crates/ffi/web/package.json", "{}"), (lock.as_str(), "{}")]);
+        assert!(
+            written.contains(&format!("package-manager = \"{pm}\"\n")),
+            "{lockfile}: {written}"
+        );
+        assert!(!said.contains("note:"), "{lockfile}: {said}");
+    }
+}
+
+#[test]
+fn init_falls_back_to_the_package_manager_field_and_notes_disagreeing_scopes() {
+    let (_, field) = init_in(&[("package.json", "{\"packageManager\": \"pnpm@9.1.0\"}")]);
+    assert!(field.contains("package-manager = \"pnpm\"\n"), "{field}");
+
+    let (said, written) = init_in(&[
+        ("web/package.json", "{}"),
+        ("web/package-lock.json", "{}"),
+        ("app/package.json", "{\"packageManager\": \"bun@1.2.0\"}"),
+        ("tools/package.json", "{}"),
+        ("tools/package-lock.json", "{}"),
+    ]);
+    assert!(written.contains("package-manager = \"npm\"\n"), "{written}");
+    assert!(written.contains("# note: JS scopes disagree"), "{written}");
+    assert!(
+        said.contains("note: JS scopes disagree on the package manager"),
+        "{said}"
+    );
+    assert!(
+        said.contains("`app` uses bun (`packageManager` in app/package.json)"),
+        "{said}"
+    );
+}
+
+#[test]
+fn init_does_not_take_mise_tool_state_for_a_project() {
+    let (said, written) = init_in(&[
+        ("Cargo.toml", "[package]\nname = \"x\"\n"),
+        (
+            ".mise/locks/pipx-hyfetch/2.1.0/pyproject.toml",
+            "[project]\n",
+        ),
+        (".mise/locks/pipx-hyfetch/2.1.0/uv.lock", ""),
+    ]);
+    assert!(said.contains("detected: rust\n"), "{said}");
+    assert!(!written.contains("[python]"), "{written}");
+}
+
 #[test]
 fn init_lists_fixtures_and_cargo_excluded_trees_in_ignore_paths() {
     let mut repo = TestRepo::init();
