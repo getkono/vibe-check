@@ -1014,7 +1014,7 @@ fn the_commit_range_reaches_the_tool() {
     let base = f.repo.rev_parse("HEAD");
     f.stubs.add(
         "convco",
-        "if [ \"$1\" = \"--version\" ]; then echo convco-stub; exit 0; fi\necho \"$@\" >&2; exit 1",
+        "if [ \"$1\" = \"--version\" ]; then echo convco-stub; exit 0; fi\nprintf '%s\\n' \"$*\" >&2; exit 1",
     );
     f.repo.branch("feature");
     f.repo.write("c.txt", "x\n");
