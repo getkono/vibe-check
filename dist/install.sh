@@ -8,9 +8,11 @@ set -euo pipefail
 REPO="getkono/vibe-check"
 SIGNER="${REPO}/.github/workflows/release-binaries.yml"
 
-# GITHUB_ACTION_PATH is a Windows path on windows-latest. Git Bash tolerates it
-# as an argument but not in every construction, so normalize it once.
+# GITHUB_ACTION_PATH and RUNNER_TEMP are Windows paths on windows-latest. Git
+# Bash tolerates them as arguments but not in every construction (GNU tar reads
+# `D:\...` as a remote host), so normalize them once.
 ACTION_PATH="$(cygpath -u "$GITHUB_ACTION_PATH" 2>/dev/null || printf '%s' "$GITHUB_ACTION_PATH")"
+TEMP_DIR="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")"
 
 summary() { printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; }
 out() { printf '%s\n' "$*" >> "$GITHUB_OUTPUT"; }
@@ -66,7 +68,7 @@ asset="vibe-check-${version}-${target}.tar.gz"
 # Retried with backoff: a slow CDN must not fail someone else's pull request.
 # `--fail` throughout, so an HTML error page is never mistaken for a file.
 base="https://github.com/${REPO}/releases/download/${tag}"
-work="${RUNNER_TEMP}/vibe-check-${version}"
+work="${TEMP_DIR}/vibe-check-${version}"
 mkdir -p "$work"
 fetch() {
   local name="$1" attempt
@@ -136,7 +138,12 @@ fi
 out "path=${bin}"
 out "version=${version}"
 # Later steps in the caller's job can run `vibe-check` too.
-printf '%s\n' "$stage" >> "$GITHUB_PATH"
+# GITHUB_PATH is read by the runner, so it gets the native form.
+if command -v cygpath >/dev/null 2>&1; then
+  cygpath -w "$stage" >> "$GITHUB_PATH"
+else
+  printf '%s\n' "$stage" >> "$GITHUB_PATH"
+fi
 
 summary "### vibe-check ${version}"
 summary ""
