@@ -1,124 +1,185 @@
 name: Release binaries
 
-# Triggered by the Release-plz workflow *completing* — not by the release it
-# creates, and not by the tag it pushes.
+# One chain for every release: build the five archives, attach them with
+# SHA256SUMS and a build-provenance attestation to a DRAFT release, then
+# publish it. Publishing last is what lets the release be immutable: an
+# immutable release accepts no assets once it is published.
 #
-# Unless the #5 App credentials are configured, release-plz cuts the release
-# with `secrets.GITHUB_TOKEN`. GitHub's loop prevention means nothing created by
-# that token fires a `release` or a `push: tags` event, so `on: release` and
-# `on: push: tags` would both be silently dead here — a tag with no binaries and
-# no failed job to notice it. `workflow_run` fires on the *run*, and that run
-# was started by a human's push to master, so loop prevention does not apply.
-# This is why shipping binaries does not wait on #5.
+# Two entry points:
 #
-# `workflows:` matches the `name:` of release-plz.yml. Renaming that workflow
-# silently disables this one, so dist/lint-surface.sh asserts the two strings
-# still agree.
+#   workflow_call      from release-plz.yml's `binaries` job, in the same run
+#                      that cut the stable tag `vX.Y.Z` and its draft release.
+#                      Publishes it as the latest release, moves `v0`, and
+#                      updates the Homebrew tap.
+#   workflow_dispatch  cuts a PRERELEASE `vX.Y.Z-rc.N` from master: a commit
+#                      whose only change is that version, tagged, never on a
+#                      branch. Published as a prerelease that is not latest;
+#                      `v0` and the tap are untouched.
 #
-# Two things about `workflow_run` that are easy to get wrong, handled below
-# rather than discovered later:
-#   1. It only ever runs from the copy of this file on the DEFAULT BRANCH. This
-#      workflow cannot be tested from a feature branch; it will never fire.
-#   2. It always runs with `github.ref` = refs/heads/master. A bare checkout
-#      gives you master, NOT the released tag, so every job that needs released
-#      source names the tag explicitly.
+# Either way the tree at the tag carries its own version in
+# `[workspace.package] version`. The composite action reads that to decide
+# which release to install (dist/install.sh), and the `build` job below refuses
+# a tree where they disagree.
+#
+# dist/install.sh verifies the attestation against THIS file's path
+# (`--signer-workflow`). Renaming it breaks every install until the action is
+# updated in the same change; dist/lint-surface.sh asserts the two agree.
 on:
-  workflow_run:
-    workflows: ["Release-plz"]
-    types:
-      - completed
+  workflow_call:
+    inputs:
+      tag:
+        description: The stable tag release-plz just cut, e.g. v0.2.0.
+        required: true
+        type: string
+    secrets:
+      HOMEBREW_TAP_TOKEN:
+        description: Push access to getkono/homebrew-tap. Optional; the tap job skips without it.
+        required: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Prerelease version to cut from master, e.g. 0.2.0-rc.1. Must carry a pre-release suffix.
+        required: true
+        type: string
 
 permissions: {}
 
-# One release at a time, never cancelled: this workflow uploads release assets,
-# pushes a commit to master and moves a tag. A cancelled run leaves a partial,
-# non-atomic set. Same reasoning as release-plz.yml's own concurrency block.
-concurrency:
-  group: release-binaries
-  cancel-in-progress: false
-
 jobs:
-  resolve:
-    name: Resolve the released tag
+  prepare:
+    name: Resolve the release
+    if: github.repository == 'getkono/vibe-check'
     runs-on: ubuntu-latest
-    # This fires for every Release-plz completion, including the PR-only runs
-    # where nothing was released, and including failures.
-    if: >-
-      github.repository == 'getkono/vibe-check'
-      && github.event.workflow_run.conclusion == 'success'
-      && github.event.workflow_run.event == 'push'
-      && github.event.workflow_run.head_branch == 'master'
     permissions:
-      contents: read
-      actions: read
+      # Reading a draft release needs write access; the prerelease path also
+      # pushes its tag and creates its draft.
+      contents: write
     outputs:
-      released: ${{ steps.resolve.outputs.released }}
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
     steps:
-      # The only authoritative statement of what was released, written by the
-      # run that did it. Absence is the "nothing was released" signal, which is
-      # the common case, so this step is allowed to fail.
-      - name: Fetch what Release-plz recorded
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: release-dispatch
-          path: release-dispatch
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+          # Only the prerelease path pushes (its tag), and nothing in this job
+          # runs code from the tree.
+          persist-credentials: ${{ inputs.tag == '' }}
 
-      - name: Resolve and cross-check
-        id: resolve
+      - name: Install Rust toolchain
+        if: inputs.tag == ''
+        run: rustup show
+
+      - name: Resolve the stable release
+        if: inputs.tag != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ ! -f release-dispatch/release.json ]; then
-            echo "Release-plz run ${RUN_ID} cut no release — nothing to build."
-            echo "released=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          version="${TAG#v}"
+          if ! grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' <<<"$version"; then
+            echo "::error::${TAG} is not a stable vX.Y.Z tag; prereleases are cut by dispatching this workflow"
+            exit 1
           fi
-          tag="$(jq -er .tag release-dispatch/release.json)"
-          version="$(jq -er .version release-dispatch/release.json)"
-          sha="$(jq -er .sha release-dispatch/release.json)"
+          # The tag must name the commit release-plz ran on, so the binaries
+          # are built from the tree it released and nothing else.
+          git fetch --quiet --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::${TAG} is at ${commit}; release-plz ran on ${GITHUB_SHA}"
+            exit 1
+          fi
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != true ]; then
+            echo "::error::release ${TAG} is not a draft; release-plz.toml sets git_release_draft, and a published release cannot take assets"
+            exit 1
+          fi
+          {
+            echo "TAG=${TAG}"
+            echo "VERSION=${version}"
+            echo "SHA=${commit}"
+            echo "PRERELEASE=false"
+          } >> "$GITHUB_ENV"
 
-          # The artifact is a claim, not proof. Resolve the tag through the API
-          # and require it to point at the commit the triggering run ran on, so
-          # a stale or hand-uploaded `release-dispatch` artifact cannot make
-          # this workflow build some other tree and publish it under a released
-          # name.
-          ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}")"
-          object_sha="$(printf '%s' "$ref" | jq -r .object.sha)"
-          if [ "$(printf '%s' "$ref" | jq -r .object.type)" = "tag" ]; then
-            object_sha="$(gh api "repos/${GH_REPO}/git/tags/${object_sha}" --jq .object.sha)"
+      - name: Cut the prerelease tag
+        if: inputs.tag == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != refs/heads/master ]; then
+            echo "::error::prereleases are cut from master; this run is on ${GITHUB_REF}"
+            exit 1
           fi
-          if [ "$object_sha" != "$sha" ] || [ "$sha" != "$HEAD_SHA" ]; then
-            echo "::error::tag ${tag} -> ${object_sha}; release-plz ran on ${sha}; workflow_run head is ${HEAD_SHA}"
+          if ! grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+' <<<"$VERSION"; then
+            echo "::error::'${VERSION}' is not a prerelease version such as 0.2.0-rc.1"
+            exit 1
+          fi
+          tag="v${VERSION}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
+            echo "::error::${tag} already exists; a release tag is never moved"
             exit 1
           fi
 
-          echo "Building ${tag} (version ${version}) at ${sha}"
+          # The version is written into the tree so the tag, the binary's
+          # --version and the action's own Cargo.toml all name one release.
+          awk -v v="$VERSION" '
+            /^\[workspace\.package\]/ { p = 1 }
+            /^\[/ && !/^\[workspace\.package\]/ { p = 0 }
+            p && /^version[[:space:]]*=/ && !done { sub(/"[^"]*"/, "\"" v "\""); done = 1 }
+            { print }
+          ' Cargo.toml > Cargo.toml.new
+          mv Cargo.toml.new Cargo.toml
+          cargo update --workspace
+          changed="$(git diff --name-only | sort | tr '\n' ' ')"
+          if [ "$changed" != "Cargo.lock Cargo.toml " ]; then
+            echo "::error::setting the version changed '${changed}', expected exactly Cargo.lock and Cargo.toml"
+            git diff
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -am "chore: prerelease ${VERSION}"
+          git tag "$tag"
+          # The tag only. The commit is on no branch, so master never carries a
+          # prerelease version.
+          git push origin "refs/tags/${tag}"
+          gh release create "$tag" --draft --prerelease --verify-tag \
+            --title "vibe-check-v${VERSION}" \
+            --notes "Prerelease ${VERSION} of master at ${GITHUB_SHA}, for trials. Not the latest release; \`v0\` does not move."
           {
-            echo "released=true"
-            echo "tag=$tag"
-            echo "version=$version"
+            echo "TAG=${tag}"
+            echo "SHA=$(git rev-parse HEAD)"
+            echo "PRERELEASE=true"
+          } >> "$GITHUB_ENV"
+
+      - name: Record
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION:-$INPUT_VERSION}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${version}"
+            echo "sha=${SHA}"
+            echo "prerelease=${PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.target }}
-    needs: resolve
-    if: needs.resolve.outputs.released == 'true'
+    needs: prepare
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     strategy:
-      # All five or none. The @vN promotion policy refuses to move an alias onto
-      # a release with a partial asset set, so a partial set is only ever wasted
-      # work — and `fail-fast: false` would produce exactly that.
+      # All five or none: the release is never published with a partial set.
       fail-fast: true
       matrix:
         include:
@@ -128,31 +189,42 @@ jobs:
           - {os: macos-latest, target: aarch64-apple-darwin, use_cross: false}
           - {os: windows-latest, target: x86_64-pc-windows-msvc, use_cross: false}
     steps:
-      - name: Checkout the released tag
+      - name: Checkout the released commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # NOT the default. `workflow_run` runs on the default branch, so
-          # without this the release would ship master's HEAD under the tag's
-          # name — a silently wrong binary.
-          ref: ${{ needs.resolve.outputs.tag }}
+          # The commit, not the tag name: `prepare` resolved and checked it.
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
 
+      - name: Check the tree names this release
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          tree="$(awk '
+            /^\[workspace\.package\]/ { p = 1; next }
+            /^\[/                       { p = 0 }
+            p && /^version[[:space:]]*=/ { split($0, q, "\""); print q[2]; exit }
+          ' Cargo.toml)"
+          if [ "$tree" != "$VERSION" ]; then
+            echo "::error::Cargo.toml says ${tree}, the release is ${VERSION}; the action would install the wrong binary"
+            exit 1
+          fi
+
       # `rustup show` materializes rust-toolchain.toml, so the release builds
-      # with the same channel and components as every other job here rather
-      # than whatever a separate toolchain action would choose.
+      # with the same channel as every other job here.
       - name: Install the toolchain
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           rustup show
-          rustup target add "${{ matrix.target }}"
+          rustup target add "$TARGET"
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Distinct from ci.yml's `quality`, which holds debug and test
-          # artifacts for the host triple only.
-          shared-key: release-${{ matrix.target }}
-
+      # No build cache, deliberately: a release must not restore anything a
+      # pull request's run could have written.
       - name: Install cross
         if: matrix.use_cross
         uses: taiki-e/install-action@5c92de939df798feecd7a4d96d905a55e5a9b29a # cross
@@ -164,10 +236,7 @@ jobs:
           USE_CROSS: ${{ matrix.use_cross }}
         run: |
           set -euo pipefail
-          # No Cross.toml and no exported build metadata, unlike the other
-          # binary-shipping repos in this org: `find . -name build.rs` is empty
-          # in this workspace, so there is no build script to feed. `--locked`
-          # because a release must build the versions Cargo.lock records.
+          # `--locked`: a release builds the versions Cargo.lock records.
           if [ "$USE_CROSS" = "true" ]; then
             cross build --release --locked --target "$TARGET" \
               --bin vibe-check --bin cargo-vibe-check
@@ -180,19 +249,15 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.resolve.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          # `.tar.gz` for every target, Windows included. The composite action
-          # unpacks this on all five runner operating systems; `tar` is present
-          # on windows-latest and reachable from Git Bash, `unzip` is not
-          # guaranteed. One archive format is one extraction path in the action,
-          # and the action is the component that must not be subtle.
+          # `.tar.gz` for every target, Windows included: `tar` is present on
+          # every runner the action supports, so the action has one extraction
+          # path.
           stage="vibe-check-${VERSION}-${TARGET}"
           mkdir -p "$stage"
           ext=""
-          # An `if`, not `[ ... ] && ext=.exe`: under `set -e` a false test as
-          # the last command of a script aborts it.
           if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
           cp "target/${TARGET}/release/vibe-check${ext}" "$stage/"
           cp "target/${TARGET}/release/cargo-vibe-check${ext}" "$stage/"
@@ -204,22 +269,24 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vibe-check-${{ matrix.target }}
-          path: vibe-check-${{ needs.resolve.outputs.version }}-${{ matrix.target }}.tar.gz
+          path: vibe-check-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Attach the binaries and their digests
-    needs: [resolve, build]
-    if: needs.resolve.outputs.released == 'true'
+  attach:
+    name: Attest and attach
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     permissions:
-      # The only thing this job may do. It holds no source from the released tag
-      # and runs nothing built from it.
+      # Upload to the draft release, and sign the attestations. This job checks
+      # out nothing and runs nothing built from the release tree.
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: vibe-check-*
           merge-multiple: true
           path: assets
 
@@ -228,313 +295,212 @@ jobs:
         run: |
           set -euo pipefail
           cd assets
-          # An archive missing here is the failure the @vN policy exists to
-          # prevent. `fail-fast: true` above should make it impossible; this is
-          # the assertion that says so out loud.
           actual="$(find . -maxdepth 1 -name 'vibe-check-*.tar.gz' | wc -l)"
           if [ "$actual" -ne 5 ]; then
             echo "::error::expected 5 archives, found ${actual}"
             ls -l
             exit 1
           fi
-          # Sorted, so the committed file is byte-stable across runs and a diff
-          # on dist/SHA256SUMS shows only what actually changed.
           sha256sum vibe-check-*.tar.gz | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Attach everything to the release
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: assets/vibe-check-*.tar.gz
+
+      - name: Attach to the draft release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.resolve.outputs.tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
+          # --clobber is safe only because the release is still a draft;
+          # `publish` refuses anything that is not.
           gh release upload "$TAG" assets/vibe-check-*.tar.gz assets/SHA256SUMS --clobber
 
-      - name: Hand the digests to the promotion job
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sha256sums
-          path: assets/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 7
-
-  promote:
-    name: Commit the digests and move the action tags
-    needs: [resolve, build, publish]
-    if: needs.resolve.outputs.released == 'true'
+  publish:
+    name: Publish
+    needs: [prepare, attach]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     steps:
-      - name: Checkout master
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: master
-          # Needed to read the previous alias's lock file for the
-          # never-backwards check, and to push.
-          fetch-depth: 0
-          # persist-credentials left at its default because this job pushes. It
-          # is the only job here that holds a credential, and it deliberately
-          # never checks out the released tag and never runs anything built
-          # from it.
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sha256sums
-          path: incoming
-
-      # The step that makes the whole exercise mean something. Download
-      # anonymously from the public release, exactly as a consumer's runner
-      # will, and check the bytes GitHub actually serves against the digests
-      # computed on the build runners. Catches a truncated or failed upload and
-      # a CDN still serving nothing, BEFORE any tag points at it.
-      - name: Verify what GitHub actually serves
+      # Verify what the release actually holds before it becomes immutable:
+      # every archive, its digest, and its attestation, exactly as
+      # dist/install.sh will check them on a consumer's runner.
+      - name: Verify the draft
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.resolve.outputs.tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p verify
-          cp incoming/SHA256SUMS verify/
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != true ]; then
+            echo "::error::${TAG} is no longer a draft; refusing to touch a published release"
+            exit 1
+          fi
+          mkdir verify
           cd verify
-          while read -r _ name; do
-            ok=false
-            for attempt in 1 2 3 4 5; do
-              if curl -fsSL --connect-timeout 10 --max-time 300 -o "$name" \
-                   "https://github.com/${GH_REPO}/releases/download/${TAG}/${name}"; then
-                ok=true
-                break
-              fi
-              echo "attempt ${attempt} for ${name} failed; backing off"
-              sleep "$(( attempt * attempt * 3 ))"
-            done
-            if [ "$ok" != true ]; then
-              echo "::error::could not download ${name} from ${TAG}"
-              exit 1
-            fi
-          done < SHA256SUMS
+          gh release download "$TAG" --pattern 'vibe-check-*.tar.gz' --pattern SHA256SUMS
+          expected="$(printf 'vibe-check-%s-%s.tar.gz\n' \
+            "$VERSION" aarch64-apple-darwin \
+            "$VERSION" aarch64-unknown-linux-musl \
+            "$VERSION" x86_64-apple-darwin \
+            "$VERSION" x86_64-pc-windows-msvc \
+            "$VERSION" x86_64-unknown-linux-musl)"
+          if ! diff -u <(printf '%s\n' "$expected") <(awk '{ sub(/^\*/, "", $2); print $2 }' SHA256SUMS | sort); then
+            echo "::error::SHA256SUMS does not name exactly the five archives"
+            exit 1
+          fi
           sha256sum -c SHA256SUMS
+          for archive in vibe-check-*.tar.gz; do
+            gh attestation verify "$archive" --repo "$GH_REPO" \
+              --signer-workflow "${GH_REPO}/.github/workflows/release-binaries.yml"
+          done
 
-      - name: Apply the promotion policy
-        id: policy
+      - name: Publish the release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.resolve.outputs.tag }}
-          VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           set -euo pipefail
-          major="${VERSION%%.*}"
-          alias="v${major}"
-
-          # NEVER TO A PRERELEASE. Two independent checks, because either alone
-          # can be wrong: the version string, and what GitHub says the release
-          # is.
-          case "$VERSION" in
-            *-*)
-              echo "::error::${VERSION} is a prerelease; not promoting"
-              exit 1
-              ;;
-          esac
-          if [ "$(gh release view "$TAG" --json isPrerelease --jq .isPrerelease)" != "false" ]; then
-            echo "::error::release ${TAG} is marked prerelease; not promoting"
-            exit 1
+          if [ "$PRERELEASE" = true ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
           fi
 
-          # IMMUTABLE MEANS IMMUTABLE.
-          if git rev-parse --verify --quiet "refs/tags/v${VERSION}" >/dev/null; then
-            echo "::error::action tag v${VERSION} already exists and is immutable"
-            exit 1
-          fi
-
-          # NEVER BACKWARDS. The alias's current position records, in its own
-          # tree, which version it points at.
-          if git rev-parse --verify --quiet "refs/tags/${alias}" >/dev/null; then
-            previous="$(git show "refs/tags/${alias}:dist/RELEASE" | awk '$1=="version"{print $2}')"
+      # Stable only. Never backwards, never sideways: the alias moves only to a
+      # strictly newer version than the one its own tree names.
+      - name: Move the major action tag
+        if: needs.prepare.outputs.prerelease == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          alias="v${VERSION%%.*}"
+          if gh api "repos/${GH_REPO}/git/ref/tags/${alias}" >/dev/null 2>&1; then
+            previous="$(gh api "repos/${GH_REPO}/contents/Cargo.toml?ref=refs/tags/${alias}" --jq .content \
+              | base64 -d \
+              | awk '
+                  /^\[workspace\.package\]/ { p = 1; next }
+                  /^\[/                       { p = 0 }
+                  p && /^version[[:space:]]*=/ { split($0, q, "\""); print q[2]; exit }
+                ')"
             newest="$(printf '%s\n%s\n' "$previous" "$VERSION" | sort -V | tail -1)"
-            if [ "$previous" = "$VERSION" ] || [ "$newest" != "$VERSION" ]; then
-              echo "::error::${alias} is at ${previous}; refusing to move it to ${VERSION}"
+            if [ -z "$previous" ] || [ "$previous" = "$VERSION" ] || [ "$newest" != "$VERSION" ]; then
+              echo "::error::${alias} names '${previous}'; refusing to move it to ${VERSION}"
               exit 1
             fi
-          fi
-
-          echo "alias=$alias" >> "$GITHUB_OUTPUT"
-
-      - name: Commit the digests
-        id: commit
-        shell: bash
-        env:
-          TAG: ${{ needs.resolve.outputs.tag }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          {
-            echo "# Which release the composite action downloads its binary from,"
-            echo "# and therefore what dist/SHA256SUMS describes."
-            echo "#"
-            echo "# Written by .github/workflows/release-binaries.yml. Never edit by hand:"
-            echo "# the digests beside it were verified against the bytes GitHub serves,"
-            echo "# and a hand edit is indistinguishable from an attack."
-            echo "tag ${TAG}"
-            echo "version ${VERSION}"
-          } > dist/RELEASE
-          cp incoming/SHA256SUMS dist/SHA256SUMS
-
-          # Three checks, and they find three different things. Stated in the
-          # order of how much each is actually worth here, because the first is
-          # worth the least and reads like it is worth the most.
-          #
-          # 1. `dist/lint-surface.sh` is the same script `mise run
-          #    lint-action-surface` runs locally and in ci.yml's `quality` job
-          #    on every other commit, run here because this is the one commit
-          #    those never see. It is a structural check, and in this job every
-          #    one of its failure modes is unreachable: its first two assertions
-          #    read `action.yml` and release-plz.yml's `name:` out of the master
-          #    checkout — files this step never writes, on a commit CI already
-          #    linted — and its third compares dist/RELEASE's `version` against
-          #    the filenames in dist/SHA256SUMS, both of which descend from the
-          #    same ${VERSION} expansion in this same shell and therefore cannot
-          #    disagree. It never parses `tag` and it never looks at a digest.
-          #    Keep it anyway: it costs nothing, and it is what would catch a
-          #    future edit to this step that stopped writing a well-formed pair
-          #    at all. It is not what makes this commit trustworthy.
-          bash dist/lint-surface.sh
-
-          # 2. The `tag` field, read back out of the file that was just written.
-          #    Nothing else in the repository ever reads it back: lint-surface.sh
-          #    parses only `version`, and `dist/install.sh` parses `tag` on a
-          #    consumer's runner, months later, to build the download URL. A
-          #    dist/RELEASE whose `tag` does not survive a round trip through
-          #    `awk` sends every consumer to a 404 at `uses:` time and fails
-          #    nothing here. That is what this asserts — not that ${TAG} is the
-          #    right tag (this job cannot know that; the resolve job decided it)
-          #    but that the bytes on disk parse back to it, the same way and with
-          #    the same awk program install.sh will use.
-          written_tag="$(awk '$1=="tag"{print $2}' dist/RELEASE)"
-          if [ "$written_tag" != "$TAG" ]; then
-            echo "::error::dist/RELEASE parses back as tag '${written_tag}', not '${TAG}'"
-            exit 1
-          fi
-
-          # 3. The digests, against the bytes GitHub actually served. This is
-          #    the assertion with teeth. `verify/` was filled by the "Verify
-          #    what GitHub actually serves" step above: the five archives pulled
-          #    anonymously from the public release, exactly as a consumer's
-          #    runner pulls them. That step checked `incoming/SHA256SUMS`; this
-          #    one checks `dist/SHA256SUMS`, the copy that is about to be
-          #    committed to master and pointed at by an immutable tag. The two
-          #    are a `cp` apart today, and that `cp` is precisely the step
-          #    between "verified" and "published" that nothing was watching. A
-          #    digest mistranscribed between them is fatal here instead of
-          #    being discovered by a consumer whose install fails a digest
-          #    check against a release that is already tagged and immutable;
-          #    a truncated one is caught by the name-set comparison below,
-          #    which exists because this check does not catch it. Reordering is
-          #    neither caught nor a defect: SHA256SUMS is an unordered set of
-          #    rows, `install.sh` selects its row by name, and the build sorts
-          #    on write only to keep the committed diff readable.
-          #
-          #    Names in SHA256SUMS are bare basenames, so the check has to run
-          #    with cwd inside verify/ and be handed an absolute path to the
-          #    file being checked.
-          #
-          #    A missing verify/ aborts the promotion. It does not skip: a check
-          #    that quietly evaporates when its inputs are absent is the same
-          #    hole this step exists to close, wearing a different costume. If
-          #    the download step is ever moved, renamed, made conditional, or
-          #    starts writing somewhere else, the promotion stops until someone
-          #    reconnects them.
-          if [ ! -d verify ]; then
-            echo "::error::verify/ is absent; 'Verify what GitHub actually serves' must run before this step"
-            exit 1
-          fi
-
-          #    Completeness first, because `sha256sum -c` does not check it.
-          #    It verifies every entry it is handed and says nothing whatever
-          #    about entries it was not handed: a dist/SHA256SUMS naming three
-          #    of the five archives passes it cleanly, and so does one naming
-          #    none in a way that still parses. The digest check below is
-          #    therefore an assertion about the rows present, not about the
-          #    file being the right file.
-          #
-          #    That gap fails closed rather than open — `dist/install.sh` emits
-          #    "has no committed digest in dist/SHA256SUMS at this ref" and
-          #    stops — but it fails closed on a consumer's runner, on one
-          #    platform, months later, against a tag that is already immutable
-          #    and cannot be corrected in place. Catching it here is the whole
-          #    point of self-checking before the push.
-          #
-          #    verify/SHA256SUMS is the reference set: the step above iterated
-          #    it to download, and every name in it was fetched from the public
-          #    release or the job already failed. Comparing name sets rather
-          #    than counting keeps this correct when the build matrix changes.
-          if ! diff -u \
-              <(awk '{ sub(/^\*/, "", $2); print $2 }' verify/SHA256SUMS | sort) \
-              <(awk '{ sub(/^\*/, "", $2); print $2 }' dist/SHA256SUMS | sort); then
-            echo "::error::dist/SHA256SUMS does not name the same archives as the verified release"
-            exit 1
-          fi
-
-          (cd verify && sha256sum -c "${GITHUB_WORKSPACE}/dist/SHA256SUMS")
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add dist/RELEASE dist/SHA256SUMS
-          if git diff --cached --quiet; then
-            echo "dist/ already describes ${TAG} — nothing to commit."
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/${alias}" -f sha="$SHA" -F force=true >/dev/null
           else
-            git commit -m "chore(dist): pin the action to ${TAG}"
-            # master carries no branch protection and no ruleset, so the
-            # built-in token can push. A push made with GITHUB_TOKEN triggers no
-            # workflow, so this commit cannot re-enter Release-plz and cannot
-            # loop — and even if it could, release-plz would find the tag
-            # already present and report releases_created=false.
-            #
-            # If this ever fails with "protected branch", the fallback is in
-            # docs/releasing.md under "If master becomes protected". Do not
-            # reach for a personal access token.
-            git push origin HEAD:master
+            gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${alias}" -f sha="$SHA" >/dev/null
           fi
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Tag the action
-        shell: bash
-        env:
-          ALIAS: ${{ steps.policy.outputs.alias }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-          SHA: ${{ steps.commit.outputs.sha }}
-        run: |
-          set -euo pipefail
-          git tag "v${VERSION}" "$SHA"
-          git push origin "refs/tags/v${VERSION}"
-          # The alias is force-moved; that is what a moving tag means. It is the
-          # only force-push this repository performs, and the policy checks
-          # above are the whole of what makes it safe.
-          git tag -f "$ALIAS" "$SHA"
-          git push --force origin "refs/tags/${ALIAS}"
+          echo "${alias} -> ${SHA} (${VERSION})"
 
       - name: Say what happened
         shell: bash
         env:
-          ALIAS: ${{ steps.policy.outputs.alias }}
-          VERSION: ${{ needs.resolve.outputs.version }}
-          TAG: ${{ needs.resolve.outputs.tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           {
-            echo "### vibe-check ${VERSION} promoted"
+            echo "### vibe-check ${TAG} published"
             echo
-            echo "| | |"
-            echo "|---|---|"
-            echo "| source release | \`${TAG}\` |"
-            echo "| immutable action ref | \`v${VERSION}\` |"
-            echo "| moving alias | \`${ALIAS}\` |"
+            if [ "$PRERELEASE" = true ]; then
+              echo "Prerelease: not latest, \`v0\` unchanged, no Homebrew update."
+            fi
             echo
             echo '```yaml'
-            echo "- uses: getkono/vibe-check@v${VERSION}"
+            echo "- uses: getkono/vibe-check@${SHA} # ${TAG}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  tap:
+    name: Update the Homebrew tap
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # A no-op until the HOMEBREW_TAP_TOKEN secret exists, so a release never
+      # fails on account of the tap.
+      - name: Check for the tap token
+        id: token
+        env:
+          HAVE_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          if [ "$HAVE_TOKEN" != true ]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping the Homebrew tap."
+          fi
+          echo "present=${HAVE_TOKEN}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the released commit
+        if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Render the formula
+        if: steps.token.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --pattern SHA256SUMS --dir sums
+          bash source/dist/formula.sh "$VERSION" sums/SHA256SUMS > vibe-check.rb
+          cat vibe-check.rb
+
+      - name: Checkout the tap
+        if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: getkono/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+          persist-credentials: false
+
+      - name: Commit and push the formula
+        if: steps.token.outputs.present == 'true'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p tap/Formula
+          cp vibe-check.rb tap/Formula/vibe-check.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/vibe-check.rb
+          if git diff --cached --quiet; then
+            echo "Formula already describes ${VERSION}."
+            exit 0
+          fi
+          git commit -m "vibe-check ${VERSION}"
+          # The credential exists for this one command, never in .git/config.
+          auth="$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push origin HEAD

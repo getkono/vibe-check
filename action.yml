@@ -1,111 +1,130 @@
 name: vibe-check
-description: Classify a pull request's diff into risk flags, from the CI you already run.
+description: Run the checks vibe-check.toml configures, with caching, and report them as annotations and a job summary.
 author: getkono
 branding:
   icon: check-circle
   color: purple
 
 # ---------------------------------------------------------------------------
-# THE INPUT SURFACE IS FROZEN AT THESE TWO ENTRIES.
+# A thin wrapper. The binary is the product; this file only installs it,
+# restores and saves the caches it names, and runs it with `--format github`.
 #
-# crates/vibe-check-cli/src/cli.rs states the reason, and it applies twice as
-# hard here: every knob added becomes an action input, and an input list that
-# grows means every new option needs an Action release that consumers pinned to
-# @v1 will never receive. Configuration belongs in the policy document, which is
-# versioned, reviewable, and read from the merge base.
+# THE INPUT SURFACE IS EXACTLY `config` AND `args`. Every knob belongs in
+# vibe-check.toml, which is versioned, reviewable and diffed against the merge
+# base; an action input is none of those. dist/lint-surface.sh asserts the list.
 #
-# Runtime concerns travel through the ENVIRONMENT instead, which is not part of
-# this surface and needs no Action release:
+# Every `run:` below is one `bash "$GITHUB_ACTION_PATH/dist/<name>.sh"` line, so
+# the logic is shellcheck-able and no `${{ }}` expression is ever spliced into a
+# script: inputs reach the scripts through `env:` only. dist/lint-surface.sh
+# asserts that too, and that every `uses:` is pinned to a commit SHA.
 #
-#   VIBE_CHECK_BINARY  absolute path to a pre-staged binary. Skips the download
-#                      and the digest check entirely — for air-gapped and
-#                      self-hosted runners, where the operator supplies the
-#                      bytes and therefore owns their provenance.
-#   VIBE_CHECK_BASE    the revision to compare against.
+# Runtime concerns travel through the ENVIRONMENT, which is not part of the
+# surface:
+#
+#   VIBE_CHECK_BINARY  absolute path to a binary to run instead of downloading
+#                      one. Skips download and verification entirely — for
+#                      self-hosted runners and for running a build of the
+#                      checked-out source. The job summary says so.
 #   RUST_LOG           diagnostics, on stderr.
-#
-# Adding a third input is a major version. dist/lint-surface.sh asserts this
-# list is exactly the two entries below.
 # ---------------------------------------------------------------------------
 inputs:
-  config-file:
+  config:
     description: >-
-      Path to the policy document, relative to the workspace root. Defaults to
-      the binary's own default, `.vibe-check/policy.toml`.
+      Path to vibe-check.toml, relative to the workspace. Its directory must be
+      the root of a git checkout; vibe-check runs there.
     required: false
-    default: ""
-  config-inline:
+    default: vibe-check.toml
+  args:
     description: >-
-      The policy document itself, inline. Written to a file under RUNNER_TEMP
-      and passed to the binary. Mutually exclusive with config-file; setting
-      both is an error rather than a precedence rule nobody would remember.
+      Extra arguments for `vibe-check run`, split on whitespace (no quoting),
+      e.g. `--check rust --base origin/main`. `--format` is set by the action.
     required: false
     default: ""
 
 outputs:
-  verdict-file:
-    description: >-
-      Absolute path to the written vibe-check.json. Also uploaded as a workflow
-      artifact; this output is for a later step in the same job.
-    value: ${{ steps.classify.outputs.verdict-file }}
+  version:
+    description: The vibe-check version that ran.
+    value: ${{ steps.install.outputs.version }}
   exit-code:
     description: >-
-      The binary's exit code, verbatim, as the table in
-      crates/vibe-check-cli/src/exit.rs defines it. A caller running after this
-      action with `continue-on-error` sees only `outcome`, which collapses
-      every non-zero code into `failure` — so exit 2, the action passing flags
-      the binary rejects, is indistinguishable from a verdict the caller
-      expected. Empty if the run never reached the binary.
-    value: ${{ steps.classify.outputs.exit-code }}
-  digest-verified:
-    description: >-
-      `true` when the downloaded archive was compared against the digest
-      committed at this ref, `false` when `VIBE_CHECK_BINARY` supplied the
-      bytes and that comparison was deliberately skipped. Empty if the step
-      failed before deciding either way. The step summary says the same thing
-      in prose; a caller whose own claim is that a verified binary ran needs it
-      in a form it can branch on.
-    value: ${{ steps.binary.outputs.digest-verified }}
+      The binary's exit code: 0 nothing blocks, 1 a check blocks, 2 a
+      configuration or usage error. Empty if the run never reached the binary.
+    value: ${{ steps.run.outputs.exit-code }}
 
 runs:
   using: composite
   steps:
-    # First, before any network call and before anything is executed.
-    - name: Guard the trigger and the checkout
-      shell: bash
-      run: bash "$GITHUB_ACTION_PATH/dist/guard.sh"
+    # Check tools are provisioned through mise at the versions vibe-check pins.
+    # `install: false` and `cache: false`: vibe-check decides what to install,
+    # and its own cache spec below decides what to cache.
+    - name: Install mise
+      uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      with:
+        version: 2026.11.14
+        install: false
+        cache: false
 
-    - name: Resolve and verify the binary
-      id: binary
+    - name: Install and verify vibe-check
+      id: install
       shell: bash
       env:
-        # For the error message when a ref carries no pinned release.
-        ACTION_REF: ${{ github.action_ref }}
-        ACTION_REPO: ${{ github.action_repository }}
+        GH_TOKEN: ${{ github.token }}
       run: bash "$GITHUB_ACTION_PATH/dist/install.sh"
 
-    - name: Classify
-      id: classify
+    - name: Resolve the configuration and the cache spec
+      id: prepare
       shell: bash
       env:
-        VIBE_CHECK_BIN: ${{ steps.binary.outputs.path }}
-        # Through the environment, never interpolated into a script body: an
-        # input is attacker-controlled in a fork's workflow file.
-        INPUT_CONFIG_FILE: ${{ inputs.config-file }}
-        INPUT_CONFIG_INLINE: ${{ inputs.config-inline }}
-      run: bash "$GITHUB_ACTION_PATH/dist/classify.sh"
+        VIBE_CHECK_BIN: ${{ steps.install.outputs.path }}
+        VIBE_CHECK_CACHE_DIR: ${{ runner.temp }}/vibe-check-results
+        INPUT_CONFIG: ${{ inputs.config }}
+        # Part of the dependency cache key: a cached mise directory from another
+        # mise version must not overwrite the one installed above. Not named
+        # MISE_*: mise reads every such variable as one of its own settings.
+        VIBE_CHECK_MISE_VERSION: 2026.11.14
+      run: bash "$GITHUB_ACTION_PATH/dist/prepare.sh"
 
-    # `always()`, so the JSON is uploaded even when the verdict is non-zero —
-    # the case a reviewer most wants to download.
-    - name: Upload vibe-check.json
-      if: always() && steps.classify.outputs.verdict-file != ''
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+    - name: Restore the dependency cache
+      id: deps
+      if: steps.prepare.outputs.deps-paths != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        # `github.job` disambiguates two invocations in one workflow run;
-        # upload-artifact rejects a duplicate name. Running this action more
-        # than once per job is not supported — the strategy context is not
-        # readable from inside a composite action.
-        name: vibe-check-${{ github.job }}
-        path: ${{ steps.classify.outputs.verdict-file }}
-        if-no-files-found: error
-        retention-days: 14
+        path: ${{ steps.prepare.outputs.deps-paths }}
+        key: ${{ steps.prepare.outputs.deps-key }}
+        restore-keys: ${{ steps.prepare.outputs.deps-restore-keys }}
+
+    - name: Restore the result cache
+      id: results
+      if: steps.prepare.outputs.results-path != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prepare.outputs.results-path }}
+        key: ${{ steps.prepare.outputs.results-key }}
+        restore-keys: ${{ steps.prepare.outputs.results-restore-keys }}
+
+    - name: Run vibe-check
+      id: run
+      shell: bash
+      env:
+        VIBE_CHECK_BIN: ${{ steps.install.outputs.path }}
+        VIBE_CHECK_CACHE_DIR: ${{ runner.temp }}/vibe-check-results
+        REPO_DIR: ${{ steps.prepare.outputs.repo }}
+        INPUT_ARGS: ${{ inputs.args }}
+      run: bash "$GITHUB_ACTION_PATH/dist/run.sh"
+
+    # Saved whether or not a check blocked: the passes in a failing run are
+    # exactly what the next run should not repeat. Never when the binary did
+    # not run at all, since then nothing was produced.
+    - name: Save the dependency cache
+      if: always() && steps.run.outputs.exit-code != '' && steps.prepare.outputs.deps-paths != '' && steps.deps.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prepare.outputs.deps-paths }}
+        key: ${{ steps.prepare.outputs.deps-key }}
+
+    - name: Save the result cache
+      if: always() && steps.run.outputs.exit-code != '' && steps.prepare.outputs.results-path != '' && steps.results.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prepare.outputs.results-path }}
+        key: ${{ steps.prepare.outputs.results-key }}
