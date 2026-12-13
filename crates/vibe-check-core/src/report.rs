@@ -306,7 +306,8 @@ pub fn plan_human(planned: &[PlannedCheck]) -> String {
                 step.display()
             );
         }
-        if let Some(project) = &p.def.project_tool {
+        // A required project tool's steps are the check's own, shown above.
+        if let Some(project) = p.def.project_tool.as_ref().filter(|p| !p.required) {
             for step in project.steps(&project.shown_bin()) {
                 let _ = writeln!(
                     out,

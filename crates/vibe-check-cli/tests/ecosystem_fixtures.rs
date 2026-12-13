@@ -16,17 +16,16 @@ use std::process::{Command, Output};
 use camino::Utf8Path;
 use vibe_check_testkit::{TestRepo, ToolStubs};
 
-/// bun: runs the test script, and as `bun x tsc` reports
-/// `const x: number = "…"` the way `tsc --pretty false` does. Like tsc, it
-/// checks no file from a solution-style `tsconfig.json` (`"files": []`)
-/// unless in build mode (`-b`), which checks every referenced project.
-/// `bun install` installs only biome, as `node_modules/.bin/biome` (the
-/// `project-biome` stub), and only where `package.json` declares
-/// `@biomejs/biome` and no `biome-not-installed` marker is in the scope.
-/// Each install appends the directory it ran in to `installs.log` beside
-/// the stub. `bun --no-install FILE ARGS` runs FILE, as bun runs a
-/// `node_modules/.bin` script; `bun x --no-install biome`, which a run must
-/// never use, would fall back to the `biome` on `PATH`, as bun does.
+/// bun: runs the test script. `bun install` installs biome, as
+/// `node_modules/.bin/biome` (the `project-biome` stub), only where
+/// `package.json` declares `@biomejs/biome` and no `biome-not-installed`
+/// marker is in the scope, and tsc, as `node_modules/.bin/tsc` (the
+/// `project-tsc` stub), only where it declares `typescript` and no
+/// `tsc-not-installed` marker is in the scope. Each install appends the
+/// directory it ran in to `installs.log` beside the stub. `bun --no-install
+/// FILE ARGS` runs FILE, as bun runs a `node_modules/.bin` script; `bun x
+/// --no-install NAME`, which a run must never use, would fall back to the
+/// `NAME` on `PATH`, as bun does.
 const BUN: &str = r#"case "$1" in
   --version) echo "1.0.0-stub" ;;
   install)
@@ -34,25 +33,37 @@ const BUN: &str = r#"case "$1" in
     if grep -q '"@biomejs/biome"' package.json && [ ! -e biome-not-installed ]; then
       mkdir -p node_modules/.bin && cp "$(command -v project-biome)" node_modules/.bin/biome
     fi
+    if grep -q '"typescript"' package.json && [ ! -e tsc-not-installed ]; then
+      mkdir -p node_modules/.bin && cp "$(command -v project-tsc)" node_modules/.bin/tsc
+    fi
     exit 0 ;;
   --no-install) shift; exec "$@" ;;
   x)
-    if [ "$2" = --no-install ] && [ "$3" = biome ]; then
-      shift 3
-      exec biome "$@"
-    fi
-    dirs=src
-    case " $* " in
-      *" -b "*) dirs=packages ;;
-      *) grep -q '"files": \[\]' tsconfig.json && exit 0 ;;
-    esac
-    found=$(grep -rln --include='*.ts' 'number = "' $dirs | sort)
-    [ -z "$found" ] && exit 0
-    for f in $found; do echo "$f(1,7): error TS2322: Type 'string' is not assignable to type 'number'."; done
-    exit 2 ;;
+    [ "$2" = --no-install ] || exit 64
+    shift 2
+    exec "$@" ;;
   run) exit 0 ;;
   *) exit 64 ;;
 esac"#;
+
+/// tsc, as the project's install provides it: reports `const x: number =
+/// "…"` the way `tsc --pretty false` does. Like tsc, it checks no file from
+/// a solution-style `tsconfig.json` (`"files": []`) unless in build mode
+/// (`-b`), which checks every referenced project.
+const PROJECT_TSC: &str = r#"if [ "$1" = "--version" ]; then echo "Version 5.9.3"; exit 0; fi
+dirs=src
+case " $* " in
+  *" -b "*) dirs=packages ;;
+  *) grep -q '"files": \[\]' tsconfig.json && exit 0 ;;
+esac
+found=$(grep -rln --include='*.ts' 'number = "' $dirs | sort)
+[ -z "$found" ] && exit 0
+for f in $found; do echo "$f(1,7): error TS2322: Type 'string' is not assignable to type 'number'."; done
+exit 2"#;
+
+/// A `tsc` on `PATH`, as a mise shim would put there: a run must never
+/// reach it.
+const PATH_TSC: &str = r#"echo "tsc from PATH ran" >&2; exit 0"#;
 
 /// The version the tool map's biome stub prints.
 const TOOL_MAP_BIOME: &str = "Version: stub";
@@ -165,6 +176,8 @@ impl Fixture {
             ("gofmt", GOFMT),
             ("golangci-lint", GOLANGCI_LINT),
             ("govulncheck", GOVULNCHECK),
+            ("project-tsc", PROJECT_TSC),
+            ("tsc", PATH_TSC),
         ] {
             stubs.add(tool, body);
         }
@@ -396,6 +409,35 @@ fn js_lint_and_type_errors_block_with_located_findings() {
         [("src/index.ts".to_owned(), "TS2322".to_owned(), false)]
     );
     assert_eq!(result(&report, "js.test")["outcome"], "pass");
+    // The project's install of tsc ran, at the version it pins.
+    assert_eq!(tsc["tools"]["typescript"], "Version 5.9.3", "{tsc}");
+}
+
+#[test]
+fn a_tsc_the_install_did_not_provide_is_an_error_naming_the_install_not_the_one_on_path() {
+    let mut f = Fixture::new("js");
+    f.repo.write("tsc-not-installed", "");
+    f.repo.commit("test: an install that leaves tsc out");
+    // A tsc is on PATH, where a package manager's exec would find it.
+    assert!(f.stubs.dir().join("tsc").is_file());
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(result(&report, "js.install")["outcome"], "pass");
+    let tsc = result(&report, "js.typecheck");
+    assert_eq!(tsc["outcome"], "error", "{tsc}");
+    let summary = tsc["summary"].as_str().unwrap();
+    assert_eq!(
+        summary,
+        "`js.typecheck` runs only the project's own tsc (from typescript), but no \
+         `node_modules/.bin/tsc` is installed in `.` or a directory above it: `js.install` \
+         did not provide it. No other tsc is run in its place: declare typescript in the \
+         scope's package.json so that its install provides it"
+    );
+    // bun, which would run it, was probed; no tsc ran.
+    assert_eq!(
+        tools(tsc),
+        BTreeMap::from([("bun".to_owned(), "1.0.0-stub".to_owned())])
+    );
 }
 
 /// A solution-style `tsconfig.json`, as `tsc --init` and Vite write it, over
@@ -581,7 +623,11 @@ fn a_finding_in_one_scope_blocks_only_that_scope() {
 
 #[test]
 fn an_untouched_scope_is_served_from_the_cache() {
-    let f = Fixture::new("mixed");
+    let mut f = Fixture::new("mixed");
+    // As a JS project does: the install's `node_modules` (here, `web`'s
+    // tsc) is no input of any check.
+    f.repo.write(".gitignore", "node_modules/\n");
+    f.repo.commit("chore: ignore node_modules");
     let (code, first) = f.run(&[]);
     assert_eq!(code, 0, "{first}");
     assert!(outcomes(&first).values().all(|o| o == "pass"), "{first}");
@@ -617,6 +663,55 @@ fn an_untouched_scope_is_served_from_the_cache() {
         .collect();
     assert_eq!(cached, ["go.fmt@api"]);
     assert_eq!(result(&third, "js.biome@web")["outcome"], "pass");
+}
+
+#[test]
+fn a_fresh_checkout_serves_project_tools_from_the_cache_and_installs_once_the_tree_changes() {
+    let mut f = Fixture::new("js");
+    declare_biome(&mut f);
+    f.repo.write(".gitignore", "node_modules/\n");
+    f.repo.commit("chore: ignore node_modules");
+    let installs = || {
+        std::fs::read_to_string(f.stubs.dir().join("installs.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let (code, first) = f.run(&[]);
+    assert_eq!(code, 0, "{first}");
+    assert!(outcomes(&first).values().all(|o| o == "pass"), "{first}");
+    assert_eq!(installs(), 1);
+
+    // A fresh checkout with the result cache restored, as in CI: no
+    // `node_modules`, and the install is served from the cache, so it
+    // provides none. The project's tools are served from the cache too,
+    // naming the version their run's entry reported.
+    std::fs::remove_dir_all(f.repo.root().join("node_modules")).unwrap();
+    let (code, second) = f.run(&[]);
+    assert_eq!(code, 0, "{second}");
+    assert!(
+        outcomes(&second).values().all(|o| o == "cached"),
+        "{second}"
+    );
+    assert_eq!(installs(), 1);
+    assert!(!f.repo.root().join("node_modules").exists());
+    let tsc = result(&second, "js.typecheck");
+    assert_eq!(tsc["tools"]["typescript"], "Version 5.9.3", "{tsc}");
+    let biome = result(&second, "js.biome");
+    assert_eq!(biome["tools"]["@biomejs/biome"], PROJECT_BIOME, "{biome}");
+
+    // A change: the install runs, and each tool runs its installed entry.
+    let index = std::fs::read_to_string(f.repo.root().join("src/index.ts")).unwrap();
+    f.repo
+        .write("src/index.ts", format!("{index}export const one = 1;\n"));
+    let (code, third) = f.run(&[]);
+    assert_eq!(code, 0, "{third}");
+    assert!(outcomes(&third).values().all(|o| o == "pass"), "{third}");
+    assert_eq!(installs(), 2);
+    let tsc = result(&third, "js.typecheck");
+    assert_eq!(tsc["tools"]["typescript"], "Version 5.9.3", "{tsc}");
+    let biome = result(&third, "js.biome");
+    assert_eq!(biome["tools"]["@biomejs/biome"], PROJECT_BIOME, "{biome}");
 }
 
 /// `src/index.ts` with a `debugger` statement biome reports.
@@ -813,7 +908,11 @@ fn a_declared_biome_the_install_did_not_provide_is_an_error_not_the_tool_maps() 
          in `.` or a directory above it: `js.install` did not provide it. The project's \
          lockfile pins its version, so the tool map's is not run in its place"
     );
-    assert!(biome.get("tools").is_none(), "{biome}");
+    // bun, which would run it, was probed; no biome ran.
+    assert_eq!(
+        tools(biome),
+        BTreeMap::from([("bun".to_owned(), "1.0.0-stub".to_owned())])
+    );
 }
 
 #[test]

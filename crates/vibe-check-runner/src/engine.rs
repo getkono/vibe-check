@@ -25,11 +25,21 @@
 //!    `PATH` (bun, pnpm), installs first (pnpm) or asks the registry (npm).
 //!    A `package.json` that cannot be read, or a declared tool the install
 //!    did not provide, is an error, never the tool map's version in its
-//!    place. The version each tool reported is in the result and in the
-//!    cache key. A baseline run of such a check runs the head's entry, with
-//!    the head's `node_modules` linked into the merge-base checkout, which
-//!    has none; no installer runs there.
-//! 7. Inputs unchanged since a cached pass → cached.
+//!    place. tsc has no tool-map entry and always runs this way, so a scope
+//!    whose install did not provide it errors naming `js.install`. The
+//!    version each tool reported is in the result and in the cache key. A
+//!    baseline run of such a check runs the head's entry, with the head's
+//!    `node_modules` linked into the merge-base checkout, which has none;
+//!    no installer runs there.
+//! 7. Inputs unchanged since a cached pass → cached. A check that runs the
+//!    project's install of its tool asks the cache before looking for the
+//!    installed entry (step 6 comes after this one for it): a checkout
+//!    whose install was itself served from the cache has no
+//!    `node_modules`. Its pass is stored under that key, which names the
+//!    package but not its version, and under one that adds the version the
+//!    entry reported, and only by a run that ran the entry. The first key
+//!    exists only for a check whose inputs are every tracked file, the
+//!    lockfile that pinned that version among them.
 //! 8. Run `--fix` steps if asked, then the check's steps. A step that failed
 //!    because a tool could not be provisioned is an error, not a failure, and
 //!    so is a step whose tool says it ignored part of its configuration
@@ -37,7 +47,11 @@
 //!    That includes a repository's own command (a freshness command) whose
 //!    program is not installed, or is a mise shim that could not start it:
 //!    a freshness failure means the command ran and the tree differs, or
-//!    the command itself failed.
+//!    the command itself failed. A check whose steps rewrite tracked files
+//!    on purpose (`rust.msrv-fresh`'s `cargo generate-lockfile`) runs them
+//!    in a throwaway copy of the tree instead, removed when it finishes; a
+//!    copy that cannot be made is an error. Its baseline run gets its own
+//!    copy of the merge-base checkout, which later baseline runs share.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -323,6 +337,62 @@ fn link_installed(head: &Utf8Path, base: &Utf8Path, scope: &Utf8Path) -> Result<
     }
 }
 
+/// Copy `files` (paths relative to `root`, as the run lists the tree) from
+/// `root` into `dest`, for a check that runs in a throwaway copy
+/// ([`CheckDef::isolated`]). A file listed but gone from disk is left out,
+/// as it is from the tree; a symlink is copied as a link; a directory (a
+/// submodule checkout) is copied whole but for its `.git`. Anything that
+/// cannot be copied is an error: a partial copy is not the tree under test.
+///
+/// # Errors
+/// Where a file cannot be read or written.
+fn copy_tree(root: &Utf8Path, files: &[Utf8PathBuf], dest: &Utf8Path) -> Result<(), String> {
+    fn copy_one(from: &Utf8Path, to: &Utf8Path) -> std::io::Result<()> {
+        let meta = match from.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if meta.is_symlink() {
+            let target = from.read_link_utf8()?;
+            #[cfg(unix)]
+            return std::os::unix::fs::symlink(&target, to);
+            #[cfg(windows)]
+            return if from.is_dir() {
+                std::os::windows::fs::symlink_dir(&target, to)
+            } else {
+                std::os::windows::fs::symlink_file(&target, to)
+            };
+        }
+        if meta.is_dir() {
+            std::fs::create_dir_all(to)?;
+            let mut entries: Vec<Utf8PathBuf> = from
+                .read_dir_utf8()?
+                .map(|e| e.map(camino::Utf8DirEntry::into_path))
+                .collect::<std::io::Result<_>>()?;
+            entries.sort();
+            for entry in entries {
+                let Some(name) = entry.file_name() else {
+                    continue;
+                };
+                if name != ".git" {
+                    copy_one(&entry, &to.join(name))?;
+                }
+            }
+            return Ok(());
+        }
+        std::fs::copy(from, to).map(|_| ())
+    }
+    for file in files {
+        copy_one(&root.join(file), &dest.join(file))
+            .map_err(|e| format!("cannot copy {file} into a copy of the tree: {e}"))?;
+    }
+    Ok(())
+}
+
 /// The last lines of a process's output, stdout read as `format` would
 /// show it to a human.
 fn tail(output: &ProcessOutput, format: OutputFormat) -> String {
@@ -428,6 +498,52 @@ fn lockfile_hint(ecosystem: Ecosystem, stderr: &[u8]) -> Option<&'static str> {
          `cargo update --workspace` (`cargo generate-lockfile` where there is none) \
          and commit Cargo.lock",
     )
+}
+
+/// Why `def` runs the project's install of its tool, and why nothing else
+/// runs in its place, for an error saying that install could not run it.
+fn project_reason(def: &CheckDef, project: &ProjectTool) -> (String, String) {
+    if project.required {
+        (
+            format!(
+                "`{}` runs only the project's own {} (from {})",
+                def.check, project.tool, project.package
+            ),
+            format!(
+                "No other {} is run in its place: declare {} in the scope's package.json \
+                 so that its install provides it",
+                project.tool, project.package
+            ),
+        )
+    } else {
+        (
+            format!(
+                "`{}` declares {}",
+                package_json(&def.scope),
+                project.package
+            ),
+            "The project's lockfile pins its version, so the tool map's is not run in its place"
+                .to_owned(),
+        )
+    }
+}
+
+/// `def` routed to the project's own install of its tool: its steps, fix
+/// steps and solution steps (where it has its own) run the entry at `bin`.
+fn route(def: &CheckDef, project: &ProjectTool, bin: &str) -> CheckDef {
+    let mut routed = def.clone();
+    routed.steps = project.steps(bin);
+    routed.fix = project.fix_steps(bin);
+    if !project.solution.is_empty() {
+        routed.solution_steps = project.solution_steps(bin);
+    }
+    routed
+}
+
+/// `result` naming the version each tool reported.
+fn with_tools(mut result: CheckResult, versions: &[(String, String)]) -> CheckResult {
+    result.tools = versions.iter().cloned().collect();
+    result
 }
 
 /// Why a merge-base run says nothing about which head findings are new, if
@@ -542,47 +658,47 @@ impl Engine {
         }
     }
 
-    /// `def` routed to the project's own install of its tool, where the
-    /// scope's `package.json` declares the package that provides it
-    /// ([`ProjectTool`]): its steps and fix steps run the installed
-    /// `node_modules/.bin` entry by its resolved path ([`installed_bin`]),
-    /// which is returned beside it. `None` where the check has no project
-    /// tool or the package is not declared, and the check runs the tool
-    /// map's.
+    /// The project tool `def` runs from the project's own install
+    /// ([`ProjectTool`]): where the scope's `package.json` declares the
+    /// package that provides it, and always for a required one (tsc).
+    /// `None` where the check has no project tool or the package is not
+    /// declared, and the check runs the tool map's. Read from tracked files
+    /// alone, so it is known before the install's entry is looked for.
     ///
     /// # Errors
-    /// Where the `package.json` cannot be read ([`declares_package`]), or
-    /// it declares the package and no installed entry for it resolves: the
-    /// install was to provide it, and no other version runs instead.
-    fn project_route(&self, def: &CheckDef) -> Result<Option<(CheckDef, Utf8PathBuf)>, String> {
+    /// Where the `package.json` cannot be read ([`declares_package`]).
+    fn project_tool<'d>(&self, def: &'d CheckDef) -> Result<Option<&'d ProjectTool>, String> {
         let Some(project) = &def.project_tool else {
             return Ok(None);
         };
         let root = &self.prepared.root;
-        if !declares_package(&RepoFiles { root }, &def.scope, &project.package)? {
+        if !project.required
+            && !declares_package(&RepoFiles { root }, &def.scope, &project.package)?
+        {
             return Ok(None);
         }
-        let declared = format!(
-            "`{}` declares {}",
-            package_json(&def.scope),
-            project.package
-        );
-        let bin = installed_bin(root, &def.scope, &project.bin)
-            .map_err(|e| format!("{declared}, but its installed entry cannot be run: {e}"))?
+        Ok(Some(project))
+    }
+
+    /// The installed `node_modules/.bin` entry of `project`, by its
+    /// resolved path ([`installed_bin`]).
+    ///
+    /// # Errors
+    /// Where none resolves: the install was to provide it, and no other
+    /// version runs instead.
+    fn project_bin(&self, def: &CheckDef, project: &ProjectTool) -> Result<Utf8PathBuf, String> {
+        let (why, instead) = project_reason(def, project);
+        installed_bin(&self.prepared.root, &def.scope, &project.bin)
+            .map_err(|e| format!("{why}, but its installed entry cannot be run: {e}"))?
             .ok_or_else(|| {
                 format!(
-                    "{declared}, but no `{}` is installed in `{}` or a directory above it: \
-                     `{}` did not provide it. The project's lockfile pins its version, so \
-                     the tool map's is not run in its place",
+                    "{why}, but no `{}` is installed in `{}` or a directory above it: \
+                     `{}` did not provide it. {instead}",
                     project.shown_bin(),
                     def.scope,
                     instance_id("js.install", &def.scope),
                 )
-            })?;
-        let mut routed = def.clone();
-        routed.steps = project.steps(bin.as_str());
-        routed.fix = project.fix_steps(bin.as_str());
-        Ok(Some((routed, bin)))
+            })
     }
 
     /// The version the project's own install of a tool at `bin` reports,
@@ -599,12 +715,11 @@ impl Engine {
         let step = project.version_step(bin.as_str());
         let scope = def.scope.as_path();
         let tool = step.tool.as_deref();
-        let declared = format!("`{}` declares {}", package_json(scope), project.package);
+        let (reason, instead) = project_reason(def, project);
         let refused = |why: String| {
             format!(
-                "{declared}, but `{}` could not run the project's install of it ({why}); the \
-                 project's lockfile pins its version, so the tool map's is not run in its \
-                 place: check that the install provides it",
+                "{reason}, but `{}` could not run the project's install of it ({why}). \
+                 {instead}",
                 step.display()
             )
         };
@@ -858,6 +973,32 @@ impl Engine {
         }
     }
 
+    /// A throwaway copy of the tree under test, for an
+    /// [`CheckDef::isolated`] check: removed when the returned directory
+    /// drops. Canonical, for the reason [`Self::base_tree`] is.
+    async fn isolated_tree(&self) -> Result<(tempfile::TempDir, Utf8PathBuf), String> {
+        Self::copy_of(self.prepared.root.clone(), self.prepared.tracked.clone()).await
+    }
+
+    /// A throwaway copy of `files` under `root`, removed when the returned
+    /// directory drops; canonical, as [`Self::isolated_tree`] is.
+    async fn copy_of(
+        root: Utf8PathBuf,
+        files: Vec<Utf8PathBuf>,
+    ) -> Result<(tempfile::TempDir, Utf8PathBuf), String> {
+        let dir = tempfile::tempdir().map_err(|e| format!("no temporary directory: {e}"))?;
+        let at = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| "temporary directory is not UTF-8".to_owned())?
+            .canonicalize_utf8()
+            .map_err(|e| format!("cannot resolve the temporary directory: {e}"))?
+            .join("tree");
+        let target = at.clone();
+        tokio::task::spawn_blocking(move || copy_tree(&root, &files, &target))
+            .await
+            .map_err(|e| e.to_string())??;
+        Ok((dir, at))
+    }
+
     /// A checkout of the merge base, made once per run.
     async fn base_tree(&self) -> Result<Utf8PathBuf, String> {
         self.base_tree
@@ -915,10 +1056,6 @@ impl Engine {
                 return;
             }
         };
-        if routed && let Err(e) = link_installed(&self.prepared.root, &tree, &def.scope) {
-            result.baseline_unavailable(&e);
-            return;
-        }
         // The head's input list names files the pull request added; passed to
         // the base run they are missing there, so the tool fails differently
         // and the two runs can never compare. Keep only files the merge base has.
@@ -936,6 +1073,24 @@ impl Engine {
                 return;
             }
         };
+        // An isolated check rewrites tracked files, so its base run gets its
+        // own copy too: in the shared checkout it would change what every
+        // later baseline run reads there.
+        let (_copy, tree) = if def.isolated {
+            match Self::copy_of(tree, at_base.iter().cloned().collect()).await {
+                Ok((dir, at)) => (Some(dir), at),
+                Err(e) => {
+                    result.baseline_unavailable(&e);
+                    return;
+                }
+            }
+        } else {
+            (None, tree)
+        };
+        if routed && let Err(e) = link_installed(&self.prepared.root, &tree, &def.scope) {
+            result.baseline_unavailable(&e);
+            return;
+        }
         let files: Vec<Utf8PathBuf> = Self::operands(def, &self.input_files(def))
             .into_iter()
             .filter(|f| at_base.contains(f))
@@ -1019,18 +1174,20 @@ impl Engine {
         if let Err(why) = project::find(def, &self.prepared.root) {
             return make(Outcome::Error, why);
         }
-        // After the prerequisites: the project's install is what provides
-        // its own tool.
-        let routed = match self.project_route(def) {
-            Ok(routed) => routed,
+        let project = match self.project_tool(def) {
+            Ok(project) => project,
             Err(why) => return make(Outcome::Error, why),
         };
-        let is_routed = routed.is_some();
         // The cache key hashes the planned definition: the routed one names
         // the entry by its absolute path, which moves with the checkout. The
         // route is in the key through the versions, which name the package.
         let planned_def = def;
-        let def = routed.as_ref().map_or(def, |(routed, _)| routed);
+        // Until the cache has been asked, a routed check is its steps with
+        // the entry at its unresolved path: a checkout whose install was
+        // served from the cache has no `node_modules`, and needs none to
+        // serve this check's pass from it too.
+        let shown = project.map(|project| route(def, project, &project.shown_bin()));
+        let def = shown.as_ref().unwrap_or(def);
 
         let steps_tools: Vec<&str> = if self.options.fix {
             def.tools()
@@ -1047,60 +1204,101 @@ impl Engine {
                 Err(e) => return make(Outcome::Error, e),
             }
         }
-        if let Some((_, bin)) = &routed
-            && let Some(project) = &def.project_tool
-        {
-            match self.project_version(def, project, bin).await {
-                Ok(version) => versions.push((project.package.clone(), version)),
-                Err(e) => return make(Outcome::Error, e),
-            }
-        }
         // From here on every result names the version each tool reported.
-        let tools: BTreeMap<String, String> = versions.iter().cloned().collect();
-        let make = |outcome, summary: String| {
-            let mut result = make(outcome, summary);
-            result.tools.clone_from(&tools);
-            result
+        let made = |outcome, summary: String, versions: &[(String, String)]| {
+            with_tools(make(outcome, summary), versions)
         };
 
         let inputs = self.input_files(def);
         let files = Self::operands(def, &inputs);
         if def.steps.iter().any(|s| s.args.contains(&Arg::Files)) && files.is_empty() {
-            return make(Outcome::Pass, "no matching files".to_owned());
+            return made(Outcome::Pass, "no matching files".to_owned(), &versions);
         }
 
-        let key = if self.options.fix {
-            None
-        } else {
-            let (hashed, range) = match def.inputs {
-                Inputs::Files { .. } | Inputs::Repository => (self.hash_files(&inputs), None),
-                Inputs::CommitRange => (
-                    Vec::new(),
-                    self.prepared
-                        .merge_base
-                        .clone()
-                        .zip(self.head_sha().map(str::to_owned)),
-                ),
-                Inputs::Uncacheable => (Vec::new(), None),
-            };
+        let hashed = (!self.options.fix).then(|| match def.inputs {
+            Inputs::Files { .. } | Inputs::Repository => (self.hash_files(&inputs), None),
+            Inputs::CommitRange => (
+                Vec::new(),
+                self.prepared
+                    .merge_base
+                    .clone()
+                    .zip(self.head_sha().map(str::to_owned)),
+            ),
+            Inputs::Uncacheable => (Vec::new(), None),
+        });
+        let key_for = |tool_versions: Vec<(String, String)>| {
+            let (files, range) = hashed.clone()?;
             cache::key(
                 planned_def,
                 &KeyInputs {
-                    tool_versions: versions,
-                    files: hashed,
+                    tool_versions,
+                    files,
                     range,
                     env: self.key_env.clone(),
                 },
             )
         };
-        if let Some(key) = &key
-            && self.cache.get(key).is_some()
-        {
+        let cached =
+            |key: &Option<String>| key.as_ref().is_some_and(|k| self.cache.get(k).is_some());
+        // A routed check's pass is stored under two keys: this one, which a
+        // run can compute before the install's entry exists, and the one
+        // below, which adds the version the installed entry reported. Both
+        // are stored only by a run that ran the entry on these inputs, every
+        // tracked file among them, the lockfile that pinned it included.
+        // A check that hashes fewer files may miss the lockfile, so it gets
+        // no such key.
+        let mut keys = Vec::new();
+        if let Some(project) = project.filter(|_| planned_def.inputs == Inputs::Repository) {
+            let mut unresolved = versions.clone();
+            unresolved.push((project.package.clone(), "unresolved".to_owned()));
+            let key = key_for(unresolved);
+            // The cached pass names the version its run's entry reported.
+            if let Some(stored) = key.as_ref().and_then(|k| self.cache.get(k)) {
+                let mut shown = versions.clone();
+                shown.extend(
+                    stored
+                        .tools
+                        .get(&project.package)
+                        .map(|v| (project.package.clone(), v.clone())),
+                );
+                return made(
+                    Outcome::Cached,
+                    "inputs unchanged since a cached pass".to_owned(),
+                    &shown,
+                );
+            }
+            keys.extend(key);
+        }
+
+        // Past the cache: the project's install is what provides its own
+        // tool, and the check runs the entry it installed.
+        let routed = match project {
+            Some(project) => {
+                let bin = match self.project_bin(planned_def, project) {
+                    Ok(bin) => bin,
+                    Err(why) => return made(Outcome::Error, why, &versions),
+                };
+                let routed = route(planned_def, project, bin.as_str());
+                match self.project_version(&routed, project, &bin).await {
+                    Ok(version) => versions.push((project.package.clone(), version)),
+                    Err(e) => return made(Outcome::Error, e, &versions),
+                }
+                Some(routed)
+            }
+            None => None,
+        };
+        let is_routed = routed.is_some();
+        let def = routed.as_ref().unwrap_or(def);
+        let make = |outcome, summary: String| made(outcome, summary, &versions);
+
+        let key = key_for(versions.clone());
+        if cached(&key) {
             return make(
                 Outcome::Cached,
                 "inputs unchanged since a cached pass".to_owned(),
             );
         }
+        keys.extend(key);
 
         if self.options.fix && !def.fix.is_empty() {
             let fixed = self.run_steps(def, true, &self.prepared.root, &files).await;
@@ -1108,9 +1306,15 @@ impl Engine {
                 return make(Outcome::Error, format!("--fix: {}", fixed.summary));
             }
         }
-        let ran = self
-            .run_steps(def, false, &self.prepared.root, &files)
-            .await;
+        let ran = if def.isolated {
+            match self.isolated_tree().await {
+                Ok((_dir, tree)) => self.run_steps(def, false, &tree, &files).await,
+                Err(e) => return make(Outcome::Error, e),
+            }
+        } else {
+            self.run_steps(def, false, &self.prepared.root, &files)
+                .await
+        };
         let mut result = make(ran.outcome, ran.summary.clone());
         result.findings = ran.findings.clone();
         result.log = ran.log.clone();
@@ -1126,10 +1330,10 @@ impl Engine {
             result.outcome = Outcome::Waived;
             result.waiver = Some(waiver.clone());
         }
-        if let Some(key) = key
-            && let Ok(mut pending) = self.pending.lock()
-        {
-            pending.push((key, result.clone()));
+        if let Ok(mut pending) = self.pending.lock() {
+            for key in keys {
+                pending.push((key, result.clone()));
+            }
         }
         result
     }
@@ -1495,6 +1699,41 @@ mod tests {
             failed_at: Some((step, Some(code))),
             incomplete,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_copy_keeps_links_as_links_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = Utf8Path::from_path(tmp.path()).unwrap();
+        let root = tmp.join("root");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        let host = tmp.join("host-secret");
+        std::fs::write(&host, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&host, root.join("link")).unwrap();
+        let files: Vec<Utf8PathBuf> = ["src/lib.rs", "link", "gone"]
+            .iter()
+            .map(Utf8PathBuf::from)
+            .collect();
+
+        let dest = tmp.join("copy");
+        copy_tree(&root, &files, &dest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("src/lib.rs")).unwrap(),
+            "pub fn f() {}\n"
+        );
+        let link = dest.join("link");
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(link.read_link_utf8().unwrap(), host);
+        assert!(!dest.join("gone").exists());
+
+        // A destination under a regular file cannot be written: an error
+        // naming the file, never a partial copy taken as the tree.
+        let blocked = tmp.join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let err = copy_tree(&root, &files, &blocked.join("copy")).unwrap_err();
+        assert!(err.contains("cannot copy src/lib.rs"), "{err}");
     }
 
     #[test]

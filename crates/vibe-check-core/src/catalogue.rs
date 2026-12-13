@@ -377,6 +377,10 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// everything else has finished.
 pub const WORKTREE_WRITER: &str = "worktree";
 
+/// Where `rust.coverage` writes its lcov report, relative to the scope it
+/// runs in. dist/run.sh reads the same path for the action's output.
+const COVERAGE_LCOV: &str = "target/lcov.info";
+
 /// A fully described check, ready to run.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct CheckDef {
@@ -433,6 +437,15 @@ pub struct CheckDef {
     /// when `None`, so adding it moved no other check's cache key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_tool: Option<ProjectTool>,
+    /// Whether the steps run in a throwaway copy of the tree rather than in
+    /// the tree itself, for a check whose steps write tracked files on
+    /// purpose (`cargo generate-lockfile`) and must leave the committed ones
+    /// as they are. The copy holds every file the run reads as the tree:
+    /// tracked files, uncommitted edits included, and untracked files that
+    /// are not ignored. Left out of the serialized form when `false`, so
+    /// adding it moved no other check's cache key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
 }
 
 /// A check tool the project can pin itself, by declaring the package that
@@ -441,7 +454,8 @@ pub struct CheckDef {
 /// `package.json` declares [`ProjectTool::package`] in `dependencies`,
 /// `devDependencies` or `optionalDependencies`, the runner runs
 /// [`ProjectTool::steps`] (and [`ProjectTool::fix`]) instead of the check's
-/// own.
+/// own. A [`ProjectTool::required`] one has no other source: its steps
+/// always run the project's install.
 ///
 /// They run the installed `node_modules/.bin/<bin>` the runner resolved,
 /// by its path, never through the package manager's exec: `bun x
@@ -452,7 +466,8 @@ pub struct CheckDef {
 /// that would run a version the project did not pin.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct ProjectTool {
-    /// The tool-map id the project's install stands in for (`biome`).
+    /// The tool-map id the project's install stands in for (`biome`), or
+    /// the tool's name where it has none ([`Self::required`]: `tsc`).
     pub tool: String,
     /// The npm package that provides it (`@biomejs/biome`).
     pub package: String,
@@ -472,7 +487,22 @@ pub struct ProjectTool {
     /// The arguments that run instead of the check's steps.
     pub args: Vec<String>,
     /// The arguments that `--fix` runs instead of the check's fix steps.
+    /// Empty for a check with no fix.
     pub fix: Vec<String>,
+    /// The arguments that run instead of the check's solution steps
+    /// ([`CheckDef::solution_steps`]). Empty for a check with none. Left out
+    /// of the serialized form when empty, so adding it moved no other
+    /// check's cache key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub solution: Vec<Arg>,
+    /// Whether the check runs the project's install alone, declared or not:
+    /// no tool-map entry stands in for it (tsc), so a scope whose install
+    /// did not provide it is an error naming the install. Its steps are
+    /// then the check's own, shown with [`Self::shown_bin`]. Left out of the
+    /// serialized form when `false`, so adding it moved no other check's
+    /// cache key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
 }
 
 impl ProjectTool {
@@ -485,6 +515,11 @@ impl ProjectTool {
     /// The step that runs the entry at `bin` with `args`.
     #[must_use]
     pub fn step(&self, bin: &str, args: &[String]) -> Step {
+        self.step_with(bin, args.iter().cloned().map(Arg::Lit).collect())
+    }
+
+    /// [`Self::step`] with arguments that may be filled in at run time.
+    fn step_with(&self, bin: &str, args: Vec<Arg>) -> Step {
         let (program, lead) = match self.runtime.split_first() {
             Some((program, rest)) => (program.clone(), [rest, &[bin.to_owned()]].concat()),
             None => (bin.to_owned(), Vec::new()),
@@ -492,11 +527,7 @@ impl ProjectTool {
         Step {
             tool: Some(self.manager.clone()),
             program,
-            args: lead
-                .into_iter()
-                .chain(args.iter().cloned())
-                .map(Arg::Lit)
-                .collect(),
+            args: lead.into_iter().map(Arg::Lit).chain(args).collect(),
             env: BTreeMap::new(),
             with: Vec::new(),
         }
@@ -518,7 +549,20 @@ impl ProjectTool {
     /// `bin`.
     #[must_use]
     pub fn fix_steps(&self, bin: &str) -> Vec<Step> {
+        if self.fix.is_empty() {
+            return Vec::new();
+        }
         vec![self.step(bin, &self.fix)]
+    }
+
+    /// What runs instead of the check's solution steps, with the entry at
+    /// `bin`: none where it has none.
+    #[must_use]
+    pub fn solution_steps(&self, bin: &str) -> Vec<Step> {
+        if self.solution.is_empty() {
+            return Vec::new();
+        }
+        vec![self.step_with(bin, self.solution.clone())]
     }
 }
 
@@ -620,6 +664,7 @@ impl Builder {
             project_files: Vec::new(),
             solution_steps: Vec::new(),
             project_tool: None,
+            isolated: false,
         });
         let last = self.defs.len() - 1;
         &mut self.defs[last]
@@ -792,7 +837,16 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.output = OutputFormat::CargoDeny;
             def.baseline_default = true;
         }
-        if rust.msrv {
+        let msrv_build = || {
+            Step::cargo(
+                "cargo-hack",
+                &["hack", "check", "--rust-version", "--workspace"],
+            )
+            .arg(Arg::ExcludeWithoutRustVersion)
+            .lits(&["--message-format=json"])
+            .lits(features)
+        };
+        if rust.msrv.locked() {
             // The rust-version is a promise to the crate's users, who build
             // its library and binaries and never its tests, benches or
             // examples: those may use a newer toolchain, as their dev-only
@@ -813,19 +867,41 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "rust.msrv",
                 "build the library and binaries at the declared rust-version",
-                vec![
-                    Step::cargo(
-                        "cargo-hack",
-                        &["hack", "check", "--rust-version", "--workspace"],
-                    )
-                    .arg(Arg::ExcludeWithoutRustVersion)
-                    .lits(&["--message-format=json"])
-                    .lits(features),
-                ],
+                vec![msrv_build()],
                 all_files(),
             );
             def.output = OutputFormat::CargoJson;
             def.exclusive = Some("cargo".to_owned());
+        }
+        if rust.msrv.fresh() {
+            // What a downstream user of a published library builds is not the
+            // committed lockfile but a fresh resolution, and one building
+            // says nothing about the other. `generate-lockfile` resolves
+            // afresh, preferring the versions whose own rust-version the
+            // workspace's meets (`fallback`, resolver 3's default, set here
+            // so an older resolver setting resolves the same way; a cargo
+            // older than 1.84 ignores it and resolves as it always did). It
+            // writes `Cargo.lock`, so the steps run in a throwaway copy of
+            // the tree (`isolated`) and the committed one is never touched;
+            // the build after it is `--locked` to the lockfile just made.
+            // The registry moves under an unchanged tree, so a pass is never
+            // cached.
+            let def = b.add(
+                "rust.msrv-fresh",
+                "build the library and binaries at the declared rust-version against a \
+                 fresh MSRV-aware resolution",
+                vec![
+                    Step::new("cargo", "cargo", &["generate-lockfile"])
+                        .env("CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS", "fallback"),
+                    msrv_build(),
+                ],
+                Inputs::Uncacheable,
+            );
+            def.output = OutputFormat::CargoJson;
+            // Not for `target/`, which the copy has its own of, but for the
+            // MSRV toolchain `rust.msrv` would otherwise install alongside.
+            def.exclusive = Some("cargo".to_owned());
+            def.isolated = true;
         }
         if rust.semver {
             // cargo-semver-checks has no `--locked`, and resolves the
@@ -886,22 +962,58 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             // `--no-tests=pass` matches `rust.test` too. Doctests are not
             // measured under either runner, as `cargo llvm-cov` leaves them
             // out unless asked.
-            let step = match rust.test {
+            let test = match rust.test {
                 RustTest::Nextest => Step::cargo(
                     "cargo-llvm-cov",
-                    &["llvm-cov", "nextest", "--workspace", "--no-tests=pass"],
+                    &[
+                        "llvm-cov",
+                        "nextest",
+                        "--no-report",
+                        "--workspace",
+                        "--no-tests=pass",
+                    ],
                 )
                 .with("cargo-nextest"),
-                RustTest::Cargo | RustTest::None => {
-                    Step::cargo("cargo-llvm-cov", &["llvm-cov", "--workspace"])
-                }
+                RustTest::Cargo | RustTest::None => Step::cargo(
+                    "cargo-llvm-cov",
+                    &["llvm-cov", "--no-report", "--workspace"],
+                ),
+            };
+            // The tests run with `--no-report`, and two `report` steps
+            // read the profiles they left. A failing test fails the first
+            // step, so neither report runs.
+            //
+            // The first report is the lcov file, kept for CI to upload at a
+            // path relative to the scope: `target/` exists once
+            // cargo-llvm-cov has built into `target/llvm-cov-target`, and
+            // cargo-llvm-cov does not create the report's parent directory
+            // itself. The action publishes it as its `coverage-lcov` output
+            // (dist/run.sh). It comes first so a threshold failure keeps it.
+            //
+            // The second prints the summary table and applies the
+            // threshold. Asked of the lcov step, `--fail-under-lines` would
+            // exit 1 with nothing in the log but "report saved to", so a
+            // failure would show neither the measured percentage nor the
+            // threshold; here the table's TOTAL row is the log's last line
+            // and the step's command line names the threshold.
+            //
+            // `--failure-mode all` goes on both, since each merges the
+            // profiles: a test that kills a child process while it writes
+            // its profile leaves a `.profraw` that cannot be merged, and by
+            // default that one profile fails the check after every test
+            // passed. It still fails when no profile merges.
+            let report = |args: &[&str]| {
+                Step::cargo("cargo-llvm-cov", &["llvm-cov", "report", "--workspace"])
+                    .lits(&["--failure-mode", "all"])
+                    .lits(args)
             };
             let def = b.add(
                 "rust.coverage",
                 "line coverage threshold",
                 vec![
-                    step.lits(features)
-                        .lits(&["--fail-under-lines", &percent.to_string()]),
+                    test.lits(features),
+                    report(&["--lcov", "--output-path", COVERAGE_LCOV]),
+                    report(&["--fail-under-lines", &percent.to_string()]),
                 ],
                 all_files(),
             );
@@ -926,15 +1038,18 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
     // result cache key hashes: a scope switched to another package manager
     // never reuses a result cached under the old one.
     for (scope, settings) in js.units() {
-        let (pm, install, exec): (&str, &[&str], &[&str]) = match settings.package_manager {
+        // A project's own tool runs its installed `node_modules/.bin` entry
+        // under `runtime` ([`ProjectTool::runtime`]).
+        let (pm, install, runtime): (&str, &[&str], &[&str]) = match settings.package_manager {
             PackageManager::Bun => (
                 "bun",
                 &["install", "--frozen-lockfile"],
-                &["x", "--no-install"],
+                &["bun", "--no-install"],
             ),
-            PackageManager::Pnpm => ("pnpm", &["install", "--frozen-lockfile"], &["exec"]),
-            PackageManager::Npm => ("npm", &["ci"], &["exec", "--no", "--"]),
+            PackageManager::Pnpm => ("pnpm", &["install", "--frozen-lockfile"], &[]),
+            PackageManager::Npm => ("npm", &["ci"], &[]),
         };
+        let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
         let install_id = instance_id("js.install", &scope);
         let mut b = Builder {
             ecosystem: Ecosystem::Js,
@@ -953,11 +1068,6 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
         if settings.check == JsCheck::Biome {
             const CI: &[&str] = &["ci", "--reporter=github", "--colors=off", "."];
             const FIX: &[&str] = &["check", "--write", "."];
-            let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
-            let runtime: &[&str] = match settings.package_manager {
-                PackageManager::Bun => &["bun", "--no-install"],
-                PackageManager::Pnpm | PackageManager::Npm => &[],
-            };
             let def = b.add(
                 "js.biome",
                 "biome format and lint",
@@ -986,14 +1096,44 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
                 version: owned(&["--version"]),
                 args: owned(CI),
                 fix: owned(FIX),
+                solution: Vec::new(),
+                required: false,
             });
             def.requires = vec![install_id.clone()];
         }
         if settings.typecheck == JsTypecheck::Tsc {
+            const ARGS: &[&str] = &["--noEmit", "--pretty", "false"];
+            // tsc has no tool-map entry: it is always the scope's installed
+            // `node_modules/.bin/tsc`, from the `typescript` its lockfile
+            // pins, so the install comes first and one that did not provide
+            // it is an error naming the install. Never the package manager's
+            // exec, which can run a `tsc` from `PATH` or install first.
+            let project = ProjectTool {
+                tool: "tsc".to_owned(),
+                package: "typescript".to_owned(),
+                bin: "tsc".to_owned(),
+                manager: pm.to_owned(),
+                runtime: owned(runtime),
+                version: owned(&["--version"]),
+                args: owned(ARGS),
+                fix: Vec::new(),
+                // A solution-style tsconfig.json checks nothing itself, so
+                // `tsc --noEmit` passes over it having checked no file;
+                // build mode checks the projects it references. `-b` reads
+                // only the file it is given (no walking up), hence the
+                // explicit path; `--noEmit` with `-b` needs TypeScript 5.6,
+                // and an older one fails with TS5094 rather than passing.
+                solution: [Arg::Lit("-b".to_owned()), Arg::ProjectFile]
+                    .into_iter()
+                    .chain(owned(ARGS).into_iter().map(Arg::Lit))
+                    .collect(),
+                required: true,
+            };
+            let shown = project.shown_bin();
             let def = b.add(
                 "js.typecheck",
                 "tsc --noEmit",
-                vec![Step::new(pm, pm, exec).lits(&["tsc", "--noEmit", "--pretty", "false"])],
+                project.steps(&shown),
                 all_files(),
             );
             def.output = OutputFormat::Tsc;
@@ -1001,18 +1141,8 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             // `tsc --noEmit` with no tsconfig.json in reach prints its help
             // and exits 1: no project was checked, so that is no failure.
             def.project_files = vec!["tsconfig.json".to_owned()];
-            // A solution-style tsconfig.json checks nothing itself, so
-            // `tsc --noEmit` passes over it having checked no file; build
-            // mode checks the projects it references. `-b` reads only the
-            // file it is given (no walking up), hence the explicit path;
-            // `--noEmit` with `-b` needs TypeScript 5.6, and an older one
-            // fails with TS5094 rather than passing.
-            def.solution_steps = vec![
-                Step::new(pm, pm, exec)
-                    .lits(&["tsc", "-b"])
-                    .arg(Arg::ProjectFile)
-                    .lits(&["--noEmit", "--pretty", "false"]),
-            ];
+            def.solution_steps = project.solution_steps(&shown);
+            def.project_tool = Some(project);
         }
         if settings.test == JsTest::Script {
             let def = b.add(
@@ -1450,7 +1580,7 @@ pub fn build(config: &Config) -> Vec<CheckDef> {
 /// `vibe-check tools`.
 #[must_use]
 pub fn every_variant() -> Vec<CheckDef> {
-    use crate::config::{GoConfig, JsConfig, PythonConfig, PythonManager, RustConfig};
+    use crate::config::{GoConfig, JsConfig, Msrv, PythonConfig, PythonManager, RustConfig};
     let rust = |fmt, test| RustConfig {
         fmt,
         clippy: true,
@@ -1459,7 +1589,7 @@ pub fn every_variant() -> Vec<CheckDef> {
         docs: true,
         deny: true,
         advisories: true,
-        msrv: true,
+        msrv: Msrv::Both,
         semver: true,
         powerset: true,
         coverage: Some(80),
@@ -1557,6 +1687,7 @@ pub fn known_check_ids() -> Vec<&'static str> {
         "rust.docs",
         "rust.fmt",
         "rust.msrv",
+        "rust.msrv-fresh",
         "rust.powerset",
         "rust.semver",
         "rust.test",
@@ -1574,7 +1705,7 @@ mod tests {
             r#"
 version = 1
 [rust]
-msrv = true
+msrv = "both"
 semver = true
 powerset = true
 coverage = 80
@@ -1647,14 +1778,65 @@ command = ["cargo", "run", "--", "schema"]
         let def = defs.iter().find(|d| d.check == "js.typecheck").unwrap();
         assert_eq!(
             def.steps[0].display(),
-            "pnpm exec tsc --noEmit --pretty false"
+            "node_modules/.bin/tsc --noEmit --pretty false"
         );
         let solution: Vec<String> = def.solution_steps.iter().map(Step::display).collect();
         assert_eq!(
             solution,
-            ["pnpm exec tsc -b {project-file} --noEmit --pretty false"]
+            ["node_modules/.bin/tsc -b {project-file} --noEmit --pretty false"]
         );
         assert_eq!(def.tools(), ["pnpm"]);
+    }
+
+    #[test]
+    fn tsc_always_runs_the_scopes_installed_entry_never_a_package_managers_exec() {
+        let config = Config::parse(
+            "version = 1\n[js]\npackage-manager = \"bun\"\n\
+             [[js.scope]]\npath = \"app\"\n\
+             [[js.scope]]\npath = \"web\"\npackage-manager = \"npm\"\n",
+        )
+        .unwrap();
+        let defs = build(&config);
+        let tsc = |scope: &str| {
+            defs.iter()
+                .find(|d| d.check == "js.typecheck" && d.scope == scope)
+                .unwrap()
+        };
+        let app = tsc("app");
+        assert_eq!(app.requires, ["js.install@app"]);
+        let project = app.project_tool.as_ref().unwrap();
+        assert!(project.required);
+        assert_eq!(project.package, "typescript");
+        assert!(project.fix_steps("x").is_empty());
+        let bin = "/repo/app/node_modules/.bin/tsc";
+        let shown = |steps: &[Step]| steps.iter().map(Step::display).collect::<Vec<_>>();
+        assert_eq!(
+            shown(&project.steps(bin)),
+            [format!("bun --no-install {bin} --noEmit --pretty false")]
+        );
+        assert_eq!(
+            shown(&project.solution_steps(bin)),
+            [format!(
+                "bun --no-install {bin} -b {{project-file}} --noEmit --pretty false"
+            )]
+        );
+        assert_eq!(
+            project.version_step(bin).display(),
+            format!("bun --no-install {bin} --version")
+        );
+        assert_eq!(app.tools(), ["bun"]);
+        let web = tsc("web");
+        assert_eq!(
+            shown(&web.steps),
+            ["node_modules/.bin/tsc --noEmit --pretty false"]
+        );
+        assert_eq!(web.tools(), ["npm"]);
+        for def in [app, web] {
+            for step in def.steps.iter().chain(&def.solution_steps) {
+                let args = step.display();
+                assert!(!args.contains("exec") && !args.contains(" x "), "{args}");
+            }
+        }
     }
 
     #[test]
@@ -1718,11 +1900,12 @@ command = ["cargo", "run", "--", "schema"]
             format!("{bin} ci --reporter=github --colors=off .")
         );
         assert_eq!(step[0].tool.as_deref(), Some("pnpm"));
-        // Every other check's tool comes from the tool map alone.
+        // Every other check's tool comes from the tool map alone, but tsc,
+        // which only ever runs the project's install.
         for def in every_variant() {
             assert_eq!(
                 def.project_tool.is_some(),
-                def.check == "js.biome",
+                def.check == "js.biome" || def.check == "js.typecheck",
                 "{}",
                 def.check
             );
@@ -1809,6 +1992,53 @@ command = ["cargo", "run", "--", "schema"]
     }
 
     #[test]
+    fn msrv_modes_plan_the_locked_and_fresh_checks() {
+        let planned = |value: &str| -> Vec<String> {
+            build(&Config::parse(&format!("version = 1\n[rust]\nmsrv = {value}\n")).unwrap())
+                .into_iter()
+                .map(|d| d.check)
+                .filter(|c| c.starts_with("rust.msrv"))
+                .collect()
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(planned("false"), none);
+        assert_eq!(planned("true"), ["rust.msrv"]);
+        assert_eq!(planned("\"locked\""), ["rust.msrv"]);
+        assert_eq!(planned("\"fresh\""), ["rust.msrv-fresh"]);
+        assert_eq!(planned("\"both\""), ["rust.msrv", "rust.msrv-fresh"]);
+    }
+
+    #[test]
+    fn msrv_fresh_resolves_afresh_in_a_copy_and_is_never_cached() {
+        let defs = build(&Config::parse("version = 1\n[rust]\nmsrv = \"both\"\n").unwrap());
+        let locked = defs.iter().find(|d| d.check == "rust.msrv").unwrap();
+        let fresh = defs.iter().find(|d| d.check == "rust.msrv-fresh").unwrap();
+        assert!(!locked.isolated);
+        assert!(fresh.isolated);
+        assert_eq!(fresh.inputs, Inputs::Uncacheable);
+        let lines: Vec<String> = fresh.steps.iter().map(Step::display).collect();
+        assert_eq!(
+            lines,
+            [
+                "cargo generate-lockfile".to_owned(),
+                locked.steps[0].display()
+            ]
+        );
+        assert_eq!(
+            fresh.steps[0]
+                .env
+                .get("CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS")
+                .map(String::as_str),
+            Some("fallback")
+        );
+        assert_eq!(fresh.output, locked.output);
+        assert_eq!(fresh.exclusive, locked.exclusive);
+        // A check that runs in the tree is keyed exactly as before.
+        let json = serde_json::to_value(locked).unwrap();
+        assert!(json.get("isolated").is_none(), "{json}");
+    }
+
+    #[test]
     fn every_rust_check_covers_every_workspace_member() {
         let config = Config::parse(
             "version = 1\n[rust]\nmsrv = true\nsemver = true\npowerset = true\n\
@@ -1848,7 +2078,7 @@ command = ["cargo", "run", "--", "schema"]
     fn every_rust_check(test: &str) -> Vec<CheckDef> {
         build(
             &Config::parse(&format!(
-                "version = 1\n[rust]\ntest = \"{test}\"\nmsrv = true\nsemver = true\n\
+                "version = 1\n[rust]\ntest = \"{test}\"\nmsrv = \"both\"\nsemver = true\n\
                  powerset = true\ncoverage = 80\nunused-deps = true\n"
             ))
             .unwrap(),
@@ -1874,6 +2104,7 @@ command = ["cargo", "run", "--", "schema"]
                 "rust.deny",
                 "rust.advisories",
                 "rust.msrv",
+                "rust.msrv-fresh",
                 "rust.semver",
                 "rust.powerset",
                 "rust.coverage",
@@ -1884,6 +2115,12 @@ command = ["cargo", "run", "--", "schema"]
             for def in &defs {
                 // `cargo fmt` resolves nothing and takes no `--locked`.
                 if def.check == "rust.fmt" {
+                    continue;
+                }
+                // Rewriting the lockfile is the point of `rust.msrv-fresh`,
+                // in a copy of the tree (its own test).
+                if def.isolated {
+                    assert_eq!(def.check, "rust.msrv-fresh");
                     continue;
                 }
                 // `--fix` steps run before `steps`, so only a check step can
@@ -2433,11 +2670,26 @@ command = ["cargo", "run", "--", "schema"]
 
     #[test]
     fn coverage_runs_the_tests_with_the_configured_test_runner() {
+        // Every form writes the lcov report, then prints the summary and
+        // applies the threshold last.
+        let reports = [
+            "cargo llvm-cov report --workspace --locked --failure-mode all --lcov \
+             --output-path target/lcov.info",
+            "cargo llvm-cov report --workspace --locked --failure-mode all \
+             --fail-under-lines 80",
+        ];
+        let lines =
+            |def: &CheckDef| -> Vec<String> { def.steps.iter().map(Step::display).collect() };
+
         let def = rust_def("rust.coverage", "coverage = 80\n");
         assert_eq!(
-            def.steps[0].display(),
-            "cargo llvm-cov nextest --workspace --no-tests=pass --locked --all-features \
-             --fail-under-lines 80"
+            lines(&def),
+            [
+                "cargo llvm-cov nextest --no-report --workspace --no-tests=pass --locked \
+                 --all-features",
+                reports[0],
+                reports[1],
+            ]
         );
         assert_eq!(def.steps[0].with, ["cargo-nextest"]);
         assert_eq!(def.tools(), ["cargo-llvm-cov", "cargo-nextest"]);
@@ -2448,8 +2700,12 @@ command = ["cargo", "run", "--", "schema"]
                 &format!("test = \"{test}\"\ncoverage = 80\nfeatures = \"default\"\n"),
             );
             assert_eq!(
-                def.steps[0].display(),
-                "cargo llvm-cov --workspace --locked --fail-under-lines 80",
+                lines(&def),
+                [
+                    "cargo llvm-cov --no-report --workspace --locked",
+                    reports[0],
+                    reports[1],
+                ],
                 "{test}"
             );
             assert_eq!(def.tools(), ["cargo-llvm-cov"], "{test}");
