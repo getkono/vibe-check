@@ -374,10 +374,9 @@ fn gitlinks(tree: &Utf8Path) -> Result<Vec<(Utf8PathBuf, String)>, GitError> {
 /// error, never an empty directory and never a fetch.
 fn add_submodule_worktrees(head: &Utf8Path, tree: &Utf8Path) -> Result<(), GitError> {
     for (path, commit) in gitlinks(tree)? {
-        let source = head.join(&path);
-        if !source.join(".git").exists() {
+        let Some(source) = submodule_source(head, &path)? else {
             continue;
-        }
+        };
         let target = tree.join(&path);
         offline_git(
             &source,
@@ -404,6 +403,96 @@ fn add_submodule_worktrees(head: &Utf8Path, tree: &Utf8Path) -> Result<(), GitEr
         add_submodule_worktrees(&source, &target)?;
     }
     Ok(())
+}
+
+/// The head's checkout of the submodule at `path`, when the head has one
+/// that git may run in; `None` when the head never checked it out.
+///
+/// The head's tree is the pull request's, so it is untrusted: a pull request
+/// can replace a submodule path the merge base records with a symlink to any
+/// repository on the machine, and git run there would read from, and
+/// register a worktree in, that repository. So no component of `path` below
+/// `head` may be a symlink, the path must resolve inside `head`, and its
+/// `.git` must be a file whose `gitdir:` resolves under the head's own
+/// `modules` directory, where git keeps the repositories of the submodules
+/// it checked out. Anything else is an error, never a skip: skipping would
+/// leave the merge base without the submodule and every finding new.
+fn submodule_source(head: &Utf8Path, path: &Utf8Path) -> Result<Option<Utf8PathBuf>, GitError> {
+    let refuse = |why: String| GitError::Git(format!("submodule {path}: {why}"));
+    let io = |at: &Utf8Path, e: std::io::Error| refuse(format!("cannot read {at}: {e}"));
+    let mut source = head.to_owned();
+    for part in path.components() {
+        if !matches!(part, camino::Utf8Component::Normal(_)) {
+            return Err(refuse(
+                "the recorded path is not a plain relative path".into(),
+            ));
+        }
+        source.push(part);
+        match source.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io(&source, e)),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(refuse(format!(
+                    "{source} is a symbolic link in the head's checkout, and git is not run \
+                     through it"
+                )));
+            }
+            Ok(meta) if !meta.is_dir() => return Ok(None),
+            Ok(_) => {}
+        }
+    }
+    let dot_git = source.join(".git");
+    let meta = match dot_git.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(&dot_git, e)),
+        Ok(meta) => meta,
+    };
+    if !meta.is_file() {
+        return Err(refuse(format!(
+            "{dot_git} is not a gitfile; run `git submodule absorbgitdirs` so the head's \
+             repository holds the submodule's"
+        )));
+    }
+    let real_head = head.canonicalize_utf8().map_err(|e| io(head, e))?;
+    let real_source = source.canonicalize_utf8().map_err(|e| io(&source, e))?;
+    if !real_source.starts_with(&real_head) {
+        return Err(refuse(format!(
+            "{source} resolves outside the head's checkout"
+        )));
+    }
+    let text = std::fs::read_to_string(&dot_git).map_err(|e| io(&dot_git, e))?;
+    let Some(gitdir) = text.strip_prefix("gitdir: ").map(str::trim_end) else {
+        return Err(refuse(format!("{dot_git} does not name a gitdir")));
+    };
+    let gitdir = source
+        .join(gitdir)
+        .canonicalize_utf8()
+        .map_err(|e| refuse(format!("the gitdir {dot_git} names cannot be read: {e}")))?;
+    // A linked worktree keeps its submodules' repositories under its own git
+    // dir, a main checkout under the common one; for a main checkout the two
+    // are the same.
+    let dirs = run_git(
+        head,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    let dirs = std::str::from_utf8(&dirs)
+        .map_err(|_| GitError::NonUtf8Path(String::from_utf8_lossy(&dirs).into()))?;
+    let mut allowed = Vec::new();
+    for dir in dirs.lines().map(Utf8Path::new) {
+        let real = dir.canonicalize_utf8().map_err(|e| io(dir, e))?;
+        allowed.push(real.join("modules"));
+    }
+    if !allowed.iter().any(|modules| gitdir.starts_with(modules)) {
+        return Err(refuse(format!(
+            "its gitdir {gitdir} is outside the head's git directory"
+        )));
+    }
+    Ok(Some(source))
 }
 
 /// Remove the submodule checkouts [`add_submodule_worktrees`] made in
@@ -650,6 +739,67 @@ mod tests {
         add_worktree(repo.root(), &base, &at).unwrap();
         assert!(!at.join("vendor/lib/lib.txt").exists());
         remove_worktree(repo.root(), &at).unwrap();
+    }
+
+    /// How many worktrees `repo` has registered, its main one included.
+    fn worktrees(repo: &Utf8Path) -> usize {
+        let out = run_git(repo, &["worktree", "list", "--porcelain"]).unwrap();
+        String::from_utf8(out).unwrap().matches("worktree ").count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_submodule_path_is_an_error_and_git_never_runs_in_its_target() {
+        // `lib` holds the commit the merge base records, so git run through
+        // the symlink would succeed and register a worktree there.
+        let (repo, lib, base) = with_submodule();
+        let moved = repo.root().join("moved");
+        for link in ["vendor/lib", "vendor"] {
+            let at = repo.root().join(link);
+            std::fs::rename(&at, &moved).unwrap();
+            let target = if link == "vendor" {
+                moved.clone()
+            } else {
+                lib.root().to_owned()
+            };
+            std::os::unix::fs::symlink(&target, &at).unwrap();
+            let (_dir, out) = worktree_dir();
+            let err = add_worktree(repo.root(), &base, &out).unwrap_err();
+            assert!(
+                err.to_string().contains("is a symbolic link"),
+                "{link}: {err}"
+            );
+            assert!(!out.exists(), "{link}");
+            assert_eq!(worktrees(lib.root()), 1, "{link}");
+            assert!(
+                !repo
+                    .root()
+                    .join(".git/modules/vendor/lib/worktrees")
+                    .exists(),
+                "{link}"
+            );
+            std::fs::remove_file(&at).unwrap();
+            std::fs::rename(&moved, &at).unwrap();
+        }
+        // Restored, the same checkout succeeds.
+        let (_dir, out) = worktree_dir();
+        add_worktree(repo.root(), &base, &out).unwrap();
+        remove_worktree(repo.root(), &out).unwrap();
+    }
+
+    #[test]
+    fn a_submodule_gitdir_outside_the_heads_modules_is_an_error() {
+        let (repo, lib, base) = with_submodule();
+        std::fs::write(
+            repo.root().join("vendor/lib/.git"),
+            format!("gitdir: {}\n", lib.root().join(".git")),
+        )
+        .unwrap();
+        let (_dir, out) = worktree_dir();
+        let err = add_worktree(repo.root(), &base, &out).unwrap_err();
+        assert!(err.to_string().contains("outside the head's"), "{err}");
+        assert!(!out.exists());
+        assert_eq!(worktrees(lib.root()), 1);
     }
 
     #[test]

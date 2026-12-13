@@ -475,6 +475,32 @@ fn a_submodule_commit_the_head_does_not_hold_makes_the_baseline_unavailable() {
     assert!(summary.contains(&unfetched), "{summary}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_pull_request_that_symlinks_a_submodule_path_makes_the_baseline_unavailable() {
+    let (mut f, lib) = submodule_fixture();
+    f.repo.branch("feature");
+    // The pull request replaces the submodule with a symlink to another
+    // repository on the machine, one that holds the commit the merge base
+    // records, so git run through it would succeed there; and it adds a
+    // finding, so the baseline is consulted.
+    f.repo.git(&["rm", "--quiet", "--cached", "vendor/lib"]);
+    let at = f.repo.root().join("vendor/lib");
+    std::fs::remove_dir_all(&at).unwrap();
+    std::os::unix::fs::symlink(lib.root(), &at).unwrap();
+    f.repo.write("new.txt", "teh\n");
+    f.repo.commit("chore: link lib");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.typos");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("baseline unavailable"), "{summary}");
+    assert!(summary.contains("symbolic link"), "{summary}");
+    let listed = lib.git(&["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+}
+
 /// Only `repo.zizmor` runs, over one workflow file.
 const ZIZMOR_ONLY: &str = "version = 1
 [repo]

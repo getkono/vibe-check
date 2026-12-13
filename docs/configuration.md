@@ -273,7 +273,9 @@ counted as new.
 The merge-base checkout has the submodules your checkout has initialised,
 at the commits the merge base records, taken offline from the objects your
 checkout already holds. A recorded commit it does not hold is never fetched:
-the baseline is unavailable instead.
+the baseline is unavailable instead. So is a submodule path your checkout
+reaches through a symbolic link, or whose `.git` does not lead into your
+checkout's own git directory: git is never run there.
 
 `rust.advisories`, `go.vuln` and `repo.dependable` are baselined by default,
 because a new advisory against an old dependency is not the pull request's
