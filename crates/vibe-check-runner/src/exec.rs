@@ -16,6 +16,16 @@
 //! Children see an allowlist, not the parent's whole environment: a denylist
 //! means every new secret in CI is a leak until someone remembers it.
 //!
+//! # Timezone
+//!
+//! A plan sets no `TZ`, and `TZ` is not inherited, so a child's libc falls
+//! back to `/etc/localtime`, which is what the project's own `cargo test`
+//! sees on that host. Forcing `TZ=UTC` made a test that compares the clock's
+//! zone with `/etc/localtime` fail under vibe-check and pass without it.
+//! Passing the host's `TZ` through would make it part of the result-cache key
+//! as well; leaving it unset needs neither. vibe-check's own decisions never
+//! read a zone: they compare the head commit's committer date in UTC.
+//!
 //! # Git signing
 //!
 //! A test suite that runs `git commit` reads the developer's global git
@@ -167,13 +177,13 @@ pub struct ProcessPlan {
 }
 
 impl ProcessPlan {
-    /// A plan with a stable locale and timezone, git signing off
-    /// ([`GIT_SIGNING_OFF`]) and a one-hour limit.
+    /// A plan with a stable locale, the host's own timezone (no `TZ`; see
+    /// the module docs), git signing off ([`GIT_SIGNING_OFF`]) and a
+    /// one-hour limit.
     #[must_use]
     pub fn new(program: impl Into<String>, args: Vec<String>, cwd: Utf8PathBuf) -> Self {
         let mut env = BTreeMap::from([
             ("LC_ALL".to_owned(), "C".to_owned()),
-            ("TZ".to_owned(), "UTC".to_owned()),
             ("NO_COLOR".to_owned(), "1".to_owned()),
             ("CARGO_TERM_COLOR".to_owned(), "never".to_owned()),
         ]);
@@ -416,11 +426,24 @@ mod tests {
             ("AWS_SECRET_ACCESS_KEY".to_owned(), "secret".to_owned()),
             ("MISE_DATA_DIR".to_owned(), "/m".to_owned()),
         ];
-        let env = child_env(parent, &BTreeMap::from([("TZ".into(), "UTC".into())]));
+        let env = child_env(parent, &BTreeMap::from([("LC_ALL".into(), "C".into())]));
         assert_eq!(
             env.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["MISE_DATA_DIR", "PATH", "TZ"]
+            ["LC_ALL", "MISE_DATA_DIR", "PATH"]
         );
+    }
+
+    #[test]
+    fn a_check_sees_the_hosts_own_timezone_not_a_forced_one() {
+        let plan = ProcessPlan::new("cargo", Vec::new(), Utf8PathBuf::from("."));
+        assert!(!plan.env.contains_key("TZ"), "{:?}", plan.env);
+        let parent = [
+            ("PATH".to_owned(), "/bin".to_owned()),
+            ("TZ".to_owned(), "America/Toronto".to_owned()),
+        ];
+        let env = child_env(parent.clone(), &plan.env);
+        assert!(!env.contains_key("TZ"), "{env:?}");
+        assert!(!keyed_env(parent).iter().any(|(k, _)| k == "TZ"));
     }
 
     #[test]
