@@ -645,6 +645,54 @@ fn an_unchanged_tree_is_served_from_the_cache_and_a_change_misses_it() {
     assert_eq!(outcome_of(&seventh, "repo.typos"), "cached");
 }
 
+/// A typos stand-in that passes only when it sees the host's `FFMPEG_DIR`.
+const NEEDS_FFMPEG_DIR: &str = r#"if [ "$1" = "--version" ]; then echo "typos-stub 1.0"; exit 0; fi
+if [ "$FFMPEG_DIR" = "/opt/ffmpeg" ]; then exit 0; fi
+echo "a.txt:1:1: \`FFMPEG_DIR\` is unset" ; exit 2"#;
+
+#[test]
+fn a_variable_named_in_env_pass_reaches_the_check_and_keys_its_result() {
+    let host = [("FFMPEG_DIR", "/opt/ffmpeg")];
+    let unlisted = Fixture::new(TYPOS_ONLY);
+    unlisted.stubs.add("typos", NEEDS_FFMPEG_DIR);
+    let out = unlisted.run_with(&["--no-cache", "--format", "json"], &host);
+    assert_eq!(
+        outcome_of(&out, "repo.typos"),
+        "fail",
+        "not passed by default"
+    );
+
+    let f = Fixture::new(&format!("{TYPOS_ONLY}[env]\npass = [\"FFMPEG_DIR\"]\n"));
+    f.stubs.add("typos", NEEDS_FFMPEG_DIR);
+    let first = f.run_with(&["--format", "json"], &host);
+    assert_eq!(code(&first), 0, "{}{}", stdout(&first), stderr(&first));
+    assert_eq!(outcome_of(&first, "repo.typos"), "pass");
+    assert!(
+        !stdout(&first).contains("/opt/ffmpeg"),
+        "the value stays out of the report"
+    );
+    let second = f.run_with(&["--format", "json"], &host);
+    assert_eq!(outcome_of(&second, "repo.typos"), "cached");
+    let other = f.run_with(&["--format", "json"], &[("FFMPEG_DIR", "/opt/other")]);
+    assert_eq!(
+        outcome_of(&other, "repo.typos"),
+        "fail",
+        "a different value misses the cache"
+    );
+}
+
+#[test]
+fn a_secret_looking_name_in_env_pass_is_a_config_error() {
+    let f = Fixture::new(&format!("{TYPOS_ONLY}[env]\npass = [\"NPM_TOKEN\"]\n"));
+    let out = f.run(&["--no-cache"]);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        stderr(&out).contains("env.pass-secrets"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// `repo.freshness.gen` regenerates `generated.txt` from `source.in`; a
 /// `.in` file is invisible to the typos stub, the `.txt` it becomes is not.
 fn freshness_fixture() -> Fixture {

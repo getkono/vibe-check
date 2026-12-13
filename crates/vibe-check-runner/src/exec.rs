@@ -14,7 +14,10 @@
 //! # Environment
 //!
 //! Children see an allowlist, not the parent's whole environment: a denylist
-//! means every new secret in CI is a leak until someone remembers it.
+//! means every new secret in CI is a leak until someone remembers it. A
+//! repository widens it by name only, in `[env] pass` ([`passed_env`]); the
+//! engine reads those values once per run and sets them on each check's
+//! plan, and [`keyed_env`] keys on a hash of each.
 //!
 //! # Timezone
 //!
@@ -152,12 +155,38 @@ pub const GIT_SIGNING_OFF: &[(&str, &str)] = &[
 ];
 
 /// The inherited variables a cached result depends on, sorted: what
-/// [`child_env`] passes through from `parent`, less [`NOT_KEYED`].
+/// [`child_env`] passes through from `parent`, less [`NOT_KEYED`], and each
+/// variable the configuration passes through ([`passed_env`]), whose value
+/// enters as a hash so the key's inputs never hold it.
 #[must_use]
-pub fn keyed_env(parent: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
-    child_env(parent, &BTreeMap::new())
+pub fn keyed_env(
+    parent: impl IntoIterator<Item = (String, String)>,
+    pass: &[String],
+) -> Vec<(String, String)> {
+    let parent: Vec<(String, String)> = parent.into_iter().collect();
+    let mut keyed: BTreeMap<String, String> = child_env(parent.iter().cloned(), &BTreeMap::new())
         .into_iter()
         .filter(|(k, _)| !NOT_KEYED.contains(&k.as_str()))
+        .collect();
+    keyed.extend(passed_env(parent, pass).into_iter().map(|(k, v)| {
+        let hash = format!("blake3:{}", blake3::hash(v.as_bytes()).to_hex());
+        (k, hash)
+    }));
+    keyed.into_iter().collect()
+}
+
+/// The variables the configuration's `[env]` passes through, from `parent`:
+/// each name listed that is set there. Configuration validation already
+/// refused every name [`child_env`] inherits or a plan sets, so these add to
+/// a check's environment and replace nothing.
+#[must_use]
+pub fn passed_env(
+    parent: impl IntoIterator<Item = (String, String)>,
+    pass: &[String],
+) -> BTreeMap<String, String> {
+    parent
+        .into_iter()
+        .filter(|(k, _)| pass.contains(k))
         .collect()
 }
 
@@ -443,7 +472,7 @@ mod tests {
         ];
         let env = child_env(parent.clone(), &plan.env);
         assert!(!env.contains_key("TZ"), "{env:?}");
-        assert!(!keyed_env(parent).iter().any(|(k, _)| k == "TZ"));
+        assert!(!keyed_env(parent, &[]).iter().any(|(k, _)| k == "TZ"));
     }
 
     #[test]
@@ -467,7 +496,7 @@ mod tests {
         }
         // Fixed values, not inherited ones: the cache key does not see them.
         assert!(
-            keyed_env(parent)
+            keyed_env(parent, &[])
                 .iter()
                 .all(|(k, _)| !k.starts_with("GIT_"))
         );
@@ -497,12 +526,81 @@ mod tests {
             ("UV_CACHE_DIR".to_owned(), "/c".to_owned()),
             ("GITHUB_TOKEN".to_owned(), "secret".to_owned()),
         ];
-        let keyed = keyed_env(parent);
+        let keyed = keyed_env(parent, &[]);
         assert_eq!(
             keyed.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             ["CARGO_TARGET_DIR", "GOFLAGS", "RUSTFLAGS"]
         );
         assert!(NOT_KEYED.iter().all(|k| INHERITED.contains(k)));
+    }
+
+    #[test]
+    fn only_the_named_variables_pass_through() {
+        let parent = [
+            ("PATH".to_owned(), "/bin".to_owned()),
+            (
+                "PKG_CONFIG_PATH".to_owned(),
+                "/opt/ffmpeg/lib/pkgconfig".to_owned(),
+            ),
+            ("FFMPEG_DIR".to_owned(), "/opt/ffmpeg".to_owned()),
+            ("LD_LIBRARY_PATH".to_owned(), "/opt/lib".to_owned()),
+        ];
+        let pass = ["PKG_CONFIG_PATH".to_owned(), "UNSET_HERE".to_owned()];
+        assert_eq!(
+            passed_env(parent.clone(), &pass),
+            BTreeMap::from([(
+                "PKG_CONFIG_PATH".to_owned(),
+                "/opt/ffmpeg/lib/pkgconfig".to_owned()
+            )])
+        );
+        assert!(passed_env(parent, &[]).is_empty(), "nothing by default");
+    }
+
+    #[test]
+    fn a_passed_variable_moves_the_key_through_a_hash_of_its_value() {
+        let with = |value: &str| {
+            keyed_env(
+                [
+                    ("PATH".to_owned(), "/bin".to_owned()),
+                    ("FFMPEG_DIR".to_owned(), value.to_owned()),
+                ],
+                &["FFMPEG_DIR".to_owned()],
+            )
+        };
+        let a = with("/opt/ffmpeg-6");
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].0, "FFMPEG_DIR");
+        assert!(a[0].1.starts_with("blake3:"), "{a:?}");
+        assert!(!a[0].1.contains("ffmpeg"), "the value is never keyed raw");
+        assert_ne!(a, with("/opt/ffmpeg-7"));
+        assert_eq!(a, with("/opt/ffmpeg-6"));
+        assert!(
+            keyed_env([("FFMPEG_DIR".to_owned(), "/x".to_owned())], &[]).is_empty(),
+            "an unlisted variable is not keyed"
+        );
+    }
+
+    /// `[env]` validation lives in the core, which cannot see this module:
+    /// every name a child inherits or a plan sets must be one it refuses, so
+    /// a passed variable never replaces one of them.
+    #[test]
+    fn the_configuration_refuses_every_name_a_check_already_gets() {
+        use vibe_check_core::config::env_reserved;
+        let plan = ProcessPlan::new("x", Vec::new(), Utf8PathBuf::from("."));
+        let set = plan.env.keys().map(String::as_str);
+        let isolation = crate::tools::MISE_ISOLATION.iter().map(|(k, _)| *k);
+        for name in INHERITED
+            .iter()
+            .copied()
+            .chain(set)
+            .chain(isolation)
+            .chain(["MISE_CEILING_PATHS"])
+        {
+            assert!(env_reserved(name), "`{name}` is not reserved");
+        }
+        for prefix in INHERITED_PREFIXES {
+            assert!(env_reserved(&format!("{prefix}ANYTHING")), "{prefix}");
+        }
     }
 
     #[cfg(unix)]

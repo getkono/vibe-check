@@ -72,14 +72,15 @@ until = 2027-01-15
   `ignore` to opt out on purpose.
 - **Weakening is reported.** The file is read from the pull request's head, so
   a pull request can change its own checks. Every check disabled, waiver added,
-  baseline widened or ecosystem ignored relative to the merge base is listed in
-  the report.
+  baseline widened, ecosystem ignored or host variable passed through relative
+  to the merge base is listed in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is never passed, since a check runs pull-request
   code, and git commit and tag signing is turned off through `GIT_CONFIG_*`,
   so tests that run `git commit` pass locally under a global
-  `commit.gpgsign = true`.
+  `commit.gpgsign = true`. A build that needs more of the job's environment
+  names it in [`[env]`](#env).
 
 ## Check ids
 
@@ -103,6 +104,7 @@ ecosystem name (`rust`).
 | `ignore-paths` | list of strings | `[]` | Directory prefixes, relative to the root, whose manifests do not count when detecting ecosystems: fixtures, examples, generated trees. `node_modules`, `vendor`, `target`, `.venv` and `.mise` are always skipped. |
 | `baseline` | table of check id to bool | `{}` | Per-check baseline override; see [Baselines](#baselines). |
 | `waive` | array of tables | `[]` | Time-limited waivers; see [Waivers](#waivers). |
+| `env` | table | absent | Host environment variables passed through to checks; see [`[env]`](#env). |
 
 ## `[rust]`
 
@@ -329,6 +331,42 @@ path = "."
 [[go.scope]]
 path = "tools"
 ```
+
+## `[env]`
+
+A check sees a fixed allowlist of the caller's environment (`PATH`, `HOME`,
+`CI`, build flags such as `RUSTFLAGS`, cache locations), not all of it. A
+build that needs another variable the job sets, such as `PKG_CONFIG_PATH` for
+a system library, names it here:
+
+```toml
+[env]
+pass = ["PKG_CONFIG_PATH", "FFMPEG_DIR"]
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `env.pass` | list of strings | `[]` | Variable names passed from the environment vibe-check runs in to every check's commands, when set. A name that looks like a credential (it contains `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `SESSION` or `COOKIE` in any case, or starts with `SSH_`, `GPG` or `GNUPG`) is refused, and vibe-check exits 2. |
+| `env.pass-secrets` | list of strings | `[]` | Names that look like credentials, passed through anyway. Listing one here says on purpose that pull-request code may read it. |
+
+Only names are configured; each value comes from the environment of the run.
+Every passed variable that is set is part of the result-cache key, as a hash
+of its value, so a different value misses the cache; the value itself is
+never written to the key, the report or the cache-spec output. A name must be
+letters, digits and `_`, not starting with a digit, and appear in one list
+only.
+
+Names vibe-check sets or relies on itself are refused in both lists, and
+vibe-check exits 2: the allowlist above (a check already sees it), `LC_ALL`,
+`NO_COLOR` and `CARGO_TERM_COLOR` (every check is given fixed values), and
+any name starting with `MISE_`, `GIT_CONFIG`, `GITHUB_`, `ACTIONS_`,
+`RUNNER_` or `VIBE_CHECK_` (mise's isolation, git's injected configuration,
+and the CI job's own outputs and credentials). Names are compared without
+regard to case.
+
+A check runs the pull request's code, and the file is read from the pull
+request's head, so a name added to either list relative to the merge base is
+reported as [weakening](#rules).
 
 ## Baselines
 
