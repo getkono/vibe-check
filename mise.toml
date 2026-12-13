@@ -56,6 +56,15 @@ test -f deny.toml || { echo 'lint-deny: deny.toml is missing; cargo-deny would f
 cargo deny check bans
 """
 
+[tasks.lint-docs]
+description = "Build rustdoc with warnings denied"
+# The same command CI's `rust.docs` check runs (catalogue.rs), so a broken or
+# private intra-doc link fails here rather than first in CI. Not on the hk
+# pre-push hook: it is a second full compile of the workspace, and pre-push
+# stays at format, lint and test.
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --workspace --no-deps --all-features"
+
 [tasks.lint-actions]
 description = "Lint GitHub Actions workflows"
 # `act` is not reliable enough to gate on, so the workflows are linted
@@ -102,6 +111,7 @@ description = "Run all read-only quality checks"
 run = [
   { task = "format-check" },
   { task = "lint" },
+  { task = "lint-docs" },
   { task = "lint-actions" },
   { task = "lint-deny" },
   { task = "test" },
