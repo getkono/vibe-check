@@ -177,9 +177,92 @@ pub fn detect<'a>(
     detected
 }
 
+/// Directory names that hold test fixtures by convention. A manifest below
+/// one is sample input for a test, not a unit of the repository.
+pub const FIXTURE_DIRS: [&str; 3] = ["fixtures", "testdata", "__fixtures__"];
+
+/// The fixture trees holding a detected marker directory, for `init` to list
+/// in `ignore-paths` instead of scoping them.
+///
+/// A marker directory is a fixture when it lies under one of `excluded` (the
+/// root Cargo workspace's `exclude` entries, repository-relative), which
+/// yields that entry, or under a component named in [`FIXTURE_DIRS`], which
+/// yields the path through the first such component. The root is never a
+/// fixture. Only `init` consults this: at run time `ignore-paths` alone
+/// decides, so an explicit configuration still governs.
+#[must_use]
+pub fn fixture_paths(detected: &Detected, excluded: &[Utf8PathBuf]) -> BTreeSet<Utf8PathBuf> {
+    let mut fixtures = BTreeSet::new();
+    for dir in detected.roots.values().flatten() {
+        if dir == "." {
+            continue;
+        }
+        if let Some(exclude) = excluded.iter().find(|e| dir.starts_with(e)) {
+            fixtures.insert(exclude.clone());
+            continue;
+        }
+        let mut prefix = Utf8PathBuf::new();
+        for component in dir.components() {
+            prefix.push(component);
+            if FIXTURE_DIRS.contains(&component.as_str()) {
+                fixtures.insert(prefix);
+                break;
+            }
+        }
+    }
+    fixtures
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_trees_and_cargo_excludes_are_fixture_paths() {
+        let files = paths(&[
+            "Cargo.toml",
+            "crates/a/Cargo.toml",
+            "crates/a/tests/fixtures/sample-bun/package.json",
+            "crates/a/tests/fixtures/sample-py/pyproject.toml",
+            "bench/fixtures/go/go.mod",
+            "web/__fixtures__/app/package.json",
+            "samples/kit/package.json",
+            "testdata/pyproject.toml",
+            "web/package.json",
+        ]);
+        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[], &[]);
+        let found = fixture_paths(&detected, &[Utf8PathBuf::from("samples")]);
+        assert_eq!(
+            found,
+            BTreeSet::from(
+                [
+                    "bench/fixtures",
+                    "crates/a/tests/fixtures",
+                    "samples",
+                    "testdata",
+                    "web/__fixtures__",
+                ]
+                .map(Utf8PathBuf::from)
+            )
+        );
+        let ignored: Vec<Utf8PathBuf> = found.into_iter().collect();
+        let rest = detect(files.iter().map(Utf8PathBuf::as_path), &ignored, &[]);
+        assert_eq!(
+            rest.roots.keys().copied().collect::<Vec<_>>(),
+            [Ecosystem::Rust, Ecosystem::Js]
+        );
+        assert_eq!(
+            rest.roots[&Ecosystem::Js],
+            BTreeSet::from([Utf8PathBuf::from("web")])
+        );
+    }
+
+    #[test]
+    fn a_fixture_name_that_is_not_a_whole_component_is_not_a_fixture() {
+        let files = paths(&["my-fixtures/package.json", "testdata-gen/go.mod"]);
+        let detected = detect(files.iter().map(Utf8PathBuf::as_path), &[], &[]);
+        assert!(fixture_paths(&detected, &[]).is_empty());
+    }
 
     fn paths(list: &[&str]) -> Vec<Utf8PathBuf> {
         list.iter().map(Utf8PathBuf::from).collect()
