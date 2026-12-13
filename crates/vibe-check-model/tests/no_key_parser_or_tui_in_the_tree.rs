@@ -21,9 +21,10 @@
 //! `Cargo.lock` is **feature-accurate**, which is the whole reason this works.
 //! Cargo performs feature resolution when it writes the lock, so an optional
 //! dependency that no activated feature turns on never enters it. The proof is
-//! in the file itself: `karet-vcs`'s entry lists exactly `gix`, `imara-diff`,
-//! `karet-core` and `thiserror` — and *not* `ssh-key`, which is precisely the
-//! `dep:ssh-key` that `default-features = false` is switching off. If the lock
+//! in the file itself: `karet-vcs`'s entry lists exactly `command-group`, `gix`,
+//! `imara-diff`, `karet-filetype` and `thiserror` — and *not* `ssh-key`, which is
+//! precisely the `dep:ssh-key` that `default-features = false` is switching
+//! off. If the lock
 //! were a feature-independent union of every optional dependency, `ssh-key`
 //! would be sitting in it today.
 //!
