@@ -19,7 +19,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | [cargo-hack](https://github.com/taiki-e/cargo-hack) | check | `github:taiki-e/cargo-hack` | 0.6.48 | `rust.msrv`, `rust.powerset` |
 | [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) | check | `github:taiki-e/cargo-llvm-cov` | 0.9.4 | `rust.coverage` |
 | [cargo-nextest](https://nexte.st) | check | `aqua:nextest-rs/nextest/cargo-nextest` | 0.9.152 | `rust.test` |
-| [cargo-nightly](https://rust-lang.github.io/rustup/concepts/channels.html) | toolchain | native installer | repository pin | `rust.fmt` |
+| [cargo-nightly](https://rust-lang.github.io/rustup/concepts/channels.html) | toolchain | native installer | floats with rustup's current nightly | `rust.fmt` |
 | [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) | check | `github:obi1kenobi/cargo-semver-checks` | 0.52.0 | `rust.semver` |
 | [cargo-shear](https://github.com/Boshen/cargo-shear) | check | `github:Boshen/cargo-shear` | 1.14.1 | `rust.unused-deps` |
 | [convco](https://github.com/convco/convco) | check | `github:convco/convco` | 0.7.2 | `repo.commits` |

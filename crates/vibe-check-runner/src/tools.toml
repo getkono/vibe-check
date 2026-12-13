@@ -23,6 +23,7 @@ url         = "https://rustup.rs"
 # nightly rustfmt's) goes into the cache key, so a new nightly misses it.
 [cargo-nightly]
 kind        = "toolchain"
+floats      = "rustup's current nightly"
 bin         = "cargo"
 version     = ["cargo", "+nightly", "fmt", "--version"]
 description = "Rust nightly toolchain with rustfmt (rustup, `[rust] fmt = \"nightly\"`)"

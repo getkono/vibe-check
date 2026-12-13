@@ -34,6 +34,11 @@ pub struct ToolDef {
     /// The pinned version, for check tools.
     #[serde(default)]
     pub pin: Option<String>,
+    /// For a toolchain that ignores the repository's pin files, the channel
+    /// it floats with instead (`cargo-nightly` follows rustup's current
+    /// nightly, not `rust-toolchain.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floats: Option<String>,
     /// The executable whose presence means the tool is installed.
     pub bin: String,
     /// The command that prints the installed version.
@@ -694,7 +699,10 @@ mod tests {
     fn check_tools_are_pinned_and_toolchains_are_not() {
         for (id, def) in map().iter() {
             match def.kind {
-                ToolKind::Check => assert!(def.mise.is_some() && def.pin.is_some(), "{id}"),
+                ToolKind::Check => assert!(
+                    def.mise.is_some() && def.pin.is_some() && def.floats.is_none(),
+                    "{id}"
+                ),
                 ToolKind::Toolchain => assert!(def.mise.is_none() && def.pin.is_none(), "{id}"),
             }
             assert!(!def.version.is_empty(), "{id}");
