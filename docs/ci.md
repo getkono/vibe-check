@@ -53,7 +53,45 @@ The action:
    names;
 4. runs `vibe-check run --format github`, which annotates findings on the diff
    and writes a job summary;
-5. saves the caches, including after a failing run.
+5. saves the caches, including after a run where a check failed, as the
+   next section describes.
+
+### How the action caches
+
+The **result cache** is keyed on the head commit and saved after every run
+that reached the binary.
+
+The **dependency cache** (the build and tool directories `ci cache-spec`
+names) is saved under a key of the form
+`vibe-check-deps-<os>-<arch>-mise<version>-<inputs>-run<run id>-<attempt>`,
+where `<inputs>` hashes the lockfiles and pins the spec's keys hash. It is
+restored by prefix, newest first: an entry for the same inputs
+(`…-<inputs>-run`), else the newest entry for any inputs. Because the key is
+scoped to the run, a later save always takes precedence over an earlier one,
+so a cold entry is replaced rather than restored forever.
+
+A run saves the dependency cache only when all of these hold:
+
+- vibe-check exited 0 or 1. Exit 2 means the configuration was rejected and
+  nothing ran.
+- No check ended in ERROR. A check that could not run built nothing, and its
+  near-empty directories would be restored by every later run. The binary
+  writes this count (`errored`) to the step's outputs itself, from the report.
+- At least one check ran a tool (`executed`), rather than every result being
+  served from the result cache.
+- The restore did not already match an entry for the same inputs. That entry
+  was saved by a run that met every rule above, so saving again would only
+  duplicate it.
+
+So each set of inputs normally gets one entry, written by the first run
+that meets them. Concurrent first runs can each save one, and a pull request whose inputs
+differ from its base branch saves its own entry, which only that pull request
+and its later runs can restore. GitHub caps each repository's caches at 10 GB
+and evicts the least recently used entries beyond that, and any entry not
+read for 7 days. Entries for superseded lockfiles stop being restored once a
+newer one exists, so eviction takes them first. An entry saved before this
+scheme existed is never matched by the same-inputs prefix; it can still be
+restored as the cross-inputs fallback until the first run that saves replaces it.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -112,7 +150,10 @@ and their keys as JSON:
 ```
 
 Restore each entry before the run (exact `key` first, then each of
-`restore-keys` as a prefix) and save it afterwards, even when the run failed.
+`restore-keys` as a prefix) and save it afterwards, even when a check failed,
+but not when one ended in ERROR (`--format json` reports each outcome): such a
+run built nothing worth restoring. A key that never changes keeps the first
+entry saved under it, so prefer the run-scoped scheme the action uses.
 Keys hash lockfiles, toolchain pins and the tool map, never the time. Set
 `VIBE_CHECK_CACHE_DIR` to the same directory for `ci cache-spec` and for `run`
 so the result cache lands where you cache it.
