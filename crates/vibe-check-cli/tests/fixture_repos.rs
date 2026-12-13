@@ -599,6 +599,62 @@ fn init_writes_a_config_that_plans_and_refuses_to_overwrite() {
 }
 
 #[test]
+fn init_lists_fixtures_and_cargo_excluded_trees_in_ignore_paths() {
+    let mut repo = TestRepo::init();
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"crates/a/samples\"]\n",
+    );
+    repo.write("crates/a/Cargo.toml", "[package]\nname = \"a\"\n");
+    repo.write("crates/a/samples/sample-bun/package.json", "{}");
+    repo.write("crates/a/samples/sample-go/go.mod", "module x\n");
+    repo.write("bench/fixtures/py/pyproject.toml", "[project]\n");
+    repo.write("web/package.json", "{}");
+    repo.commit("chore: init");
+    let f = Fixture {
+        repo,
+        stubs: ToolStubs::new(),
+        home: tempfile::tempdir().unwrap(),
+    };
+    let out = f.sub(&["init"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let said = stdout(&out);
+    assert!(said.contains("detected: rust, js\n"), "{said}");
+    assert!(
+        said.contains(
+            "ignored as test fixtures (listed in `ignore-paths`): bench/fixtures, crates/a/samples"
+        ),
+        "{said}"
+    );
+    let written = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    assert!(
+        written.contains("ignore-paths = [\n  \"bench/fixtures\",\n  \"crates/a/samples\",\n]"),
+        "{written}"
+    );
+    assert!(
+        !written.contains("[python]") && !written.contains("[go]"),
+        "{written}"
+    );
+
+    let plan = f.sub(&["plan", "--format", "github-matrix"]);
+    assert_eq!(code(&plan), 0, "{}", stderr(&plan));
+    let matrix: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    let checks: Vec<&str> = matrix["include"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["check"].as_str().unwrap())
+        .collect();
+    assert!(checks.contains(&"js.test@web"), "{checks:?}");
+    assert!(
+        !checks
+            .iter()
+            .any(|c| c.contains("samples") || c.contains("fixtures")),
+        "{checks:?}"
+    );
+}
+
+#[test]
 fn schema_tools_and_cache_spec_print_json() {
     let f = Fixture::new(TYPOS_ONLY);
     for args in [

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_core::catalogue;
 use vibe_check_core::config::{self, Config};
-use vibe_check_core::ecosystem::detect;
+use vibe_check_core::ecosystem::{detect, fixture_paths};
 use vibe_check_core::{init, report};
 use vibe_check_runner::cache_spec::{self, SpecRequest};
 use vibe_check_runner::engine::{self, RunOptions};
@@ -395,10 +395,25 @@ fn write_new(path: &Utf8Path, text: &str, force: bool) -> Result<(), Failure> {
 
 fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
     let tracked = git::tracked_files(root).map_err(internal)?;
+    // A tracked root `Cargo.toml` may exclude trees from its workspace; those
+    // are fixtures as far as the proposed file is concerned.
+    let excluded = if tracked.iter().any(|p| p == "Cargo.toml") {
+        let manifest = root.join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| internal(format!("cannot read {manifest}: {e}")))?;
+        init::cargo_workspace_excludes(&text)
+    } else {
+        Vec::new()
+    };
     // No configuration exists yet, so there are no `[[go.scope]]` paths, and
-    // Go's skip names apply from the root.
-    let detected = detect(tracked.iter().map(Utf8PathBuf::as_path), &[], &[]);
-    let text = init::config_for(&detected);
+    // Go's skip names apply from the root. Fixture trees are found first and
+    // then left out, exactly as the `ignore-paths` written for them will
+    // leave them out at run time.
+    let everything = detect(tracked.iter().map(Utf8PathBuf::as_path), &[], &[]);
+    let fixtures = fixture_paths(&everything, &excluded);
+    let ignored: Vec<Utf8PathBuf> = fixtures.iter().cloned().collect();
+    let detected = detect(tracked.iter().map(Utf8PathBuf::as_path), &ignored, &[]);
+    let text = init::config_for(&detected, &fixtures);
     // The file written must be one this build accepts.
     Config::parse(&text).map_err(internal)?;
     let config_path = root.join(config::FILE_NAME);
@@ -424,6 +439,17 @@ fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
             found.join(", ")
         }
     );
+    if !ignored.is_empty() {
+        let _ = write!(
+            message,
+            "\nignored as test fixtures (listed in `ignore-paths`): {}",
+            ignored
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     print(&message);
     Ok(exit::EXIT_OK)
 }

@@ -5,7 +5,11 @@ documents every key. `vibe-check schema` prints the same thing as JSON Schema,
 and a test fails when a key or option exists in the schema but not here.
 
 `vibe-check init` writes a complete file for the ecosystems it detects, with
-every default spelled out.
+every default spelled out. A manifest under a directory named `fixtures`,
+`testdata` or `__fixtures__`, or under a path the root `Cargo.toml` lists in
+`[workspace] exclude`, is treated as a test fixture: `init` writes that tree to
+`ignore-paths` instead of scoping it, and names it in its output. At run time
+only `ignore-paths` decides, so edit the list if `init` guessed wrong.
 
 ```toml
 version = 1
