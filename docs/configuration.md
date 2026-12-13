@@ -65,7 +65,7 @@ ecosystem name (`rust`).
 | `python` | table | absent | Python checks. Required when a `pyproject.toml` is tracked. |
 | `go` | table | absent | Go checks. Required when a `go.mod` is tracked. |
 | `repo` | table | all defaults | Repository-wide checks. Applies whether or not the section is written. |
-| `ignore` | list of `"rust"`, `"js"`, `"python"`, `"go"`, `"repo"` | `[]` | Ecosystems that are detected but deliberately not checked: no section is required for them. A section that is present still runs. `"repo"` is accepted and has no effect. |
+| `ignore` | list of `"rust"`, `"js"`, `"python"`, `"go"`, `"repo"` | `[]` | Ecosystems that are detected but deliberately not checked: no section is required for them. A section that is present still runs. `"repo"` is rejected: the repository-wide checks are not detected, so turn them off one by one in [`[repo]`](#repo). |
 | `ignore-paths` | list of strings | `[]` | Directory prefixes, relative to the root, whose manifests do not count when detecting ecosystems: fixtures, examples, generated trees. `node_modules`, `vendor`, `target` and `.venv` are always skipped. |
 | `baseline` | table of check id to bool | `{}` | Per-check baseline override; see [Baselines](#baselines). |
 | `waive` | array of tables | `[]` | Time-limited waivers; see [Waivers](#waivers). |

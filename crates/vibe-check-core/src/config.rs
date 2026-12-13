@@ -502,6 +502,17 @@ impl Config {
                 found: self.version,
             });
         }
+        // Only language ecosystems are ever skipped by `ignore`, so `"repo"`
+        // would parse and change nothing: refuse it rather than let the file
+        // claim the repository-wide checks are off while they still run.
+        if self.ignore.contains(&Ecosystem::Repo) {
+            return Err(ConfigError::Invalid(
+                "`ignore` cannot list \"repo\": the repository-wide checks are not \
+                 detected, so there is nothing to ignore; turn individual checks off \
+                 in [repo] instead (for example `typos = false` or `deps = \"none\"`)"
+                    .to_owned(),
+            ));
+        }
         for waiver in &self.waive {
             if waiver.reason.trim().is_empty() {
                 return Err(ConfigError::Invalid(format!(
@@ -726,6 +737,19 @@ until = 2027-01-15
             Config::parse("version = 1\n[[waive]]\ncheck = \"x\"\nreason = \"r\"\n").is_err(),
             "`until` is required: a waiver with no end date is a permanent hole"
         );
+    }
+
+    #[test]
+    fn ignoring_repo_is_an_error_that_points_at_the_repo_section() {
+        let err = Config::parse("version = 1\nignore = [\"go\", \"repo\"]\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("[repo]"), "{err}");
+        for language in ["rust", "js", "python", "go"] {
+            assert!(
+                Config::parse(&format!("version = 1\nignore = [\"{language}\"]\n")).is_ok(),
+                "{language} must stay ignorable"
+            );
+        }
     }
 
     #[test]
