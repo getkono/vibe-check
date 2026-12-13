@@ -107,7 +107,7 @@ fn members_without_a_rust_version_are_excluded() {
     assert_eq!(
         f.hack_runs(),
         [
-            "cargo hack check --rust-version --workspace --exclude ffi --exclude xtask \
+            "cargo hack check --rust-version --workspace --locked --exclude ffi --exclude xtask \
              --message-format=json --all-features"
         ]
     );

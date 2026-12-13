@@ -399,6 +399,37 @@ fn incomparable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
     None
 }
 
+/// Whether `tracked` holds a `Cargo.lock` that cargo would use for a
+/// workspace at `scope`: in `scope` or any directory above it.
+fn commits_lockfile(tracked: &BTreeSet<Utf8PathBuf>, scope: &Utf8Path) -> bool {
+    let mut dir = Some(scope);
+    while let Some(at) = dir {
+        let lockfile = if at.as_str().is_empty() || at == "." {
+            Utf8PathBuf::from("Cargo.lock")
+        } else {
+            at.join("Cargo.lock")
+        };
+        if tracked.contains(&lockfile) {
+            return true;
+        }
+        dir = at.parent();
+    }
+    false
+}
+
+/// What to do about a cargo step that `--locked` stopped, if `stderr` is
+/// cargo saying so. Cargo's own hint (drop `--locked`, use `--offline`) is
+/// not something a user of these checks can do.
+fn lockfile_hint(ecosystem: Ecosystem, stderr: &[u8]) -> Option<&'static str> {
+    (ecosystem == Ecosystem::Rust
+        && String::from_utf8_lossy(stderr).contains("--locked was passed to prevent this"))
+    .then_some(
+        "Cargo.lock is missing or does not match the manifests: run \
+         `cargo update --workspace` (`cargo generate-lockfile` where there is none) \
+         and commit Cargo.lock",
+    )
+}
+
 /// Why a merge-base run says nothing about which head findings are new, if
 /// it does not: it errored, or it failed without a finding read from it
 /// while the head has findings (a base that cannot build, say, because a
@@ -752,7 +783,9 @@ impl Engine {
                 return StepsOutcome {
                     outcome: Outcome::Fail,
                     summary: if findings.is_empty() {
-                        format!("`{}` failed ({code})", step.display())
+                        let hint = lockfile_hint(def.ecosystem, &output.stderr)
+                            .map_or_else(String::new, |h| format!("; {h}"));
+                        format!("`{}` failed ({code}){hint}", step.display())
                     } else {
                         format!("{} finding(s) ({code})", findings.len())
                     },
@@ -904,7 +937,11 @@ impl Engine {
             result.apply_baseline(&BTreeMap::new(), None);
             return;
         }
-        let base = self.run_steps(def, false, &tree, &files).await;
+        let base = if def.ecosystem == Ecosystem::Rust && !commits_lockfile(&at_base, &def.scope) {
+            self.run_steps(&def.unlocked(), false, &tree, &files).await
+        } else {
+            self.run_steps(def, false, &tree, &files).await
+        };
         if let Some(why) = unavailable(head, &base) {
             result.baseline_unavailable(&why);
             return;
@@ -1445,6 +1482,41 @@ mod tests {
             failed_at: Some((step, Some(code))),
             incomplete,
         }
+    }
+
+    #[test]
+    fn a_lockfile_counts_in_the_scope_or_above_it() {
+        let tracked = |paths: &[&str]| -> BTreeSet<Utf8PathBuf> {
+            paths.iter().map(Utf8PathBuf::from).collect()
+        };
+        let root = tracked(&["Cargo.toml", "Cargo.lock"]);
+        assert!(commits_lockfile(&root, Utf8Path::new(".")));
+        assert!(commits_lockfile(&root, Utf8Path::new("crates/a")));
+        let nested = tracked(&["crates/Cargo.lock"]);
+        assert!(commits_lockfile(&nested, Utf8Path::new("crates/a")));
+        assert!(!commits_lockfile(&nested, Utf8Path::new(".")));
+        assert!(!commits_lockfile(&nested, Utf8Path::new("other")));
+        let below = tracked(&["crates/a/sub/Cargo.lock", "Cargo.toml"]);
+        assert!(!commits_lockfile(&below, Utf8Path::new("crates/a")));
+    }
+
+    #[test]
+    fn only_cargos_lockfile_refusal_gets_the_lockfile_hint() {
+        let missing = b"error: cannot create the lock file /r/Cargo.lock because --locked \
+                        was passed to prevent this\nhelp: to generate the lock file without \
+                        accessing the network, remove the --locked flag and use --offline instead.\n";
+        let stale = b"error: the lock file /r/Cargo.lock needs to be updated but --locked \
+                      was passed to prevent this\n";
+        for stderr in [&missing[..], &stale[..]] {
+            let hint = lockfile_hint(Ecosystem::Rust, stderr).unwrap();
+            assert!(hint.contains("cargo update --workspace"), "{hint}");
+            assert!(hint.contains("commit Cargo.lock"), "{hint}");
+        }
+        assert_eq!(lockfile_hint(Ecosystem::Python, missing), None);
+        assert_eq!(
+            lockfile_hint(Ecosystem::Rust, b"error[E0425]: cannot find value"),
+            None
+        );
     }
 
     #[test]

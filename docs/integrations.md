@@ -14,7 +14,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | [actionlint](https://github.com/rhysd/actionlint) | check | `aqua:rhysd/actionlint` | 1.7.12 | `repo.actionlint` |
 | [biome](https://biomejs.dev) | check | `aqua:biomejs/biome` | 2.6.10 | `js.biome` |
 | [bun](https://bun.sh) | fallback toolchain | `core:bun` | 1.4.5, unless the repository pins it | `js.biome`, `js.install`, `js.test`, `js.typecheck` |
-| [cargo](https://rustup.rs) | toolchain | native installer | repository pin | `rust.clippy`, `rust.docs`, `rust.fmt`, `rust.test` |
+| [cargo](https://rustup.rs) | toolchain | native installer | repository pin | `rust.clippy`, `rust.docs`, `rust.fmt`, `rust.semver`, `rust.test` |
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | check | `aqua:EmbarkStudios/cargo-deny` | 0.22.3 | `rust.advisories`, `rust.deny` |
 | [cargo-hack](https://github.com/taiki-e/cargo-hack) | check | `github:taiki-e/cargo-hack` | 0.6.48 | `rust.msrv`, `rust.powerset` |
 | [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) | check | `github:taiki-e/cargo-llvm-cov` | 0.9.4 | `rust.coverage` |
@@ -73,6 +73,6 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | `rust.fmt` | rust | rustfmt formatting | `cargo`, `cargo-nightly` | `rustfmt` |  |
 | `rust.msrv` | rust | build the library and binaries at the declared rust-version | `cargo-hack` | `cargo-json` |  |
 | `rust.powerset` | rust | every feature combination builds | `cargo-hack` | `cargo-json` |  |
-| `rust.semver` | rust | cargo-semver-checks against the merge base | `cargo-semver-checks` | `exit-code` |  |
+| `rust.semver` | rust | cargo-semver-checks against the merge base | `cargo`, `cargo-semver-checks` | `exit-code` |  |
 | `rust.test` | rust | tests with cargo-nextest, then doctests; tests with cargo test | `cargo`, `cargo-nextest` | `rust-tests` |  |
 | `rust.unused-deps` | rust | unused dependencies | `cargo-shear` | `exit-code` |  |
