@@ -17,7 +17,14 @@
 //!    command's own error lines. Each tool is probed through mise scoped to
 //!    that tool alone ([`Provisioner`]), so a pin no check needs cannot fail
 //!    a check, and a tool that could not be provisioned is never a pass or a
-//!    failure.
+//!    failure. A check whose tool the scope's package declares as a
+//!    dependency ([`ProjectTool`]) runs the project's own install of it,
+//!    through the package manager's no-install exec, at the version its
+//!    lockfile pins; a `package.json` that cannot be read, or a declared
+//!    tool the install did not provide, is an error, never the tool map's
+//!    version in its place. The version each tool reported is in the
+//!    result and in the cache key. A baseline run of such a check uses the
+//!    head's install, linked into the merge-base checkout, which has none.
 //! 7. Inputs unchanged since a cached pass → cached.
 //! 8. Run `--fix` steps if asked, then the check's steps. A step that failed
 //!    because a tool could not be provisioned is an error, not a failure, and
@@ -71,7 +78,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::{OnceCell, Semaphore};
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
-    Arg, CheckDef, Inputs, OutputFormat, PassWhen, Step, WORKTREE_WRITER,
+    Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, Step, WORKTREE_WRITER,
 };
 use vibe_check_core::ecosystem::Ecosystem;
 use vibe_check_core::plan::PlannedCheck;
@@ -87,8 +94,8 @@ use crate::prepare::Prepared;
 use crate::project::{self, ProjectFile};
 use crate::store::ResultCache;
 use crate::tools::{
-    NIGHTLY_TOOL, Provision, Provisioner, error_excerpt, provisioning_failure, rust_toolchain_dir,
-    which,
+    NIGHTLY_TOOL, Provision, Provisioner, RepoFiles, declares_package, error_excerpt,
+    provisioning_failure, rust_toolchain_dir, which,
 };
 
 /// Report format version.
@@ -259,6 +266,54 @@ struct Engine {
     pending: Mutex<Vec<(String, CheckResult)>>,
 }
 
+/// The first line a version command printed: on stdout, or on stderr where
+/// stdout is empty.
+fn version_line(out: &ProcessOutput) -> String {
+    let text = if out.stdout.is_empty() {
+        &out.stderr
+    } else {
+        &out.stdout
+    };
+    String::from_utf8_lossy(text)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+/// Give the merge-base checkout `base` the head's install for `scope`: its
+/// `node_modules` becomes a link to the one in the head checkout `head`, so
+/// a check routed to the project's own install of its tool runs the same
+/// binary over the merge base, where nothing was installed. A
+/// `node_modules` already there is kept, and a scope the merge base does
+/// not have is left for the run to report.
+///
+/// # Errors
+/// Where the link cannot be made.
+fn link_installed(head: &Utf8Path, base: &Utf8Path, scope: &Utf8Path) -> Result<(), String> {
+    let dir = base.join(scope);
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let link = dir.join("node_modules");
+    if link.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    let target = head.join(scope).join("node_modules");
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(&target, &link);
+    match made {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!(
+            "cannot link the head's {target} into the merge-base checkout: {e}"
+        )),
+    }
+}
+
 /// The last lines of a process's output, stdout read as `format` would
 /// show it to a human.
 fn tail(output: &ProcessOutput, format: OutputFormat) -> String {
@@ -427,25 +482,88 @@ impl Engine {
                 .plan(&self.prepared.root, scope, Some(tool), command, scope)?;
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
-            Ok(out) if out.succeeded() => {
-                let text = if out.stdout.is_empty() {
-                    out.stderr
-                } else {
-                    out.stdout
-                };
-                Ok(String::from_utf8_lossy(&text)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned())
-            }
+            Ok(out) if out.succeeded() => Ok(version_line(&out)),
             Ok(out) => Err(format!(
                 "`{}` is unavailable ({}); {hint}",
                 plan.display(),
                 error_excerpt(&tail(&out, OutputFormat::ExitCode))
             )),
             Err(e) => Err(format!("{e}; {hint}")),
+        }
+    }
+
+    /// `def` routed to the project's own install of its tool, where the
+    /// scope's `package.json` declares the package that provides it
+    /// ([`ProjectTool`]): its steps and fix steps are the project's. `None`
+    /// where the check has no project tool or the package is not declared,
+    /// and the check runs the tool map's.
+    ///
+    /// # Errors
+    /// Where the `package.json` cannot be read ([`declares_package`]).
+    fn project_route(&self, def: &CheckDef) -> Result<Option<CheckDef>, String> {
+        let Some(project) = &def.project_tool else {
+            return Ok(None);
+        };
+        let files = RepoFiles {
+            root: &self.prepared.root,
+        };
+        if !declares_package(&files, &def.scope, &project.package)? {
+            return Ok(None);
+        }
+        let mut routed = def.clone();
+        routed.steps.clone_from(&project.steps);
+        routed.fix.clone_from(&project.fix);
+        Ok(Some(routed))
+    }
+
+    /// The version the project's own install of a tool reports, through the
+    /// package manager's no-install exec, run in the check's scope.
+    ///
+    /// # Errors
+    /// Where the exec fails or prints nothing: the package is declared, so
+    /// the install was to provide it, and no other version runs instead.
+    async fn project_version(
+        &self,
+        def: &CheckDef,
+        project: &ProjectTool,
+    ) -> Result<String, String> {
+        let step = &project.version;
+        let scope = def.scope.as_path();
+        let tool = step.tool.as_deref();
+        let declared = format!(
+            "`{}` declares {}",
+            scope.join("package.json"),
+            project.package
+        );
+        let refused = |why: String| {
+            format!(
+                "{declared}, but `{}` could not run the project's install of it ({why}); the \
+                 project's lockfile pins its version, so the tool map's is not run in its \
+                 place: check that the install provides it",
+                step.display()
+            )
+        };
+        if let Some(e) = self.provisioner.pin_error(scope, tool) {
+            return Err(e.to_owned());
+        }
+        let args = self.expand(def, step, &self.prepared.root, None, &[], None)?;
+        let command = self.provisioner.command(scope, tool, &step.program, &args);
+        let mut plan = self
+            .provisioner
+            .plan(&self.prepared.root, scope, tool, command, scope)?;
+        plan.env.extend(step.env.clone());
+        plan.timeout = Duration::from_secs(600);
+        match self.exec.run(&plan).await {
+            Ok(out) if out.succeeded() => {
+                let version = version_line(&out);
+                if version.is_empty() {
+                    Err(refused("it printed no version".to_owned()))
+                } else {
+                    Ok(version)
+                }
+            }
+            Ok(out) => Err(refused(error_excerpt(&tail(&out, OutputFormat::ExitCode)))),
+            Err(e) => Err(refused(e.to_string())),
         }
     }
 
@@ -708,7 +826,15 @@ impl Engine {
     /// run that errored, or one that failed with no finding read from it
     /// while the head has some) is an error, never an empty base that
     /// would call every finding new without saying so.
-    async fn baseline(&self, def: &CheckDef, head: &StepsOutcome, result: &mut CheckResult) {
+    /// `routed` says whether `def` runs the project's own install of its
+    /// tool, which the merge-base checkout then borrows from the head.
+    async fn baseline(
+        &self,
+        def: &CheckDef,
+        routed: bool,
+        head: &StepsOutcome,
+        result: &mut CheckResult,
+    ) {
         let tree = match self.base_tree().await {
             Ok(tree) => tree,
             Err(e) => {
@@ -716,6 +842,10 @@ impl Engine {
                 return;
             }
         };
+        if routed && let Err(e) = link_installed(&self.prepared.root, &tree, &def.scope) {
+            result.baseline_unavailable(&e);
+            return;
+        }
         // The head's input list names files the pull request added; passed to
         // the base run they are missing there, so the tool fails differently
         // and the two runs can never compare. Keep only files the merge base has.
@@ -810,6 +940,14 @@ impl Engine {
         if let Err(why) = project::find(def, &self.prepared.root) {
             return make(Outcome::Error, why);
         }
+        // After the prerequisites: the project's install is what provides
+        // its own tool.
+        let routed = match self.project_route(def) {
+            Ok(routed) => routed,
+            Err(why) => return make(Outcome::Error, why),
+        };
+        let is_routed = routed.is_some();
+        let def = routed.as_ref().unwrap_or(def);
 
         let steps_tools: Vec<&str> = if self.options.fix {
             def.tools()
@@ -826,6 +964,19 @@ impl Engine {
                 Err(e) => return make(Outcome::Error, e),
             }
         }
+        if is_routed && let Some(project) = &def.project_tool {
+            match self.project_version(def, project).await {
+                Ok(version) => versions.push((project.package.clone(), version)),
+                Err(e) => return make(Outcome::Error, e),
+            }
+        }
+        // From here on every result names the version each tool reported.
+        let tools: BTreeMap<String, String> = versions.iter().cloned().collect();
+        let make = |outcome, summary: String| {
+            let mut result = make(outcome, summary);
+            result.tools.clone_from(&tools);
+            result
+        };
 
         let files = self.input_files(def);
         if def.steps.iter().any(|s| s.args.contains(&Arg::Files)) && files.is_empty() {
@@ -879,7 +1030,7 @@ impl Engine {
         result.log = ran.log.clone();
 
         if result.outcome == Outcome::Fail && planned.baseline {
-            self.baseline(def, &ran, &mut result).await;
+            self.baseline(def, is_routed, &ran, &mut result).await;
         }
         if result.outcome.is_blocking()
             && let Some(waiver) = self.prepared.waivers.for_check(def)

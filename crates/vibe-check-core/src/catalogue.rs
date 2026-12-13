@@ -382,6 +382,36 @@ pub struct CheckDef {
     /// form when empty, so adding it moved no other check's cache key.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub solution_steps: Vec<Step>,
+    /// The project's own install of the check's tool, run instead of the tool
+    /// map's where the scope's package declares it. `None` for a check whose
+    /// tool always comes from the tool map. Left out of the serialized form
+    /// when `None`, so adding it moved no other check's cache key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_tool: Option<ProjectTool>,
+}
+
+/// A check tool the project can pin itself, by declaring the package that
+/// provides it as a dependency of the scope's package: the repository's pin
+/// wins, and for a JS tool its lockfile is that pin. Where the scope's
+/// `package.json` declares [`ProjectTool::package`] in `dependencies`,
+/// `devDependencies` or `optionalDependencies`, the runner runs
+/// [`ProjectTool::steps`] (and [`ProjectTool::fix`]) instead of the check's
+/// own, which run the installed binary through the package manager's
+/// no-install exec. A declared package the install did not provide is an
+/// error, never a fall back to the tool map: that would run a version the
+/// project did not pin.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct ProjectTool {
+    /// The tool-map id the project's install stands in for (`biome`).
+    pub tool: String,
+    /// The npm package that provides it (`@biomejs/biome`).
+    pub package: String,
+    /// Prints the installed binary's version.
+    pub version: Step,
+    /// What runs instead of the check's steps.
+    pub steps: Vec<Step>,
+    /// What `--fix` runs instead of the check's fix steps.
+    pub fix: Vec<Step>,
 }
 
 impl CheckDef {
@@ -408,6 +438,11 @@ impl CheckDef {
             .iter()
             .chain(&self.fix)
             .chain(&self.solution_steps)
+            .chain(
+                self.project_tool
+                    .iter()
+                    .flat_map(|p| std::iter::once(&p.version).chain(&p.steps).chain(&p.fix)),
+            )
             .flat_map(Step::tools)
             .collect();
         tools.sort_unstable();
@@ -456,6 +491,7 @@ impl Builder {
             requires: Vec::new(),
             project_files: Vec::new(),
             solution_steps: Vec::new(),
+            project_tool: None,
         });
         let last = self.defs.len() - 1;
         &mut self.defs[last]
@@ -816,18 +852,29 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
         );
         def.exclusive = Some(format!("js-install:{}", def.scope));
         if settings.check == JsCheck::Biome {
+            const CI: &[&str] = &["ci", "--reporter=github", "--colors=off", "."];
+            const FIX: &[&str] = &["check", "--write", "."];
+            let installed = |args: &[&str]| Step::new(pm, pm, exec).lits(&["biome"]).lits(args);
             let def = b.add(
                 "js.biome",
                 "biome format and lint",
-                vec![Step::new(
-                    "biome",
-                    "biome",
-                    &["ci", "--reporter=github", "--colors=off", "."],
-                )],
+                vec![Step::new("biome", "biome", CI)],
                 js_inputs(),
             );
             def.output = OutputFormat::Biome;
-            def.fix = vec![Step::new("biome", "biome", &["check", "--write", "."])];
+            def.fix = vec![Step::new("biome", "biome", FIX)];
+            // A project that declares biome runs the version its lockfile
+            // pins, from its own install, so the install comes first. It is
+            // required either way: whether the package is declared is read
+            // at run time, after the plan is made.
+            def.project_tool = Some(ProjectTool {
+                tool: "biome".to_owned(),
+                package: "@biomejs/biome".to_owned(),
+                version: installed(&["--version"]),
+                steps: vec![installed(CI)],
+                fix: vec![installed(FIX)],
+            });
+            def.requires = vec![install_id.clone()];
         }
         if settings.typecheck == JsTypecheck::Tsc {
             let def = b.add(
@@ -1434,6 +1481,62 @@ command = ["cargo", "run", "--", "schema"]
             ["pnpm exec tsc -b {project-file} --noEmit --pretty false"]
         );
         assert_eq!(def.tools(), ["pnpm"]);
+    }
+
+    #[test]
+    fn a_declared_biome_runs_through_the_scopes_own_package_manager() {
+        let config = Config::parse(
+            "version = 1\n[js]\npackage-manager = \"bun\"\n\
+             [[js.scope]]\npath = \"app\"\n\
+             [[js.scope]]\npath = \"web\"\npackage-manager = \"npm\"\n",
+        )
+        .unwrap();
+        let defs = build(&config);
+        let biome = |scope: &str| {
+            defs.iter()
+                .find(|d| d.check == "js.biome" && d.scope == scope)
+                .unwrap()
+        };
+        let root = biome("app");
+        assert_eq!(
+            root.steps[0].display(),
+            "biome ci --reporter=github --colors=off ."
+        );
+        assert_eq!(root.requires, ["js.install@app"]);
+        let project = root.project_tool.as_ref().unwrap();
+        assert_eq!(
+            (project.tool.as_str(), project.package.as_str()),
+            ("biome", "@biomejs/biome")
+        );
+        assert_eq!(
+            project.version.display(),
+            "bun x --no-install biome --version"
+        );
+        let shown = |steps: &[Step]| steps.iter().map(Step::display).collect::<Vec<_>>();
+        assert_eq!(
+            shown(&project.steps),
+            ["bun x --no-install biome ci --reporter=github --colors=off ."]
+        );
+        assert_eq!(
+            shown(&project.fix),
+            ["bun x --no-install biome check --write ."]
+        );
+        let web = biome("web");
+        assert_eq!(web.requires, ["js.install@web"]);
+        assert_eq!(
+            web.project_tool.as_ref().unwrap().version.display(),
+            "npm exec --no -- biome --version"
+        );
+        assert_eq!(web.tools(), ["biome", "npm"]);
+        // Every other check's tool comes from the tool map alone.
+        for def in every_variant() {
+            assert_eq!(
+                def.project_tool.is_some(),
+                def.check == "js.biome",
+                "{}",
+                def.check
+            );
+        }
     }
 
     #[test]

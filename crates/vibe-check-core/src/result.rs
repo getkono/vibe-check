@@ -248,6 +248,12 @@ pub struct CheckResult {
     /// happened: a waived ERROR still ran nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waived_outcome: Option<Outcome>,
+    /// Each tool the check ran, to the version it reported: by tool-map id
+    /// for a tool the tool map (or the repository's mise pin) provides, and
+    /// by package name (`@biomejs/biome`) for the project's own install of
+    /// it. Empty where the check stopped before its tools were probed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, String>,
     /// Wall-clock duration in milliseconds. Display only.
     #[serde(default)]
     pub duration_ms: u64,
@@ -266,6 +272,7 @@ impl CheckResult {
             log: String::new(),
             waiver: None,
             waived_outcome: None,
+            tools: BTreeMap::new(),
             duration_ms: 0,
         }
     }
