@@ -270,24 +270,174 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
     Ok(changes)
 }
 
-/// Check out `rev` detached at `dir`, which must not exist yet.
+/// Check out `rev` detached at `dir`, which must not exist yet, with every
+/// submodule `root` has checked out populated at the commit `rev` records
+/// for it (see [`add_submodule_worktrees`]). On a failure nothing is left
+/// behind.
 ///
 /// # Errors
-/// [`GitError`] when git refuses.
+/// [`GitError`] when git refuses, or a submodule cannot be checked out at
+/// the commit `rev` records from the objects `root` already holds.
 pub fn add_worktree(root: &Utf8Path, rev: &str, dir: &Utf8Path) -> Result<(), GitError> {
     run_git(
         root,
         &["worktree", "add", "--detach", "--quiet", dir.as_str(), rev],
-    )
-    .map(|_| ())
+    )?;
+    if let Err(e) = add_submodule_worktrees(root, dir) {
+        let _ = remove_worktree(root, dir);
+        return Err(e);
+    }
+    Ok(())
 }
 
-/// Remove a worktree made by [`add_worktree`].
+/// Remove a worktree made by [`add_worktree`], its submodule checkouts first.
 ///
 /// # Errors
 /// [`GitError`] when git refuses.
 pub fn remove_worktree(root: &Utf8Path, dir: &Utf8Path) -> Result<(), GitError> {
-    run_git(root, &["worktree", "remove", "--force", dir.as_str()]).map(|_| ())
+    // Removing the outer worktree alone deletes the submodule checkouts'
+    // files but leaves each one registered, as a stale worktree, in the
+    // head's `.git/modules`; the next run's checkout at that path would
+    // then be refused.
+    let nested = remove_submodule_worktrees(dir);
+    run_git(root, &["worktree", "remove", "--force", dir.as_str()])?;
+    nested
+}
+
+/// A git command against a submodule's repository: offline, hookless, and
+/// unable to fetch a missing object.
+///
+/// A baseline must not reach the network where the head did not, and the
+/// URLs a pull request's `.gitmodules` names are untrusted, so nothing here
+/// reads `.gitmodules`, runs a `submodule.<name>.update` command, or fetches:
+/// `protocol.allow=never` refuses every transport, and `GIT_NO_LAZY_FETCH`
+/// stops a partial clone from fetching an object on demand. Hooks are off so
+/// a checkout runs no `post-checkout` from the submodule's repository.
+fn offline_git(dir: &Utf8Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let out = git(dir)
+        .args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .map_err(|e| GitError::Git(format!("cannot run git: {e}")))?;
+    if !out.status.success() {
+        return Err(GitError::Git(format!(
+            "git {} in {dir} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+/// The submodules `tree`'s index records: each path with the commit
+/// recorded for it.
+fn gitlinks(tree: &Utf8Path) -> Result<Vec<(Utf8PathBuf, String)>, GitError> {
+    let out = run_git(tree, &["ls-files", "--stage", "-z"])?;
+    let mut links = Vec::new();
+    for raw in out.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let entry = std::str::from_utf8(raw)
+            .map_err(|_| GitError::NonUtf8Path(String::from_utf8_lossy(raw).into_owned()))?;
+        // `<mode> <object> <stage>\t<path>`; a submodule's mode is 160000.
+        let Some((meta, path)) = entry.split_once('\t') else {
+            return Err(GitError::Git(format!(
+                "git ls-files printed an entry it does not document: {entry}"
+            )));
+        };
+        let mut fields = meta.split(' ');
+        if fields.next() != Some("160000") {
+            continue;
+        }
+        let Some(commit) = fields.next() else {
+            return Err(GitError::Git(format!(
+                "git ls-files printed an entry it does not document: {entry}"
+            )));
+        };
+        links.push((Utf8PathBuf::from(path), commit.to_owned()));
+    }
+    Ok(links)
+}
+
+/// Populate, in the fresh checkout `tree`, each submodule `head` has checked
+/// out, at the commit `tree` records for it, recursively.
+///
+/// Each is a linked worktree of the repository behind the head's own
+/// checkout of that submodule (`.git/modules/<name>`), so it is made from
+/// objects already on disk: nothing is cloned, and the commit must already
+/// be there. A submodule the head never checked out stays empty, as it is in
+/// the head. A recorded commit the head's submodule repository lacks is an
+/// error, never an empty directory and never a fetch.
+fn add_submodule_worktrees(head: &Utf8Path, tree: &Utf8Path) -> Result<(), GitError> {
+    for (path, commit) in gitlinks(tree)? {
+        let source = head.join(&path);
+        if !source.join(".git").exists() {
+            continue;
+        }
+        let target = tree.join(&path);
+        offline_git(
+            &source,
+            &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+        )
+        .map_err(|_| {
+            GitError::Git(format!(
+                "submodule {path}: the merge base records commit {commit}, which the \
+                     head's checkout of it does not hold, and it is not fetched"
+            ))
+        })?;
+        offline_git(
+            &source,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--quiet",
+                target.as_str(),
+                &commit,
+            ],
+        )
+        .map_err(|e| GitError::Git(format!("submodule {path}: {e}")))?;
+        add_submodule_worktrees(&source, &target)?;
+    }
+    Ok(())
+}
+
+/// Remove the submodule checkouts [`add_submodule_worktrees`] made in
+/// `tree`, deepest first, each from the repository it was added to. Every
+/// one is attempted; the first failure is returned.
+fn remove_submodule_worktrees(tree: &Utf8Path) -> Result<(), GitError> {
+    let mut result = Ok(());
+    for (path, _) in gitlinks(tree)? {
+        let sub = tree.join(&path);
+        // A linked worktree's `.git` is a file; an unpopulated submodule
+        // has none.
+        if !sub.join(".git").is_file() {
+            continue;
+        }
+        let removed = remove_submodule_worktrees(&sub).and_then(|()| {
+            let common = offline_git(
+                &sub,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let common = std::str::from_utf8(&common)
+                .map_err(|_| GitError::NonUtf8Path(String::from_utf8_lossy(&common).into()))?
+                .trim()
+                .to_owned();
+            offline_git(
+                Utf8Path::new(&common),
+                &["worktree", "remove", "--force", sub.as_str()],
+            )
+            .map(|_| ())
+        });
+        if result.is_ok() {
+            result = removed;
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -447,5 +597,74 @@ mod tests {
         assert!(at.join("src/original.rs").exists());
         remove_worktree(repo.root(), &at).unwrap();
         assert!(!at.exists());
+    }
+
+    /// A repository with `vendor/lib` a submodule: `base` records the
+    /// submodule's first commit, and the head, checked out, its second.
+    fn with_submodule() -> (TestRepo, TestRepo, String) {
+        let mut lib = TestRepo::init();
+        lib.write("lib.txt", "first\n");
+        lib.commit("chore: first");
+        let mut repo = TestRepo::init();
+        repo.add_submodule("vendor/lib", &lib);
+        let base = repo.commit("chore: vendor lib");
+        lib.write("lib.txt", "second\n");
+        lib.commit("chore: second");
+        repo.git(&["-C", "vendor/lib", "pull", "--quiet", "--no-rebase"]);
+        repo.commit("chore: bump lib");
+        (repo, lib, base)
+    }
+
+    fn worktree_dir() -> (tempfile::TempDir, Utf8PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let at = Utf8Path::from_path(dir.path()).unwrap().join("base");
+        (dir, at)
+    }
+
+    #[test]
+    fn a_worktree_checks_out_the_heads_submodules_at_the_commit_it_records() {
+        let (repo, _lib, base) = with_submodule();
+        let (_dir, at) = worktree_dir();
+        add_worktree(repo.root(), &base, &at).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(at.join("vendor/lib/lib.txt")).unwrap(),
+            "first\n"
+        );
+        // The head's own checkout is untouched.
+        assert_eq!(
+            std::fs::read_to_string(repo.root().join("vendor/lib/lib.txt")).unwrap(),
+            "second\n"
+        );
+        remove_worktree(repo.root(), &at).unwrap();
+        assert!(!at.exists());
+        // Nothing stays registered in the head's submodule repository.
+        let listed = repo.git(&["-C", "vendor/lib", "worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    }
+
+    #[test]
+    fn a_submodule_the_head_never_checked_out_stays_empty() {
+        let (repo, _lib, base) = with_submodule();
+        repo.git(&["submodule", "deinit", "--quiet", "--force", "vendor/lib"]);
+        let (_dir, at) = worktree_dir();
+        add_worktree(repo.root(), &base, &at).unwrap();
+        assert!(!at.join("vendor/lib/lib.txt").exists());
+        remove_worktree(repo.root(), &at).unwrap();
+    }
+
+    #[test]
+    fn a_recorded_commit_the_head_lacks_is_an_error_and_leaves_nothing_behind() {
+        let (mut repo, mut lib, _) = with_submodule();
+        lib.write("lib.txt", "never fetched\n");
+        let unfetched = lib.commit("chore: third");
+        repo.stage_gitlink("vendor/lib", &unfetched);
+        let base = repo.commit_staged("chore: record an unfetched commit");
+        let (_dir, at) = worktree_dir();
+        let err = add_worktree(repo.root(), &base, &at).unwrap_err();
+        assert!(err.to_string().contains("submodule vendor/lib"), "{err}");
+        assert!(err.to_string().contains(&unfetched), "{err}");
+        assert!(!at.exists());
+        let listed = repo.git(&["worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
     }
 }
