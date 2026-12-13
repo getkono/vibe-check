@@ -241,7 +241,7 @@ pub fn findings(
                 }
             }
         }
-        OutputFormat::PathList => {
+        OutputFormat::PathList | OutputFormat::Rustfmt => {
             for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 out.push(ctx.finding(Some(line), None, None, "not formatted".to_owned()));
                 if out.len() >= MAX_FINDINGS {
@@ -281,6 +281,34 @@ pub fn readable(format: OutputFormat, stdout: &[u8]) -> bool {
         OutputFormat::Govulncheck => go::govulncheck_readable(stdout),
         _ => true,
     }
+}
+
+/// Why a step that ran under `format` checked less than the repository
+/// configured, if its stderr says the tool ignored part of the
+/// configuration: rustfmt skipping nightly-only options on another
+/// toolchain, or options it does not know. Its exit status and findings then
+/// describe a narrower check than the one asked for, so neither may pass it.
+#[must_use]
+pub fn ignored_configuration(format: OutputFormat, stderr: &[u8]) -> Option<String> {
+    if format != OutputFormat::Rustfmt {
+        return None;
+    }
+    let ignored = cargo::rustfmt_ignored(&String::from_utf8_lossy(stderr));
+    if ignored.is_empty() {
+        return None;
+    }
+    let nightly = ignored.iter().any(|o| o.ends_with("(nightly-only)"));
+    Some(format!(
+        "rustfmt ignored configured options, so it checked less than the repository \
+         configured: {}{}",
+        ignored.join(", "),
+        if nightly {
+            "; set `[rust] fmt = \"nightly\"` to format on nightly, or remove the \
+             nightly-only options"
+        } else {
+            ""
+        }
+    ))
 }
 
 /// A failed check's output as a human reads it: cargo's JSON stream becomes
@@ -471,6 +499,32 @@ mod tests {
         assert_eq!(
             parse(OutputFormat::PathList, ".", &many).len(),
             MAX_FINDINGS
+        );
+    }
+
+    #[test]
+    fn only_rustfmt_output_reports_ignored_configuration() {
+        let warning = b"Warning: can't set `imports_granularity = Crate`, unstable features \
+                        are only available in nightly channel.\n";
+        let why = ignored_configuration(OutputFormat::Rustfmt, warning).unwrap();
+        assert!(
+            why.contains("`imports_granularity = Crate` (nightly-only)"),
+            "{why}"
+        );
+        assert!(why.contains("fmt = \"nightly\""), "{why}");
+        assert_eq!(ignored_configuration(OutputFormat::PathList, warning), None);
+        assert_eq!(ignored_configuration(OutputFormat::Rustfmt, b""), None);
+        let unknown = ignored_configuration(
+            OutputFormat::Rustfmt,
+            b"Warning: Unknown configuration option `frobnicate_width`\n",
+        )
+        .unwrap();
+        assert!(!unknown.contains("nightly"), "{unknown}");
+        assert_eq!(
+            parse(OutputFormat::Rustfmt, "crates/a", "src/lib.rs\n")[0]
+                .path
+                .as_deref(),
+            Some("crates/a/src/lib.rs")
         );
     }
 

@@ -318,6 +318,40 @@ fn without_versions(message: &str) -> String {
     out
 }
 
+/// What rustfmt prints, once per run and package, for each option of its
+/// configuration that it ignores, and why it ignored it.
+const RUSTFMT_IGNORED: &[(&str, &str)] = &[
+    (
+        "unstable features are only available in nightly channel",
+        "nightly-only",
+    ),
+    ("unknown configuration option", "unknown to this rustfmt"),
+];
+
+/// Each option rustfmt's stderr says it ignored, with why, in the order
+/// first reported: `` `imports_granularity = Crate` (nightly-only) ``.
+/// rustfmt names the option in backticks; a line that names none is kept
+/// whole, so a reworded warning is still reported rather than dropped.
+pub(crate) fn rustfmt_ignored(stderr: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        let line = strip_ansi(line);
+        let lower = line.to_ascii_lowercase();
+        let Some((_, why)) = RUSTFMT_IGNORED.iter().find(|(m, _)| lower.contains(m)) else {
+            continue;
+        };
+        let option = line
+            .split_once('`')
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map_or_else(|| line.trim().to_owned(), |(name, _)| format!("`{name}`"));
+        let entry = format!("{option} ({why})");
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use camino::Utf8Path;
@@ -484,6 +518,36 @@ mod tests {
         );
         assert_eq!(without_versions("a = b, c = 1"), "a = b, c");
         assert_eq!(without_versions("trailing = "), "trailing = ");
+    }
+
+    #[test]
+    fn rustfmt_names_each_ignored_option_once() {
+        let stderr = "Warning: can't set `imports_granularity = Crate`, unstable features are \
+                      only available in nightly channel.\n\
+                      \u{1b}[33mWarning: can't set `group_imports = StdExternalCrate`, unstable \
+                      features are only available in nightly channel.\u{1b}[0m\n\
+                      Warning: can't set `imports_granularity = Crate`, unstable features are \
+                      only available in nightly channel.\n\
+                      Warning: Unknown configuration option `frobnicate_width`\n\
+                      \n\
+                      Diff in /repo/src/lib.rs:1:\n";
+        assert_eq!(
+            rustfmt_ignored(stderr),
+            [
+                "`imports_granularity = Crate` (nightly-only)",
+                "`group_imports = StdExternalCrate` (nightly-only)",
+                "`frobnicate_width` (unknown to this rustfmt)",
+            ]
+        );
+        assert_eq!(
+            rustfmt_ignored("Warning: some features are only available in nightly channel\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            rustfmt_ignored("Warning: unstable features are only available in nightly channel.\n"),
+            ["Warning: unstable features are only available in nightly channel. (nightly-only)"]
+        );
+        assert!(rustfmt_ignored("Diff in src/lib.rs at line 1:\n").is_empty());
     }
 
     #[test]

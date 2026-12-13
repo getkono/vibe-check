@@ -13,7 +13,9 @@
 //!    failure.
 //! 6. Inputs unchanged since a cached pass → cached.
 //! 7. Run `--fix` steps if asked, then the check's steps. A step that failed
-//!    because a tool could not be provisioned is an error, not a failure.
+//!    because a tool could not be provisioned is an error, not a failure, and
+//!    so is a step whose tool says it ignored part of its configuration
+//!    (rustfmt skipping nightly-only options), whatever its exit status.
 //! 8. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -22,7 +24,8 @@
 //! 9. A blocking result with a live waiver → waived.
 //!
 //! Before any check starts, the Rust toolchain each planned Rust check's
-//! toolchain file names is installed once, serially: left to the first use of
+//! toolchain file names (or rustup's nightly, for `[rust] fmt = "nightly"`)
+//! is installed once, serially: left to the first use of
 //! `cargo` in each check, rustup's component installs race one another on a
 //! fresh machine.
 //!
@@ -55,7 +58,8 @@ use crate::parse;
 use crate::prepare::Prepared;
 use crate::store::ResultCache;
 use crate::tools::{
-    Provision, Provisioner, error_excerpt, provisioning_failure, rust_toolchain_dir, which,
+    NIGHTLY_TOOL, Provision, Provisioner, error_excerpt, provisioning_failure, rust_toolchain_dir,
+    which,
 };
 
 /// Report format version.
@@ -95,8 +99,9 @@ struct Engine {
     cache: ResultCache,
     options: RunOptions,
     tools: Mutex<BTreeMap<String, Result<String, String>>>,
-    /// Per Rust check scope, why its toolchain could not be provisioned.
-    toolchain_errors: BTreeMap<Utf8PathBuf, String>,
+    /// Per Rust check instance id, why its toolchain could not be
+    /// provisioned.
+    toolchain_errors: BTreeMap<String, String>,
     probe_lock: tokio::sync::Mutex<()>,
     hashes: Mutex<BTreeMap<Utf8PathBuf, String>>,
     base_tree: OnceCell<Result<Utf8PathBuf, String>>,
@@ -358,6 +363,15 @@ impl Engine {
                     tail(&output, def.output),
                 );
             }
+            // Whatever its exit status, a tool that ignored part of the
+            // configuration checked less than was asked: neither its pass nor
+            // its findings stand for the check.
+            if let Some(why) = parse::ignored_configuration(def.output, &output.stderr) {
+                return StepsOutcome::error(
+                    format!("`{}` could not run as configured: {why}", step.display()),
+                    tail(&output, def.output),
+                );
+            }
             if !output.succeeded() {
                 let findings = parse::findings(
                     def.output,
@@ -577,7 +591,7 @@ impl Engine {
             }
         }
         if def.ecosystem == Ecosystem::Rust
-            && let Some(e) = self.toolchain_errors.get(&def.scope)
+            && let Some(e) = self.toolchain_errors.get(&def.instance_id())
         {
             return make(Outcome::Error, e.clone());
         }
@@ -731,23 +745,36 @@ fn reader_waves(planned: &[PlannedCheck], indices: &[usize]) -> Vec<Vec<usize>> 
     out
 }
 
-/// Install the Rust toolchain every planned Rust check's toolchain file
-/// names, once per file and one at a time, before any check starts. Returns,
-/// per Rust check scope, why its toolchain could not be provisioned, and one
-/// notice per failed install.
+/// A Rust toolchain a check needs installed before it starts.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum RustToolchain {
+    /// The one the toolchain file in this repository-relative directory
+    /// names.
+    File(Utf8PathBuf),
+    /// rustup's nightly, for a step run on [`NIGHTLY_TOOL`].
+    Nightly,
+}
+
+/// Install the Rust toolchain every planned Rust check runs on, once per
+/// toolchain and one at a time, before any check starts: the one its
+/// scope's toolchain file names, or rustup's nightly for a check whose steps
+/// run on [`NIGHTLY_TOOL`] (`[rust] fmt = "nightly"`), which never reads the
+/// file. Returns, per Rust check instance id, why its toolchain could not be
+/// provisioned, and one notice per failed install.
 ///
 /// A scope no tracked toolchain file covers uses the default toolchain, and
 /// a `rustup` that is not installed means the toolchain is not rustup's to
 /// manage: neither is provisioned here, and the `cargo` probe reports a
-/// toolchain that does not work.
+/// toolchain that does not work. Nightly is different: `cargo +nightly` is
+/// rustup's syntax, so without rustup the check cannot run, and says so.
 async fn provision_rust_toolchains(
     prepared: &Prepared,
     provisioner: &Provisioner,
     exec: &dyn Exec,
     timeout: Duration,
-) -> (BTreeMap<Utf8PathBuf, String>, Vec<String>) {
+) -> (BTreeMap<String, String>, Vec<String>) {
     let tracked: BTreeSet<Utf8PathBuf> = prepared.tracked.iter().cloned().collect();
-    let mut by_dir: BTreeMap<Utf8PathBuf, Result<(), String>> = BTreeMap::new();
+    let mut installed: BTreeMap<RustToolchain, Result<(), String>> = BTreeMap::new();
     let mut errors = BTreeMap::new();
     let mut notices = Vec::new();
     for planned in &prepared.planned {
@@ -755,40 +782,50 @@ async fn provision_rust_toolchains(
         if def.ecosystem != Ecosystem::Rust || prepared.skip.iter().any(|s| def.selected_by(s)) {
             continue;
         }
-        let Some(dir) = rust_toolchain_dir(&tracked, &def.scope) else {
+        let toolchain = if def.tools().contains(&NIGHTLY_TOOL) {
+            RustToolchain::Nightly
+        } else if let Some(dir) = rust_toolchain_dir(&tracked, &def.scope) {
+            RustToolchain::File(dir)
+        } else {
             continue;
         };
-        let result = if let Some(known) = by_dir.get(&dir) {
+        let result = if let Some(known) = installed.get(&toolchain) {
             known.clone()
         } else {
-            let result = install_rust_toolchain(prepared, provisioner, exec, timeout, &dir).await;
+            let result =
+                install_rust_toolchain(prepared, provisioner, exec, timeout, &toolchain).await;
             if let Err(e) = &result {
                 notices.push(e.clone());
             }
-            by_dir.insert(dir, result.clone());
+            installed.insert(toolchain, result.clone());
             result
         };
         if let Err(e) = result {
-            errors.insert(def.scope.clone(), e);
+            errors.insert(def.instance_id(), e);
         }
     }
     (errors, notices)
 }
 
-/// `rustup toolchain install` in `dir`, repository-relative.
+/// `rustup toolchain install`: in the toolchain file's directory, or for
+/// nightly with rustfmt at the repository root.
 async fn install_rust_toolchain(
     prepared: &Prepared,
     provisioner: &Provisioner,
     exec: &dyn Exec,
     timeout: Duration,
-    dir: &Utf8Path,
+    toolchain: &RustToolchain,
 ) -> Result<(), String> {
-    // Routed as `cargo` is.
-    let mut plan = provisioner.plan(
-        Some("cargo"),
-        provisioner.rust_toolchain_install(),
-        prepared.root.join(dir),
-    );
+    // Routed as the steps that use it are.
+    let (tool, command, dir) = match toolchain {
+        RustToolchain::File(dir) => ("cargo", provisioner.rust_toolchain_install(), dir.as_path()),
+        RustToolchain::Nightly => (
+            NIGHTLY_TOOL,
+            provisioner.rust_nightly_install(),
+            Utf8Path::new(""),
+        ),
+    };
+    let mut plan = provisioner.plan(Some(tool), command, prepared.root.join(dir));
     plan.timeout = timeout;
     let shown = if dir.as_str().is_empty() {
         "the repository root".to_owned()
@@ -811,6 +848,10 @@ async fn install_rust_toolchain(
             let why = error_excerpt(&tail(&out, OutputFormat::ExitCode));
             Err(failed(&format!("failed ({code}): {why}")))
         }
+        Err(ExecError::NotFound { .. }) if *toolchain == RustToolchain::Nightly => Err(failed(
+            "did not start: rustup is not installed, and `[rust] fmt = \"nightly\"` runs \
+             `cargo +nightly`, which needs it",
+        )),
         Err(ExecError::NotFound { .. }) => {
             tracing::debug!("rustup is not installed; the Rust toolchain is not provisioned");
             Ok(())

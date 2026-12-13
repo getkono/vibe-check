@@ -98,7 +98,7 @@ Every key is optional once the section exists.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `rust.fmt` | bool | `true` | `rust.fmt`: `cargo fmt --check`. |
+| `rust.fmt` | bool or `"nightly"` | `true` | `rust.fmt`: `cargo fmt --check` on the scope's toolchain; `false` turns it off. `"nightly"` runs `cargo +nightly fmt --check` instead, for a `rustfmt.toml` that sets nightly-only options: rustup's current nightly is installed with rustfmt once before checks start (a failed install is an error), and its rustfmt version is part of the cache key. On any toolchain, a rustfmt warning that it ignored a configured option (nightly-only on another toolchain, or unknown) makes the check an error, never a pass. |
 | `rust.clippy` | bool | `true` | `rust.clippy`: clippy with warnings denied. |
 | `rust.test` | `"nextest"`, `"cargo"`, `"none"` | `"nextest"` | `rust.test`: `cargo nextest run` plus doctests, or `cargo test`, or no tests. |
 | `rust.features` | `"all"`, `"default"` | `"all"` | Feature set for clippy, tests, docs, MSRV and coverage: `--all-features`, or the default set. |

@@ -99,13 +99,99 @@ pub enum Features {
     Default,
 }
 
+/// Whether, and on which toolchain, `rust.fmt` runs: `true`, `false` or
+/// `"nightly"`.
+///
+/// The two booleans keep the key's original meaning, so a file written
+/// before `"nightly"` existed still parses. `"nightly"` is for a
+/// `rustfmt.toml` that sets nightly-only options: on any other toolchain
+/// rustfmt ignores them with a warning, and the check is an error rather than
+/// a pass over less than the repository configured.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RustFmt {
+    /// `true`: `cargo fmt` on the toolchain the scope's toolchain file names.
+    #[default]
+    Toolchain,
+    /// `"nightly"`: `cargo +nightly fmt`, on rustup's nightly toolchain.
+    Nightly,
+    /// `false`: no format check.
+    Off,
+}
+
+impl RustFmt {
+    /// Whether the check runs at all.
+    #[must_use]
+    pub const fn enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+impl Serialize for RustFmt {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Toolchain => serializer.serialize_bool(true),
+            Self::Off => serializer.serialize_bool(false),
+            Self::Nightly => serializer.serialize_str("nightly"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RustFmt {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = RustFmt;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("true, false or \"nightly\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<RustFmt, E> {
+                Ok(if v { RustFmt::Toolchain } else { RustFmt::Off })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<RustFmt, E> {
+                match v {
+                    "nightly" => Ok(RustFmt::Nightly),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl JsonSchema for RustFmt {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RustFmt".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Whether, and on which toolchain, `rust.fmt` runs.",
+            "anyOf": [
+                {
+                    "type": "boolean",
+                    "description": "`true`: `cargo fmt --check` on the scope's toolchain; `false`: no format check."
+                },
+                {
+                    "type": "string",
+                    "enum": ["nightly"],
+                    "description": "`cargo +nightly fmt --check`, for nightly-only rustfmt options."
+                }
+            ]
+        })
+    }
+}
+
 /// `[rust]`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RustConfig {
-    /// `cargo fmt --check`.
-    #[serde(default = "yes")]
-    pub fmt: bool,
+    /// `cargo fmt --check`: `true`, `false`, or `"nightly"` for
+    /// `cargo +nightly fmt --check`.
+    #[serde(default)]
+    pub fmt: RustFmt,
     /// `cargo clippy -D warnings`.
     #[serde(default = "yes")]
     pub clippy: bool,
@@ -790,6 +876,27 @@ until = 2027-01-15
             Config::parse("version = 1\n[repo]\n[[repo.freshness]]\nname = \"a\"\ncommand = []\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rust_fmt_takes_a_bool_or_nightly() {
+        let fmt = |value: &str| {
+            Config::parse(&format!("version = 1\n[rust]\n{value}"))
+                .map(|c| c.rust.unwrap().fmt)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(fmt(""), Ok(RustFmt::Toolchain));
+        assert_eq!(fmt("fmt = true\n"), Ok(RustFmt::Toolchain));
+        assert_eq!(fmt("fmt = false\n"), Ok(RustFmt::Off));
+        assert_eq!(fmt("fmt = \"nightly\"\n"), Ok(RustFmt::Nightly));
+        for bad in ["fmt = \"stable\"\n", "fmt = 1\n"] {
+            let err = fmt(bad).unwrap_err();
+            assert!(err.contains("true, false or \"nightly\""), "{bad}: {err}");
+        }
+        for value in [RustFmt::Toolchain, RustFmt::Off, RustFmt::Nightly] {
+            let json = serde_json::to_value(value).unwrap();
+            assert_eq!(serde_json::from_value::<RustFmt>(json).unwrap(), value);
+        }
     }
 
     #[test]

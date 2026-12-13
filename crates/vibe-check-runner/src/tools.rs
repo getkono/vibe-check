@@ -34,6 +34,11 @@ pub struct ToolDef {
     /// The pinned version, for check tools.
     #[serde(default)]
     pub pin: Option<String>,
+    /// For a toolchain that ignores the repository's pin files, the channel
+    /// it floats with instead (`cargo-nightly` follows rustup's current
+    /// nightly, not `rust-toolchain.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floats: Option<String>,
     /// The executable whose presence means the tool is installed.
     pub bin: String,
     /// The command that prints the installed version.
@@ -247,7 +252,7 @@ impl Provisioner {
     /// The `[tools]` key the repository pins `id` under, if it does.
     fn repo_key(&self, id: &str, def: &ToolDef) -> Option<&str> {
         let alias = match id {
-            "cargo" => Some("rust"),
+            "cargo" | "cargo-nightly" => Some("rust"),
             "npm" => Some("node"),
             _ => None,
         };
@@ -345,6 +350,27 @@ impl Provisioner {
         )
     }
 
+    /// The command that installs rustup's current nightly toolchain with
+    /// rustfmt, for [`NIGHTLY_TOOL`] steps. Routed as those steps are.
+    #[must_use]
+    pub fn rust_nightly_install(&self) -> (String, Vec<String>) {
+        self.command(
+            Some(NIGHTLY_TOOL),
+            "rustup",
+            &[
+                "toolchain",
+                "install",
+                "nightly",
+                "--profile",
+                "minimal",
+                "--component",
+                "rustfmt",
+                "--no-self-update",
+            ]
+            .map(str::to_owned),
+        )
+    }
+
     /// How to install a tool, for an error message.
     #[must_use]
     pub fn install_hint(&self, tool: &str) -> String {
@@ -361,6 +387,11 @@ impl Provisioner {
         }
     }
 }
+
+/// The tool-map id of rustup's nightly toolchain. A step that names it runs
+/// `cargo +nightly`, and the engine installs nightly once before any check
+/// starts, instead of the toolchain the scope's toolchain file names.
+pub const NIGHTLY_TOOL: &str = "cargo-nightly";
 
 /// The files rustup reads a directory's toolchain from.
 pub const RUST_TOOLCHAIN_FILES: &[&str] = &["rust-toolchain.toml", "rust-toolchain"];
@@ -668,7 +699,10 @@ mod tests {
     fn check_tools_are_pinned_and_toolchains_are_not() {
         for (id, def) in map().iter() {
             match def.kind {
-                ToolKind::Check => assert!(def.mise.is_some() && def.pin.is_some(), "{id}"),
+                ToolKind::Check => assert!(
+                    def.mise.is_some() && def.pin.is_some() && def.floats.is_none(),
+                    "{id}"
+                ),
                 ToolKind::Toolchain => assert!(def.mise.is_none() && def.pin.is_none(), "{id}"),
             }
             assert!(!def.version.is_empty(), "{id}");
@@ -854,6 +888,40 @@ mod tests {
         let (program, args) = p.rust_toolchain_install();
         assert_eq!(program, "mise");
         assert_eq!(args[..4], ["exec", "rust", "--", "rustup"]);
+    }
+
+    #[test]
+    fn nightly_installs_and_runs_through_the_same_route_as_cargo() {
+        let p = provisioner(Provision::Mise, BTreeMap::new());
+        let (program, args) = p.rust_nightly_install();
+        assert_eq!(program, "rustup");
+        assert_eq!(
+            args,
+            [
+                "toolchain",
+                "install",
+                "nightly",
+                "--profile",
+                "minimal",
+                "--component",
+                "rustfmt",
+                "--no-self-update"
+            ]
+        );
+        assert_eq!(p.command(Some(NIGHTLY_TOOL), "cargo", &[]).0, "cargo");
+        let pins = BTreeMap::from([("rust".to_owned(), "rust".to_owned())]);
+        let p = provisioner(Provision::Mise, pins);
+        let (program, args) = p.rust_nightly_install();
+        assert_eq!(program, "mise");
+        assert_eq!(args[..4], ["exec", "rust", "--", "rustup"]);
+        let (program, args) = p.command(Some(NIGHTLY_TOOL), "cargo", &["+nightly".to_owned()]);
+        assert_eq!(
+            (program.as_str(), &args[..]),
+            (
+                "mise",
+                &["exec", "rust", "--", "cargo", "+nightly"].map(str::to_owned)[..]
+            )
+        );
     }
 
     #[test]
