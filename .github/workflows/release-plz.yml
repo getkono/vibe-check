@@ -107,7 +107,9 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: ./.github/workflows/release-binaries.yml
+    # zizmor's self-repository audit asks for `$/...`; the pinned actionlint
+    # rejects that form, so the workspace-relative path stays.
+    uses: ./.github/workflows/release-binaries.yml # zizmor: ignore[self-repository]
     with:
       tag: ${{ needs.release-plz-release.outputs.tag }}
     secrets:

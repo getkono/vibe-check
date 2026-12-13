@@ -1,13 +1,13 @@
 [package]
-name        = "vibe-check-core"
-description = "Pure core of vibe-check: configuration, the check catalogue, planning, results, waivers, baselines, and report rendering."
+name                   = "vibe-check-core"
+description            = "Pure core of vibe-check: configuration, the check catalogue, planning, results, waivers, baselines, and report rendering."
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
 license.workspace      = true
 repository.workspace   = true
 authors.workspace      = true
-publish     = false
+publish                = false
 
 # No I/O, no async, no git, no processes. Everything here is a function of
 # values handed in, which is what makes planning and result handling testable
