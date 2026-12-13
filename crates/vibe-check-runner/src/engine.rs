@@ -408,7 +408,7 @@ impl Engine {
         };
         let mut plan =
             self.provisioner
-                .plan(scope, Some(tool), command, self.prepared.root.join(scope));
+                .plan(&self.prepared.root, scope, Some(tool), command, scope)?;
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
             Ok(out) if out.succeeded() => {
@@ -515,9 +515,10 @@ impl Engine {
             }
             let command = self.provisioner.command(scope, tool, &step.program, &args);
             let via_mise = self.provisioner.via_mise(scope, tool);
-            let mut plan = self
-                .provisioner
-                .plan(scope, tool, command, tree.join(scope));
+            let mut plan = match self.provisioner.plan(tree, scope, tool, command, scope) {
+                Ok(plan) => plan,
+                Err(e) => return StepsOutcome::error(e, String::new()),
+            };
             plan.env.extend(step.env.clone());
             plan.timeout = self.options.timeout;
             let output = match self.exec.run(&plan).await {
@@ -1009,12 +1010,9 @@ async fn install_rust_toolchain(
             Utf8Path::new(""),
         ),
     };
-    let mut plan = provisioner.plan(
-        Utf8Path::new("."),
-        Some(tool),
-        command,
-        prepared.root.join(dir),
-    );
+    let mut plan = provisioner
+        .plan(&prepared.root, Utf8Path::new("."), Some(tool), command, dir)
+        .map_err(|e| format!("the Rust toolchain could not be provisioned: {e}"))?;
     plan.timeout = timeout;
     let shown = if dir.as_str().is_empty() {
         "the repository root".to_owned()

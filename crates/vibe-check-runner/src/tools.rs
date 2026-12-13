@@ -112,10 +112,6 @@ pub struct Provisioner {
     map: ToolMap,
     /// Tool name to the `[tools]` key the repository pins it under.
     repo_pins: BTreeMap<String, String>,
-    /// `MISE_CEILING_PATHS` for every command routed through mise: the
-    /// repository root's parent, or `None` where the root is `/` or the
-    /// mode is [`Provision::Path`].
-    ceiling: Option<String>,
     /// Per scope and fallback tool, the spec `mise exec` is told to provide
     /// ([`Provisioner::resolve_fallbacks`]), or why the repository's pin for
     /// it could not be read.
@@ -668,9 +664,10 @@ pub const NO_MISE_CONFIG: &str = "/nonexistent/vibe-check/mise-config.toml";
 /// their global configuration, `trusted_config_paths` among them, no longer
 /// apply; settings in the environment (`MISE_*`) and in the repository's own
 /// configuration still do. Alongside these, `MISE_CEILING_PATHS` names the
-/// repository root's parent ([`Provisioner::new`]), so a `mise.toml` in a
-/// directory above the repository (`~/mise.toml`, or the main checkout's
-/// above a worktree) adds no tools and no `[env]` either: mise reads no
+/// parent of the checkout the command runs in ([`mise_ceiling`]), so a
+/// `mise.toml` in a directory above it (`~/mise.toml`, the main checkout's
+/// above a worktree, or one in `$TMPDIR` above the merge-base checkout a
+/// baseline runs in) adds no tools and no `[env]` either: mise reads no
 /// configuration in a ceiling directory or above it.
 ///
 /// Provisioning also leaves the tree it checks alone (#172), whatever the
@@ -784,6 +781,36 @@ pub fn repo_mise_pins(files: &[(Utf8PathBuf, String)]) -> Result<BTreeMap<String
     Ok(pins)
 }
 
+/// `MISE_CEILING_PATHS` for a command run in the checkout rooted at `tree`
+/// (the repository root, or the merge-base checkout a baseline runs in):
+/// the tree's parent, or `None` where the tree is `/`. Taken from the tree
+/// itself, never from a subdirectory a check is scoped to, so a scope still
+/// sees the mise configuration between it and the tree's root.
+///
+/// # Errors
+/// A message naming the path, where `tree` is relative (it has no parent
+/// to stop mise at), or its parent cannot be written as `MISE_CEILING_PATHS`
+/// because it holds the platform's path-list separator. Neither is ever
+/// answered by leaving the ceiling out: mise would then read configuration
+/// above the checkout.
+pub fn mise_ceiling(tree: &Utf8Path) -> Result<Option<String>, String> {
+    if !tree.is_absolute() {
+        return Err(format!("the checkout {tree} is not an absolute path"));
+    }
+    tree.parent()
+        .map(|parent| {
+            std::env::join_paths([parent.as_os_str()])
+                .map(|_| parent.to_string())
+                .map_err(|_| {
+                    format!(
+                        "the parent {parent} of the checkout {tree} cannot be set as \
+                         MISE_CEILING_PATHS: it holds the path-list separator"
+                    )
+                })
+        })
+        .transpose()
+}
+
 impl Provisioner {
     /// A provisioner over `map`, knowing what the repository rooted at the
     /// absolute path `root` pins itself.
@@ -791,8 +818,9 @@ impl Provisioner {
     /// # Errors
     /// A message naming the path, where `root` is relative or, under
     /// [`Provision::Mise`], its parent cannot be written as
-    /// `MISE_CEILING_PATHS` (it holds the platform's path-list separator):
-    /// mise would then read configuration above the repository.
+    /// `MISE_CEILING_PATHS` ([`mise_ceiling`]). Refused here so a run in
+    /// such a repository fails before any check starts; every plan still
+    /// sets its own ceiling from the tree it runs in ([`Self::plan`]).
     pub fn new(
         mode: Provision,
         map: ToolMap,
@@ -806,25 +834,13 @@ impl Provisioner {
         }
         // Under `Provision::Path` no command goes through mise, so there is
         // no ceiling to set and no separator to refuse.
-        let ceiling = root
-            .parent()
-            .filter(|_| mode == Provision::Mise)
-            .map(|parent| {
-                std::env::join_paths([parent.as_os_str()])
-                    .map(|_| parent.to_string())
-                    .map_err(|_| {
-                        format!(
-                            "the repository root's parent {parent} cannot be set as \
-                             MISE_CEILING_PATHS: it holds the path-list separator"
-                        )
-                    })
-            })
-            .transpose()?;
+        if mode == Provision::Mise {
+            mise_ceiling(root)?;
+        }
         Ok(Self {
             mode,
             map,
             repo_pins,
-            ceiling,
             scope_pins: BTreeMap::new(),
         })
     }
@@ -962,29 +978,34 @@ impl Provisioner {
     }
 
     /// A process plan for a command line [`Self::command`] built for
-    /// `tool`, run in `cwd`: one routed through mise runs isolated from the
-    /// user's mise configuration ([`MISE_ISOLATION`]). A program that is
-    /// itself `mise` (a repository's own freshness command) is the
-    /// repository's to configure, and runs as it would by hand.
-    #[must_use]
+    /// `tool`, run in `dir` (relative) of the checkout rooted at `tree`: one
+    /// routed through mise runs isolated from the user's mise configuration
+    /// ([`MISE_ISOLATION`]), and reads none above `tree` ([`mise_ceiling`]).
+    /// A program that is itself `mise` (a repository's own freshness
+    /// command) is the repository's to configure, and runs as it would by
+    /// hand.
+    ///
+    /// # Errors
+    /// For a command routed through mise, where `tree` has no ceiling mise
+    /// can be given ([`mise_ceiling`]): the command is not run without one.
     pub fn plan(
         &self,
+        tree: &Utf8Path,
         scope: &Utf8Path,
         tool: Option<&str>,
         (program, args): (String, Vec<String>),
-        cwd: Utf8PathBuf,
-    ) -> ProcessPlan {
-        let mut plan = ProcessPlan::new(program, args, cwd);
+        dir: &Utf8Path,
+    ) -> Result<ProcessPlan, String> {
+        let mut plan = ProcessPlan::new(program, args, tree.join(dir));
         if self.via_mise(scope, tool) {
             for (key, value) in MISE_ISOLATION {
                 plan.env.insert((*key).to_owned(), (*value).to_owned());
             }
-            if let Some(ceiling) = &self.ceiling {
-                plan.env
-                    .insert("MISE_CEILING_PATHS".to_owned(), ceiling.clone());
+            if let Some(ceiling) = mise_ceiling(tree)? {
+                plan.env.insert("MISE_CEILING_PATHS".to_owned(), ceiling);
             }
         }
-        plan
+        Ok(plan)
     }
 
     /// The command that reports a tool's version in a check scoped at
@@ -1308,22 +1329,32 @@ mod tests {
     fn mise_reads_no_configuration_above_the_repository() {
         let p = provisioner(Provision::Mise, BTreeMap::new());
         let deny = Some("cargo-deny");
-        let plan = p.plan(
-            root(),
-            deny,
-            p.command(root(), deny, "cargo", &["deny".into()]),
-            Utf8PathBuf::from("/work/repo/sub"),
-        );
+        let tree = Utf8Path::new("/work/repo");
+        let sub = Utf8Path::new("sub");
+        let plan = p
+            .plan(
+                tree,
+                sub,
+                deny,
+                p.command(sub, deny, "cargo", &["deny".into()]),
+                sub,
+            )
+            .unwrap();
+        assert_eq!(plan.cwd, "/work/repo/sub");
         assert_eq!(
             plan.env.get("MISE_CEILING_PATHS").map(String::as_str),
-            Some("/work")
+            Some("/work"),
+            "the ceiling is the tree's parent, not the scope's"
         );
-        let plan = p.plan(
-            root(),
-            Some("cargo"),
-            p.command(root(), Some("cargo"), "cargo", &[]),
-            Utf8PathBuf::from("/work/repo"),
-        );
+        let plan = p
+            .plan(
+                tree,
+                root(),
+                Some("cargo"),
+                p.command(root(), Some("cargo"), "cargo", &[]),
+                root(),
+            )
+            .unwrap();
         assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
         assert!(
             Provisioner::new(
@@ -1355,23 +1386,87 @@ mod tests {
                 Utf8Path::new("/a:b/repo"),
             )
             .expect("no command goes through mise under Provision::Path");
-            let plan = on_path.plan(
-                root(),
-                deny,
-                on_path.command(root(), deny, "cargo", &[]),
-                Utf8PathBuf::from("/a:b/repo"),
-            );
+            let plan = on_path
+                .plan(
+                    Utf8Path::new("/a:b/repo"),
+                    root(),
+                    deny,
+                    on_path.command(root(), deny, "cargo", &[]),
+                    root(),
+                )
+                .unwrap();
             assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
         }
         let at_fs_root =
             Provisioner::new(Provision::Mise, map(), BTreeMap::new(), Utf8Path::new("/")).unwrap();
-        let plan = at_fs_root.plan(
-            root(),
-            deny,
-            at_fs_root.command(root(), deny, "cargo", &[]),
-            Utf8PathBuf::from("/"),
-        );
+        let plan = at_fs_root
+            .plan(
+                Utf8Path::new("/"),
+                root(),
+                deny,
+                at_fs_root.command(root(), deny, "cargo", &[]),
+                root(),
+            )
+            .unwrap();
         assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
+    }
+
+    #[test]
+    fn each_plan_stops_mise_above_the_tree_it_runs_in() {
+        let p = provisioner(Provision::Mise, BTreeMap::new());
+        let deny = Some("cargo-deny");
+        let command = || p.command(root(), deny, "cargo", &["deny".into()]);
+        // A baseline runs in a merge-base checkout far from the repository:
+        // the repository root's parent would let mise read `/tmp/x`.
+        let plan = p
+            .plan(
+                Utf8Path::new("/tmp/x/base"),
+                root(),
+                deny,
+                command(),
+                root(),
+            )
+            .unwrap();
+        assert_eq!(plan.cwd, "/tmp/x/base");
+        assert_eq!(
+            plan.env.get("MISE_CEILING_PATHS").map(String::as_str),
+            Some("/tmp/x")
+        );
+        let err = p
+            .plan(Utf8Path::new("base"), root(), deny, command(), root())
+            .expect_err("a relative tree has no parent to stop mise at");
+        assert!(err.contains("not an absolute path"), "{err}");
+        #[cfg(unix)]
+        {
+            let err = p
+                .plan(
+                    Utf8Path::new("/tmp/a:b/base"),
+                    root(),
+                    deny,
+                    command(),
+                    root(),
+                )
+                .expect_err("a parent mise would split in two fails, never runs unbounded");
+            assert!(
+                err.contains("/tmp/a:b") && err.contains("MISE_CEILING_PATHS"),
+                "{err}"
+            );
+        }
+        // Under `Provision::Path` nothing goes through mise: no ceiling to refuse.
+        #[cfg(unix)]
+        {
+            let on_path = provisioner(Provision::Path, BTreeMap::new());
+            let plan = on_path
+                .plan(
+                    Utf8Path::new("/tmp/a:b/base"),
+                    root(),
+                    deny,
+                    on_path.command(root(), deny, "cargo", &[]),
+                    root(),
+                )
+                .unwrap();
+            assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
+        }
     }
 
     #[test]
@@ -2150,14 +2245,17 @@ mod tests {
     #[test]
     fn mise_runs_without_the_users_own_configuration() {
         let p = provisioner(Provision::Mise, BTreeMap::new());
-        let cwd = Utf8PathBuf::from("/repo");
+        let tree = Utf8Path::new("/repo");
         let deny = Some("cargo-deny");
-        let plan = p.plan(
-            root(),
-            deny,
-            p.command(root(), deny, "cargo", &["deny".into()]),
-            cwd.clone(),
-        );
+        let plan = p
+            .plan(
+                tree,
+                root(),
+                deny,
+                p.command(root(), deny, "cargo", &["deny".into()]),
+                root(),
+            )
+            .unwrap();
         assert_eq!(plan.program, "mise");
         for key in ["MISE_GLOBAL_CONFIG_FILE", "MISE_SYSTEM_CONFIG_FILE"] {
             assert_eq!(plan.env.get(key).map(String::as_str), Some(NO_MISE_CONFIG));
@@ -2177,15 +2275,26 @@ mod tests {
             None,
             "a repository's locked mode is never switched off"
         );
-        let plan = p.plan(
-            root(),
-            Some("cargo"),
-            p.command(root(), Some("cargo"), "cargo", &[]),
-            cwd.clone(),
-        );
+        let plan = p
+            .plan(
+                tree,
+                root(),
+                Some("cargo"),
+                p.command(root(), Some("cargo"), "cargo", &[]),
+                root(),
+            )
+            .unwrap();
         assert!(!plan.env.contains_key("MISE_GLOBAL_CONFIG_FILE"));
         let own = ["run".to_owned(), "gen".to_owned()];
-        let plan = p.plan(root(), None, p.command(root(), None, "mise", &own), cwd);
+        let plan = p
+            .plan(
+                tree,
+                root(),
+                None,
+                p.command(root(), None, "mise", &own),
+                root(),
+            )
+            .unwrap();
         assert_eq!(plan.program, "mise");
         assert!(
             !plan.env.contains_key("MISE_GLOBAL_CONFIG_FILE"),
