@@ -13,6 +13,14 @@ Whatever runs it needs:
   vibe-check job a required status check in your branch protection, or a red
   result merges anyway.
 
+A run leaves the tracked files as it found them. Tools provisioned through mise
+run with `MISE_LOCKFILE=false` and `MISE_NO_HOOKS=1`, so mise neither rewrites
+`mise.lock` nor runs the `[hooks]` of your mise configuration. A tracked file
+that changes anyway while checks run is an ERROR, `vibe-check.tree`, naming the
+file and the checks that ran meanwhile; vibe-check never reverts it.
+`[[repo.freshness]]` commands, which rewrite files on purpose, and `--fix` are
+exempt.
+
 ## GitHub Actions
 
 `vibe-check init --workflow` writes `.github/workflows/vibe-check.yml`:

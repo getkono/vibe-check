@@ -42,6 +42,19 @@
 //! rewrites tracked files (a freshness command) runs alone after all the
 //! others, and a check waits for its prerequisites. Results are sorted by id, so completion order
 //! never reaches the report.
+//!
+//! A check runner must leave the tree it checks as it found it: a file a
+//! check rewrote (a `mise.lock` provisioning extended, say) is no longer
+//! the commit under test, and a later freshness diff or commit picks it up.
+//! So `git status` is read, and each listed file hashed, before the Rust
+//! toolchains are provisioned and again after that and after each wave of
+//! checks; a tracked file whose state changed is an error,
+//! [`TREE_CHECK`], naming the file and what ran while it changed. The
+//! guard only reads: it never restores or deletes anything. It stops
+//! before the checks that rewrite tracked files on purpose (freshness
+//! commands, whose own diff reports what they changed), and is off under
+//! `--fix`, whose job is to rewrite them. A state that cannot be read is an
+//! error too: "could not look" is not "nothing changed".
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -75,6 +88,115 @@ pub const REPORT_VERSION: u32 = 1;
 
 /// Lines of tool output kept in a result.
 const LOG_LINES: usize = 60;
+
+/// The id of the error a run reports when a tracked file changed while it
+/// ran. Not a catalogue check, so nothing selects, skips or waives it.
+pub const TREE_CHECK: &str = "vibe-check.tree";
+
+/// Each tracked file `git status` lists, to its status and a hash of its
+/// content: a file that was already modified and changed again still
+/// differs.
+type TreeState = BTreeMap<Utf8PathBuf, String>;
+
+fn tree_state(root: &Utf8Path) -> Result<TreeState, String> {
+    let changes = git::tracked_changes(root).map_err(|e| e.to_string())?;
+    Ok(changes
+        .into_iter()
+        .map(|(status, path)| {
+            let content = match std::fs::read(root.join(&path)) {
+                Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_owned(),
+                Err(e) => format!("unreadable ({})", e.kind()),
+            };
+            (path, format!("{status} {content}"))
+        })
+        .collect())
+}
+
+/// Watches the tracked files across a run (module docs).
+struct TreeGuard {
+    root: Utf8PathBuf,
+    /// The state last read, or why it could not be.
+    last: Result<TreeState, String>,
+    /// Each changed file, to what ran while it changed.
+    changed: BTreeMap<Utf8PathBuf, BTreeSet<String>>,
+}
+
+impl TreeGuard {
+    async fn read(root: &Utf8Path) -> Result<TreeState, String> {
+        let root = root.to_owned();
+        tokio::task::spawn_blocking(move || tree_state(&root))
+            .await
+            .unwrap_or_else(|e| Err(format!("the read did not complete: {e}")))
+    }
+
+    async fn start(root: &Utf8Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            last: Self::read(root).await,
+            changed: BTreeMap::new(),
+        }
+    }
+
+    /// Read the state again, blaming any change since the last read on
+    /// `during`.
+    async fn observe(&mut self, during: &str) {
+        let Ok(before) = &self.last else {
+            return;
+        };
+        let now = Self::read(&self.root).await;
+        if let Ok(after) = &now {
+            for path in before.keys().chain(after.keys()) {
+                if before.get(path) != after.get(path) {
+                    self.changed
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(during.to_owned());
+                }
+            }
+        }
+        self.last = now;
+    }
+
+    /// The error to report, if a tracked file changed or the state could
+    /// not be read.
+    fn result(self) -> Option<CheckResult> {
+        let mut result = if let Err(e) = &self.last {
+            CheckResult::new(
+                TREE_CHECK,
+                TREE_CHECK,
+                Outcome::Error,
+                format!(
+                    "could not read the state of the tracked files, so whether a check \
+                     changed one is unknown: {e}"
+                ),
+            )
+        } else if self.changed.is_empty() {
+            return None;
+        } else {
+            let files: Vec<String> = self.changed.keys().map(|p| format!("`{p}`")).collect();
+            CheckResult::new(
+                TREE_CHECK,
+                TREE_CHECK,
+                Outcome::Error,
+                format!(
+                    "the run changed tracked files, so the tree is no longer the commit \
+                     under test: {}",
+                    files.join(", ")
+                ),
+            )
+        };
+        result.log = self
+            .changed
+            .iter()
+            .map(|(path, during)| {
+                let during: Vec<&str> = during.iter().map(String::as_str).collect();
+                format!("{path}: changed while {}\n", during.join("; "))
+            })
+            .collect();
+        Some(result)
+    }
+}
 
 /// How a run behaves.
 #[derive(Clone, Debug)]
@@ -948,9 +1070,17 @@ pub async fn run(
             "tools are taken from PATH, so their versions are not pinned by vibe-check".to_owned(),
         );
     }
+    let mut guard = if options.fix {
+        None
+    } else {
+        Some(TreeGuard::start(&prepared.root).await)
+    };
     let (toolchain_errors, provisioning) =
         provision_rust_toolchains(&prepared, &provisioner, exec.as_ref(), options.timeout).await;
     notices.extend(provisioning);
+    if let Some(guard) = &mut guard {
+        guard.observe("provisioning the Rust toolchains").await;
+    }
     let engine = Arc::new(Engine {
         prepared,
         provisioner,
@@ -977,6 +1107,20 @@ pub async fn run(
     let mut results: Vec<CheckResult> = Vec::new();
 
     for wave in waves(&engine.prepared.planned) {
+        let writes = wave
+            .iter()
+            .any(|&i| engine.prepared.planned[i].def.exclusive.as_deref() == Some(WORKTREE_WRITER));
+        // Writers run last, so once one starts the guard has seen every
+        // other check.
+        let watched = if writes {
+            None
+        } else {
+            let ids: Vec<String> = wave
+                .iter()
+                .map(|&i| engine.prepared.planned[i].def.instance_id())
+                .collect();
+            Some(format!("running {}", ids.join(", ")))
+        };
         let mut set = tokio::task::JoinSet::new();
         let prior = Arc::new(outcomes.clone());
         for index in wave {
@@ -1019,8 +1163,12 @@ pub async fn run(
                 Err(e) => notices.push(format!("a check task failed to complete: {e}")),
             }
         }
+        if let (Some(guard), Some(during)) = (&mut guard, &watched) {
+            guard.observe(during).await;
+        }
     }
     engine.cleanup().await;
+    results.extend(guard.and_then(TreeGuard::result));
 
     // A check whose task was lost entirely still appears, as an error.
     for p in &engine.prepared.planned {

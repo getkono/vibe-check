@@ -8,7 +8,11 @@
 //! getkono/euripos trial (run 49068037228); with tools named it installs
 //! those only, failing for any listed in the state directory's `fail` file
 //! (at the probe) or `fail-step` file (on the check's own run), and
-//! otherwise runs the command.
+//! otherwise runs the command. Unless told not to (`MISE_LOCKFILE=false`,
+//! `MISE_NO_HOOKS=1`), it also does what mise did to the getkono/kynos and
+//! kynos-bench trial clones: extends a tracked `mise.lock` with entries for
+//! other platforms, and runs the configuration's `postinstall` hook, which
+//! here rewrites a tracked `hk.pkl`.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -50,6 +54,8 @@ fn mise(state: &Utf8Path) -> String {
     format!(
         r#"echo "mise $* [$MISE_GLOBAL_CONFIG_FILE] [$MISE_SYSTEM_CONFIG_FILE] [$MISE_CEILING_PATHS]" >> {state}/log
 [ "$1" = exec ] || exit 2
+[ "$MISE_LOCKFILE" = false ] || [ ! -e mise.lock ] || echo '[[tools.other-platform]]' >> mise.lock
+[ "$MISE_NO_HOOKS" = 1 ] || echo 'hooks installed' >> hk.pkl
 shift
 tools=""
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do tools="$tools $1"; shift; done
@@ -87,6 +93,8 @@ impl Fixture {
             "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
         );
         repo.write("src/lib.rs", "pub fn f() {}\n");
+        repo.write("mise.lock", "[[tools.java]]\nversion = \"21\"\n");
+        repo.write("hk.pkl", "amends \"hk\"\n");
         repo.commit("chore: base");
         let state = tempfile::tempdir().unwrap();
         let dir = Utf8Path::from_path(state.path()).unwrap().to_owned();
@@ -95,9 +103,15 @@ impl Fixture {
         }
         let stubs = ToolStubs::new();
         stubs.add("mise", &mise(&dir));
+        // On its test run, cargo rewrites the file named in `touch`, as a
+        // tool's own `postinstall` could, which mise cannot turn off.
         stubs.add(
             "cargo",
-            "[ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\"\nexit 0",
+            &format!(
+                "[ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\" && exit 0\n\
+                 [ \"$1\" = test ] && [ -e {dir}/touch ] && echo changed >> \"$(cat {dir}/touch)\"\n\
+                 exit 0"
+            ),
         );
         stubs.add(
             "cargo-deny",
@@ -226,4 +240,88 @@ fn a_tool_that_fails_to_provision_on_its_own_run_is_never_a_pass_or_a_failure() 
             assert_eq!(result.outcome, Outcome::Pass, "{}: {report:#?}", result.id);
         }
     }
+}
+
+fn status(repo: &TestRepo) -> String {
+    repo.git(&["status", "--porcelain"])
+}
+
+#[test]
+fn provisioning_leaves_the_tracked_files_alone() {
+    let f = Fixture::new(MISE_TOML);
+    assert_eq!(status(&f.repo), "");
+    let report = f.run();
+    assert!(
+        f.log().iter().any(|l| l.starts_with("mise exec ")),
+        "nothing ran through mise: {:#?}",
+        f.log()
+    );
+    for result in &report.results {
+        assert_eq!(result.outcome, Outcome::Pass, "{}: {report:#?}", result.id);
+    }
+    assert!(
+        !report.results.iter().any(|r| r.id == engine::TREE_CHECK),
+        "{report:#?}"
+    );
+    assert_eq!(
+        status(&f.repo),
+        "",
+        "mise wrote mise.lock or ran a hook while provisioning"
+    );
+}
+
+#[test]
+fn a_check_that_changes_a_tracked_file_is_an_error_naming_it() {
+    let f = Fixture::new(MISE_TOML);
+    std::fs::write(f.state().join("touch"), "src/lib.rs").unwrap();
+    let report = f.run();
+    let tree: Vec<_> = report
+        .results
+        .iter()
+        .filter(|r| r.id == engine::TREE_CHECK)
+        .collect();
+    assert_eq!(tree.len(), 1, "{report:#?}");
+    assert_eq!(tree[0].outcome, Outcome::Error);
+    assert!(
+        tree[0].summary.contains("`src/lib.rs`"),
+        "{}",
+        tree[0].summary
+    );
+    assert!(
+        tree[0].log.contains("src/lib.rs: changed while running ")
+            && tree[0].log.contains("rust.test"),
+        "{}",
+        tree[0].log
+    );
+    assert_eq!(report.exit_code(), 1, "the run blocks");
+    assert_eq!(
+        status(&f.repo),
+        " M src/lib.rs\n",
+        "the guard only reports: it restores nothing"
+    );
+}
+
+#[test]
+fn a_file_already_modified_and_changed_again_is_named_too() {
+    let f = Fixture::new(MISE_TOML);
+    f.repo.write("src/lib.rs", "pub fn edited() {}\n");
+    std::fs::write(f.state().join("touch"), "src/lib.rs").unwrap();
+    let report = f.run();
+    let tree = report
+        .results
+        .iter()
+        .find(|r| r.id == engine::TREE_CHECK)
+        .unwrap_or_else(|| panic!("{report:#?}"));
+    assert!(tree.summary.contains("`src/lib.rs`"), "{}", tree.summary);
+}
+
+#[test]
+fn an_edit_made_before_the_run_is_not_blamed_on_it() {
+    let f = Fixture::new(MISE_TOML);
+    f.repo.write("src/lib.rs", "pub fn edited() {}\n");
+    let report = f.run();
+    assert!(
+        !report.results.iter().any(|r| r.id == engine::TREE_CHECK),
+        "{report:#?}"
+    );
 }
