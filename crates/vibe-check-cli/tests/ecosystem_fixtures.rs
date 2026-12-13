@@ -94,6 +94,9 @@ struct Fixture {
     repo: TestRepo,
     stubs: ToolStubs,
     home: tempfile::TempDir,
+    /// `PATH` for the run: the stubs, then the host's `/usr/bin:/bin`
+    /// unless [`Fixture::without_host_path`] narrowed it.
+    path: String,
 }
 
 impl Fixture {
@@ -116,18 +119,36 @@ impl Fixture {
         ] {
             stubs.add(tool, body);
         }
+        let path = stubs.path();
         Self {
             repo,
             stubs,
             home: tempfile::tempdir().unwrap(),
+            path,
         }
+    }
+
+    /// Narrow `PATH` to the stub directory alone, with links to the few
+    /// host utilities the stubs and vibe-check call. A host that installs a
+    /// toolchain in `/usr/bin` (GitHub's Ubuntu runners ship Go there) would
+    /// otherwise stand in for a stub a test removed.
+    fn without_host_path(&mut self) {
+        for tool in ["git", "grep", "sed", "sort"] {
+            let host = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|dir| Utf8Path::new(dir).join(tool))
+                .find(|candidate| candidate.exists())
+                .unwrap_or_else(|| panic!("no host {tool} in /usr/bin or /bin"));
+            std::os::unix::fs::symlink(host, self.stubs.dir().join(tool)).unwrap();
+        }
+        self.path = self.stubs.dir().to_string();
     }
 
     fn vibe_check(&self, args: &[&str]) -> Output {
         let home = Utf8Path::from_path(self.home.path()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_vibe-check"))
             .env_clear()
-            .env("PATH", self.stubs.path())
+            .env("PATH", &self.path)
             .env("HOME", home.as_str())
             .env("XDG_CACHE_HOME", home.join("cache").as_str())
             .current_dir(self.repo.root())
@@ -335,7 +356,8 @@ fn a_failing_go_test_blocks_and_names_its_package() {
 
 #[test]
 fn a_missing_go_toolchain_blocks_rather_than_passing() {
-    let f = Fixture::new("go");
+    let mut f = Fixture::new("go");
+    f.without_host_path();
     std::fs::remove_file(f.stubs.dir().join("go")).unwrap();
     let (code, report) = f.run(&["--no-cache"]);
     assert_eq!(code, 1, "{report}");
