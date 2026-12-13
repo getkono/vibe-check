@@ -672,10 +672,47 @@ pub const NO_MISE_CONFIG: &str = "/nonexistent/vibe-check/mise-config.toml";
 /// directory above the repository (`~/mise.toml`, or the main checkout's
 /// above a worktree) adds no tools and no `[env]` either: mise reads no
 /// configuration in a ceiling directory or above it.
+///
+/// Provisioning also leaves the tree it checks alone (#172), whatever the
+/// repository's own `[settings]` say, since mise ranks its environment above
+/// every configuration file:
+///
+/// - `MISE_LOCKFILE=false` turns lockfiles off: with them on (the default
+///   for a `mise.lock` that exists, or `lockfile = true`), `mise exec`
+///   auto-installing a tool rewrites `mise.lock`, adding entries for other
+///   platforms. Locked mode (`MISE_LOCKED`) would not write either, but it
+///   fails every tool the lockfile does not list, and a tool named on the
+///   command line, as every check tool is here, is always held to it.
+/// - `MISE_NO_HOOKS=1` skips the configuration's `[hooks]` (`postinstall`
+///   running `hk install` installed git hooks into a clone). A tool's own
+///   `postinstall` option is not covered; a run that changes a tracked
+///   file anyway is an error naming it (`engine`).
+///
+/// A repository that turns locked mode on (`[settings] locked = true`, or
+/// `[tool_config] locked = true`) cannot be provisioned with lockfiles off:
+/// mise refuses every install. `MISE_LOCKED=false` would get past that, but
+/// only by switching off the checksum and pin enforcement the repository
+/// asked for, so it is left on and the install fails, with
+/// [`LOCKED_CONFLICT`] saying why.
 pub const MISE_ISOLATION: &[(&str, &str)] = &[
     ("MISE_GLOBAL_CONFIG_FILE", NO_MISE_CONFIG),
     ("MISE_SYSTEM_CONFIG_FILE", NO_MISE_CONFIG),
+    ("MISE_LOCKFILE", "false"),
+    ("MISE_NO_HOOKS", "1"),
 ];
+
+/// What mise prints when locked mode is on and lockfiles are off (mise
+/// 2026.11.14, `src/backend/mod.rs`).
+const LOCKED_WITHOUT_LOCKFILE: &str = "locked mode requires lockfile to be enabled";
+
+/// What a mise failure caused by the repository's locked mode is reported
+/// as, ahead of mise's own error, whose hint (remove `lockfile = false`)
+/// names a setting the repository does not hold ([`MISE_ISOLATION`]).
+pub const LOCKED_CONFLICT: &str = "the repository's mise configuration turns on locked mode \
+     (`locked = true`), which mise cannot honour while vibe-check provisions tools with \
+     `MISE_LOCKFILE=false` so that no run rewrites `mise.lock`; remove locked mode from the \
+     repository's mise configuration, or run with `--tools path` and provision the tools \
+     yourself";
 
 /// The name a mise tools key refers to: `aqua:EmbarkStudios/cargo-deny` and
 /// `cargo-deny` are both `cargo-deny`.
@@ -1110,9 +1147,19 @@ const MISE_BOILERPLATE: &[&str] = &["Run with --verbose", "mise ERROR Version: "
 /// A bounded excerpt of a failed process's output, on one line: its error
 /// lines (mise's `ERROR` lines, rustup's `error:` lines), or, where it
 /// printed none, its last lines; never mise's "run with --verbose" footer
-/// alone, which hides the cause.
+/// alone, which hides the cause. A failure caused by the repository's locked
+/// mode leads with [`LOCKED_CONFLICT`].
 #[must_use]
 pub fn error_excerpt(output: &str) -> String {
+    let excerpt = excerpt_lines(output);
+    if output.contains(LOCKED_WITHOUT_LOCKFILE) {
+        format!("{LOCKED_CONFLICT}: {excerpt}")
+    } else {
+        excerpt
+    }
+}
+
+fn excerpt_lines(output: &str) -> String {
     let lines: Vec<&str> = output
         .lines()
         .map(str::trim)
@@ -2115,6 +2162,21 @@ mod tests {
         for key in ["MISE_GLOBAL_CONFIG_FILE", "MISE_SYSTEM_CONFIG_FILE"] {
             assert_eq!(plan.env.get(key).map(String::as_str), Some(NO_MISE_CONFIG));
         }
+        assert_eq!(
+            plan.env.get("MISE_LOCKFILE").map(String::as_str),
+            Some("false"),
+            "provisioning never writes mise.lock"
+        );
+        assert_eq!(
+            plan.env.get("MISE_NO_HOOKS").map(String::as_str),
+            Some("1"),
+            "provisioning never runs the configuration's hooks"
+        );
+        assert_eq!(
+            plan.env.get("MISE_LOCKED"),
+            None,
+            "a repository's locked mode is never switched off"
+        );
         let plan = p.plan(
             root(),
             Some("cargo"),

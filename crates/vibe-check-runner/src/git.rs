@@ -224,6 +224,52 @@ pub fn tracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
     Ok(files)
 }
 
+/// The tracked files `git status` lists as differing from `HEAD` or the
+/// index, each with its two-letter status, sorted. Untracked files are left
+/// out. Read-only: `--no-optional-locks` keeps git from refreshing the
+/// index, so asking writes nothing to the repository.
+///
+/// # Errors
+/// [`GitError`] when git fails or a path is not UTF-8.
+pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, GitError> {
+    let out = run_git(
+        root,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+        ],
+    )?;
+    let utf8 = |raw: &[u8]| {
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| GitError::NonUtf8Path(String::from_utf8_lossy(raw).into_owned()))
+    };
+    let mut changes = Vec::new();
+    let mut fields = out.split(|b| *b == 0).filter(|s| !s.is_empty());
+    while let Some(entry) = fields.next() {
+        let (Some(status), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            return Err(GitError::Git(format!(
+                "git status printed an entry it does not document: {}",
+                String::from_utf8_lossy(entry)
+            )));
+        };
+        let status = utf8(status)?;
+        // A rename or copy is followed by the path it came from, which
+        // changed too.
+        if status.contains(['R', 'C'])
+            && let Some(from) = fields.next()
+        {
+            changes.push((status.clone(), Utf8PathBuf::from(utf8(from)?)));
+        }
+        changes.push((status, Utf8PathBuf::from(utf8(path)?)));
+    }
+    changes.sort();
+    Ok(changes)
+}
+
 /// Check out `rev` detached at `dir`, which must not exist yet.
 ///
 /// # Errors
@@ -367,6 +413,28 @@ mod tests {
         assert_eq!(
             files,
             [".gitignore", "new.txt", "src/lib.rs", "src/renamed.rs"]
+        );
+    }
+
+    #[test]
+    fn tracked_changes_list_modified_and_renamed_files_but_not_untracked_ones() {
+        let (repo, _) = diverged();
+        assert!(tracked_changes(repo.root()).unwrap().is_empty());
+        repo.write("src/lib.rs", "pub fn edited() {}\n");
+        repo.write("new.txt", "x");
+        repo.git(&["mv", "src/renamed.rs", "src/moved.rs"]);
+        let changes: Vec<(String, String)> = tracked_changes(repo.root())
+            .unwrap()
+            .into_iter()
+            .map(|(status, path)| (status, path.into()))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (" M".to_owned(), "src/lib.rs".to_owned()),
+                ("R ".to_owned(), "src/moved.rs".to_owned()),
+                ("R ".to_owned(), "src/renamed.rs".to_owned()),
+            ]
         );
     }
 
