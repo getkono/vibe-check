@@ -254,6 +254,21 @@ mod tests {
     }
 
     #[test]
+    fn the_readable_log_is_each_rendered_diagnostic_once() {
+        let line = r#"{"reason":"compiler-message","message":{"level":"error","message":"m","code":null,"spans":[],"rendered":"error: m\n"}}"#;
+        let artifact = r#"{"reason":"compiler-artifact"}"#;
+        let stream = format!("{line}\n{artifact}\n{line}\n");
+        assert_eq!(rendered(&stream), "error: m\n");
+        assert_eq!(
+            super::super::readable_stdout(
+                vibe_check_core::catalogue::OutputFormat::CargoJson,
+                stream.as_bytes()
+            ),
+            b"error: m\n"
+        );
+    }
+
+    #[test]
     fn garbage_is_no_finding() {
         assert!(diagnostics(&ctx(), "{not json\n").is_empty());
         assert!(deny(&ctx(), "", "{\"type\":\"diagnostic\"}\n").is_empty());
