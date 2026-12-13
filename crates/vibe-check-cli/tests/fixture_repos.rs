@@ -1116,6 +1116,47 @@ fn a_commit_that_declares_an_encoding_blocks_the_commit_check() {
 }
 
 #[test]
+fn a_revert_followed_by_a_nul_blocks_the_commit_check() {
+    // libgit2 ends a message at its first NUL, so convco skips this commit as
+    // a revert while the bytes after the NUL go unread: it must not pass.
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.branch("feature");
+    let tree = f.repo.rev_parse("HEAD^{tree}");
+    let parent = f.repo.rev_parse("HEAD");
+    let who = "A <a@example.com> 1700000000 +0000";
+    let object = format!(
+        "tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\n\
+         Revert \"feat: x\"\n\nThis reverts commit {parent}.\n\0anything\n"
+    );
+    let file = f.repo.root().join(".git").join("nul-commit");
+    std::fs::write(&file, object).unwrap();
+    let sha = f
+        .repo
+        .git(&[
+            "hash-object",
+            "--literally",
+            "-t",
+            "commit",
+            "-w",
+            file.as_str(),
+        ])
+        .trim()
+        .to_owned();
+    f.repo.git(&["update-ref", "HEAD", &sha]);
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("commit {sha}'s message contains a NUL byte")),
+        "{text}"
+    );
+    assert!(!text.contains(&format!("exempts {sha}")), "{text}");
+    assert!(!text.contains("convco-stub"), "{text}");
+}
+
+#[test]
 fn a_panic_exits_one() {
     let f = Fixture::new(TYPOS_ONLY);
     let home = Utf8Path::from_path(f.home.path()).unwrap();

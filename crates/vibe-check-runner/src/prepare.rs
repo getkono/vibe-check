@@ -272,8 +272,10 @@ const SUBJECT_SHOWN: usize = 72;
 
 /// A notice for each commit in `base..head` that `repo.commits` exempts,
 /// read as convco reads it, so the list is never shorter than what convco
-/// skips. A commit that declares an `encoding`, or whose message is not
-/// UTF-8, cannot be read the same way, so it is an error rather than a guess.
+/// skips. A commit that declares an `encoding`, whose message holds a NUL
+/// (libgit2 ends the message there, so convco would read a shorter one), or
+/// whose message is not UTF-8, cannot be read the same way, so it is an error
+/// rather than a guess.
 fn exempt_commits(root: &Utf8Path, base: &str, head: &str) -> Result<Vec<String>, String> {
     let cannot = "so the revert commits `repo.commits` exempts cannot be listed";
     let commits = git::raw_commit_messages(root, base, head)
@@ -286,6 +288,12 @@ fn exempt_commits(root: &Utf8Path, base: &str, head: &str) -> Result<Vec<String>
                 "commit {sha} declares `encoding {}`, {cannot}; rewrite it as UTF-8 without \
                  the header",
                 report::inline_untrusted(&String::from_utf8_lossy(encoding), SUBJECT_SHOWN)
+            ));
+        }
+        if commit.message.contains(&0) {
+            return Err(format!(
+                "commit {sha}'s message contains a NUL byte, which libgit2 truncates at, \
+                 {cannot}; rewrite it without the NUL"
             ));
         }
         let Ok(message) = std::str::from_utf8(&commit.message) else {
