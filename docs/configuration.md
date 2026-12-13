@@ -264,7 +264,11 @@ path = "tools"
 
 A baselined check runs on the merge base too, and a finding that already
 exists there is reported as `pre-existing` and does not block. Only new
-findings block.
+findings block. A failure that still blocks says the baseline ran and how
+many of its findings it matched. A baseline that could not be established
+(the merge-base checkout failed, or the check there errored, or failed
+without a finding read from its output) is an `error`, with every finding
+counted as new.
 
 `rust.advisories`, `go.vuln` and `repo.dependable` are baselined by default,
 because a new advisory against an old dependency is not the pull request's
