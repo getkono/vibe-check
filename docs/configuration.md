@@ -85,8 +85,8 @@ Every key is optional once the section exists.
 | `rust.test` | `"nextest"`, `"cargo"`, `"none"` | `"nextest"` | `rust.test`: `cargo nextest run` plus doctests, or `cargo test`, or no tests. |
 | `rust.features` | `"all"`, `"default"` | `"all"` | Feature set for clippy, tests, docs, MSRV and coverage: `--all-features`, or the default set. |
 | `rust.docs` | bool | `true` | `rust.docs`: rustdoc with warnings denied. |
-| `rust.deny` | bool | `true` | `rust.deny`: `cargo deny check bans licenses sources`. |
-| `rust.advisories` | bool | `true` | `rust.advisories`: `cargo deny check advisories`. Baselined by default. |
+| `rust.deny` | bool | `true` | `rust.deny`: `cargo deny --workspace check bans licenses sources`. |
+| `rust.advisories` | bool | `true` | `rust.advisories`: `cargo deny --workspace check advisories`. Baselined by default. |
 | `rust.msrv` | bool | `false` | `rust.msrv`: `cargo hack check --rust-version` builds each member's library and binaries, with `rust.features`, at the `rust-version` it declares. Tests, benches and examples are not built. Every member must declare a `rust-version`. |
 | `rust.semver` | bool | `false` | `rust.semver`: `cargo semver-checks` against the merge base. |
 | `rust.powerset` | bool | `false` | `rust.powerset`: every feature combination builds (`cargo hack`). |
@@ -94,7 +94,8 @@ Every key is optional once the section exists.
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
 
-Every Rust check covers every member of the workspace (`--workspace`), so
+Every Rust check covers every member of the workspace (`--workspace`, which
+cargo-deny also takes, so a root package does not narrow its graph), so
 `[workspace] default-members` does not narrow it. `default-members` chooses
 what a bare `cargo build` builds on a developer's machine. It does not say which
 members are allowed to break, and a gate that followed it would stop checking

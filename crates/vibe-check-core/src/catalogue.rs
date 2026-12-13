@@ -545,7 +545,14 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     "cargo-deny",
                     "cargo",
                     &[
-                        "deny", "--format", "json", "check", "bans", "licenses", "sources",
+                        "deny",
+                        "--workspace",
+                        "--format",
+                        "json",
+                        "check",
+                        "bans",
+                        "licenses",
+                        "sources",
                     ],
                 )],
                 // Path dependencies outside the scope carry licenses, sources
@@ -561,7 +568,14 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 vec![Step::new(
                     "cargo-deny",
                     "cargo",
-                    &["deny", "--format", "json", "check", "advisories"],
+                    &[
+                        "deny",
+                        "--workspace",
+                        "--format",
+                        "json",
+                        "check",
+                        "advisories",
+                    ],
                 )],
                 Inputs::Uncacheable,
             );
@@ -1348,6 +1362,37 @@ command = ["cargo", "run", "--", "schema"]
                 "--lib",
             ] {
                 assert!(!line.split(' ').any(|a| a == flag), "{flag} in {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_rust_check_covers_every_workspace_member() {
+        let config = Config::parse(
+            "version = 1\n[rust]\nmsrv = true\nsemver = true\npowerset = true\n\
+             coverage = 80\nunused-deps = true\n",
+        )
+        .unwrap();
+        let defs = build(&config);
+        let rust: Vec<&CheckDef> = defs
+            .iter()
+            .filter(|d| d.check.starts_with("rust."))
+            .collect();
+        assert!(rust.iter().any(|d| d.check == "rust.deny"));
+        assert!(rust.iter().any(|d| d.check == "rust.advisories"));
+        for def in rust {
+            // cargo-shear has no member selection: it always reads every
+            // workspace member.
+            if def.check == "rust.unused-deps" {
+                continue;
+            }
+            for step in &def.steps {
+                let line = step.display();
+                assert!(
+                    line.split(' ').any(|a| a == "--workspace" || a == "--all"),
+                    "{} does not cover the workspace: {line}",
+                    def.check
+                );
             }
         }
     }
