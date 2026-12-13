@@ -201,6 +201,14 @@ fn located_line(line: &str) -> Option<(&str, u32, &str)> {
     (!message.is_empty()).then_some((path, line_no, message))
 }
 
+/// Whether a located message is an error: mypy's `error: …` or ty's
+/// `error[rule] …`, never a `warning` or `note`.
+fn is_error(message: &str) -> bool {
+    message
+        .strip_prefix("error")
+        .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('['))
+}
+
 /// Parse a check's output.
 #[must_use]
 pub fn findings(
@@ -217,9 +225,12 @@ pub fn findings(
     let mut out = Vec::new();
     match format {
         OutputFormat::ExitCode => {}
-        OutputFormat::Located => {
+        OutputFormat::Located | OutputFormat::LocatedErrors => {
+            let errors_only = format == OutputFormat::LocatedErrors;
             for line in stdout.lines().chain(stderr.lines()) {
-                if let Some((path, line_no, message)) = located_line(line) {
+                if let Some((path, line_no, message)) = located_line(line)
+                    && (!errors_only || is_error(message))
+                {
                     let (message, rule) = split_rule(message);
                     out.push(ctx.finding(Some(path), Some(line_no), rule, message.to_owned()));
                 }
@@ -381,6 +392,30 @@ mod tests {
                 ("c.rs".into(), 1, None, "absolute".into()),
             ]
         );
+    }
+
+    #[test]
+    fn located_errors_drop_warnings_and_notes() {
+        // mypy's and ty's non-failing lines share the error lines' shape.
+        let found = parse(
+            OutputFormat::LocatedErrors,
+            ".",
+            "a.py:1: error: bad  [assignment]\n\
+             a.py:1: note: See https://mypy.rtfd.io\n\
+             a.py:2:3: error[invalid-assignment] bad\n\
+             a.py:3:1: warning[unused-ignore-comment] unused\n\
+             a.py:4:1: errorish: not an error\n",
+        );
+        let lines: Vec<u32> = found.iter().map(|f| f.line.unwrap()).collect();
+        assert_eq!(lines, [1, 2]);
+        assert_eq!(found[0].rule.as_deref(), Some("assignment"));
+        // The same text read as plain `Located` keeps every line.
+        let all = parse(
+            OutputFormat::Located,
+            ".",
+            "a.py:1: note: n\na.py:3:1: warning[w] w\n",
+        );
+        assert_eq!(all.len(), 2);
     }
 
     #[test]

@@ -55,7 +55,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | `python.lint` | python | ruff check | `ruff` | `ruff` |  |
 | `python.sync` | python | uv sync --locked | `uv` | `exit-code` |  |
 | `python.test` | python | pytest | `uv` | `pytest` |  |
-| `python.typecheck` | python | type check | `uv` | `located`, `pyright` |  |
+| `python.typecheck` | python | type check | `uv` | `located-errors`, `pyright` |  |
 | `repo.actionlint` | repo | actionlint on workflows | `actionlint` | `located` |  |
 | `repo.commits` | repo | conventional commits on the pull request | `convco` | `convco` |  |
 | `repo.dependable` | repo | dependable vulnerability scan | `dependable` | `dependable` | yes |

@@ -111,6 +111,10 @@ pub enum OutputFormat {
     /// `path:line[:col]: message [rule]` lines on stdout or stderr; the
     /// trailing `[rule]` is optional.
     Located,
+    /// [`Self::Located`] lines whose message opens `error:` or `error[`:
+    /// mypy's and ty's, which print non-failing `warning` and `note` lines in
+    /// the same shape.
+    LocatedErrors,
     /// Every non-empty stdout line is a path that needs attention.
     PathList,
     /// SARIF 2.1.0 on stdout.
@@ -153,6 +157,7 @@ impl OutputFormat {
         match self {
             Self::ExitCode => "exit-code",
             Self::Located => "located",
+            Self::LocatedErrors => "located-errors",
             Self::PathList => "path-list",
             Self::Sarif => "sarif",
             Self::CargoJson => "cargo-json",
@@ -775,20 +780,23 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
             def.fix = vec![Step::new("ruff", "ruff", &["check", "--fix"])];
         }
         // mypy's `path:line: error: message  [code]` and ty's concise
-        // `path:line:col: error[rule] message` are both located lines;
-        // pyright has no line format, only its JSON document.
+        // `path:line:col: error[rule] message` are both located lines, read
+        // for their errors only: the `warning` and `note` lines printed in
+        // the same shape do not fail the run, and a new one must not block
+        // a run whose every error is pre-existing. pyright has no line
+        // format, only its JSON document.
         let typecheck: Option<(&[&str], OutputFormat)> = match py.typecheck {
             PythonTypecheck::None => None,
             PythonTypecheck::Mypy => Some((
                 &["run", "mypy", "--no-color-output", "."],
-                OutputFormat::Located,
+                OutputFormat::LocatedErrors,
             )),
             PythonTypecheck::Pyright => {
                 Some((&["run", "pyright", "--outputjson"], OutputFormat::Pyright))
             }
             PythonTypecheck::Ty => Some((
                 &["run", "ty", "check", "--output-format", "concise"],
-                OutputFormat::Located,
+                OutputFormat::LocatedErrors,
             )),
         };
         if let Some((args, output)) = typecheck {
@@ -1348,7 +1356,7 @@ command = ["cargo", "run", "--", "schema"]
         assert_eq!(
             output("mypy"),
             (
-                OutputFormat::Located,
+                OutputFormat::LocatedErrors,
                 "uv run mypy --no-color-output .".to_owned()
             )
         );
@@ -1362,7 +1370,7 @@ command = ["cargo", "run", "--", "schema"]
         assert_eq!(
             output("ty"),
             (
-                OutputFormat::Located,
+                OutputFormat::LocatedErrors,
                 "uv run ty check --output-format concise".to_owned()
             )
         );
