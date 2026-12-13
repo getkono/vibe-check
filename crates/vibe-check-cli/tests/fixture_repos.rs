@@ -571,6 +571,54 @@ fn a_stale_generated_file_blocks_and_no_other_check_reads_the_rewrite() {
     // Regeneration writes `teh` into `generated.txt`. Freshness runs alone
     // after every other check, so typos saw the committed file, not that.
     assert_eq!(outcome_of(&out, "repo.typos"), "pass");
+    let summary = result_of(&out, "repo.freshness.gen")["summary"].clone();
+    assert!(
+        summary.as_str().unwrap().contains("`generated.txt`"),
+        "{summary}"
+    );
+    // And the regeneration is undone: the tree is as the run found it.
+    assert_eq!(f.repo.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_failed_freshness_command_leaves_nothing_for_the_next_one_to_diff() {
+    // `broken` truncates a committed file it does not share with `gen` and
+    // fails, as the Beam trial's interrupted OpenAPI export did; `gen` runs
+    // after it and is fresh, so a diff there would be `broken`'s leftover.
+    let config = format!(
+        "{TYPOS_ONLY}[[repo.freshness]]\nname = \"broken\"\ncommand = [\"broken\"]\n\
+         [[repo.freshness]]\nname = \"gen\"\ncommand = [\"gen\"]\n"
+    );
+    let mut f = Fixture::new(&config);
+    f.repo.write("source.in", "the\n");
+    f.repo.write("generated.txt", "the\n");
+    f.repo.write("openapi.json", "{}\n");
+    f.repo.commit("build: generated files");
+    f.stubs.add("gen", "cat source.in > generated.txt");
+    f.stubs.add(
+        "broken",
+        "printf '{' > openapi.json\necho partial > stray.json\nexit 1",
+    );
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.broken"), "fail");
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+    assert_eq!(f.repo.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn uncommitted_work_is_kept_and_not_counted_against_the_command() {
+    let f = freshness_fixture();
+    // A hand edit to the generated file and a new note, neither committed.
+    f.repo.write("generated.txt", "mine\n");
+    f.repo.write("notes.md", "mine\n");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    // `gen` writes the committed content back, which is fresh.
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+    let read = |path: &str| std::fs::read_to_string(f.repo.root().join(path)).unwrap();
+    assert_eq!(read("generated.txt"), "mine\n");
+    assert_eq!(read("notes.md"), "mine\n");
 }
 
 /// A freshness check whose command runs `bun`, as the Sunrise trial's did.
@@ -610,6 +658,40 @@ fn a_freshness_command_whose_toolchain_a_shim_cannot_start_errors_with_the_cause
     assert!(summary.contains("failed to provision"), "{summary}");
     assert!(summary.contains("couldn't exec process"), "{summary}");
     assert!(!summary.contains("--verbose"), "{summary}");
+}
+
+#[test]
+fn installs_in_one_js_workspace_never_overlap() {
+    // A bun workspace root and its member, scoped separately, as in the Beam
+    // trial. The stub fails an install that starts while another is running,
+    // as bun's concurrent installs into one `node_modules` did.
+    let config = format!(
+        "{TYPOS_ONLY}[js]\ncheck = \"none\"\ntypecheck = \"none\"\ntest = \"none\"\n\
+         [[js.scope]]\npath = \".\"\n[[js.scope]]\npath = \"web\"\n"
+    );
+    let mut f = Fixture::new(&config);
+    f.repo.write(
+        "package.json",
+        "{\"name\": \"root\", \"workspaces\": [\"web\"]}\n",
+    );
+    f.repo.write("web/package.json", "{\"name\": \"web\"}\n");
+    f.repo.commit("feat: a workspace");
+    let busy = f.stubs.dir().join("installing");
+    f.stubs.add(
+        "bun",
+        &format!(
+            "case \"$1\" in\n\
+             --version) echo 1.0.0 ;;\n\
+             install) mkdir '{busy}' || exit 1\n\
+             sleep 0.3\n\
+             rmdir '{busy}' ;;\n\
+             esac"
+        ),
+    );
+    let out = f.run(&["--no-cache", "--format", "json", "--jobs", "4"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "js.install"), "pass");
+    assert_eq!(outcome_of(&out, "js.install@web"), "pass");
 }
 
 /// `js.typecheck` alone, under bun, whose stub records that tsc ran and
