@@ -48,7 +48,7 @@ const EXE: &str = "mise ERROR Failed to install aqua:EmbarkStudios/cargo-deny: o
 
 fn mise(state: &Utf8Path) -> String {
     format!(
-        r#"echo "mise $* [$MISE_GLOBAL_CONFIG_FILE] [$MISE_SYSTEM_CONFIG_FILE]" >> {state}/log
+        r#"echo "mise $* [$MISE_GLOBAL_CONFIG_FILE] [$MISE_SYSTEM_CONFIG_FILE] [$MISE_CEILING_PATHS]" >> {state}/log
 [ "$1" = exec ] || exit 2
 shift
 tools=""
@@ -129,8 +129,15 @@ impl Fixture {
         let pins = tools::repo_mise_pins(&[(
             self.repo.root().join("mise.toml"),
             std::fs::read_to_string(self.repo.root().join("mise.toml")).unwrap(),
-        )]);
-        let provisioner = Provisioner::new(Provision::Mise, ToolMap::builtin().unwrap(), pins);
+        )])
+        .unwrap();
+        let provisioner = Provisioner::new(
+            Provision::Mise,
+            ToolMap::builtin().unwrap(),
+            pins,
+            self.repo.root(),
+        )
+        .unwrap();
         let options = RunOptions {
             jobs: 8,
             timeout: Duration::from_secs(60),
@@ -162,14 +169,17 @@ fn a_pin_no_check_needs_touches_no_rust_check() {
             .any(|l| l.starts_with("mise exec aqua:EmbarkStudios/cargo-deny -- cargo deny")),
         "the repository's cargo-deny pin is used, under its own key: {log:#?}"
     );
+    let ceiling = f.repo.root().parent().unwrap();
     for line in &log {
         assert!(
             !line.starts_with("mise exec --"),
             "a bare mise exec: {line}"
         );
         assert!(
-            line.ends_with(&format!("[{NO_MISE_CONFIG}] [{NO_MISE_CONFIG}]")),
-            "mise read the user's own configuration: {line}"
+            line.ends_with(&format!(
+                "[{NO_MISE_CONFIG}] [{NO_MISE_CONFIG}] [{ceiling}]"
+            )),
+            "mise read the user's own configuration, or one above the repository: {line}"
         );
     }
 }

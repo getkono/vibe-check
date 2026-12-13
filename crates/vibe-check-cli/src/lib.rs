@@ -149,11 +149,8 @@ fn provisioner(
             std::fs::read_to_string(&path).ok().map(|t| (path, t))
         })
         .collect();
-    Ok(Provisioner::new(
-        mode,
-        map,
-        tools::repo_mise_pins(&mise_files),
-    ))
+    let pins = tools::repo_mise_pins(&mise_files).map_err(Failure::Usage)?;
+    Provisioner::new(mode, map, pins, &prepared.root).map_err(Failure::Usage)
 }
 
 fn default_jobs() -> usize {

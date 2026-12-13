@@ -115,7 +115,9 @@ impl Fixture {
             Provision::Path,
             ToolMap::builtin().unwrap(),
             Default::default(),
-        );
+            self.repo.root(),
+        )
+        .unwrap();
         let options = RunOptions {
             jobs: 8,
             timeout: Duration::from_secs(60),

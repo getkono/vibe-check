@@ -98,6 +98,9 @@ pub struct Provisioner {
     map: ToolMap,
     /// Tool name to the `[tools]` key the repository pins it under.
     repo_pins: BTreeMap<String, String>,
+    /// `MISE_CEILING_PATHS` for every command routed through mise: the
+    /// repository root's parent, or `None` where the root is `/`.
+    ceiling: Option<String>,
 }
 
 /// A path that names no file. mise is pointed at it for its global and
@@ -110,7 +113,11 @@ pub const NO_MISE_CONFIG: &str = "/nonexistent/vibe-check/mise-config.toml";
 /// Variables every `mise` command runs with. Settings the user keeps in
 /// their global configuration, `trusted_config_paths` among them, no longer
 /// apply; settings in the environment (`MISE_*`) and in the repository's own
-/// configuration still do.
+/// configuration still do. Alongside these, `MISE_CEILING_PATHS` names the
+/// repository root's parent ([`Provisioner::new`]), so a `mise.toml` in a
+/// directory above the repository (`~/mise.toml`, or the main checkout's
+/// above a worktree) adds no tools and no `[env]` either: mise reads no
+/// configuration in a ceiling directory or above it.
 pub const MISE_ISOLATION: &[(&str, &str)] = &[
     ("MISE_GLOBAL_CONFIG_FILE", NO_MISE_CONFIG),
     ("MISE_SYSTEM_CONFIG_FILE", NO_MISE_CONFIG),
@@ -125,34 +132,102 @@ fn mise_key_name(key: &str) -> &str {
         .map_or(after_backend, |(_, rest)| rest)
 }
 
+/// Whether `key` reads as a mise tool spec: `NAME` or `BACKEND:NAME`, the
+/// backend made of ASCII letters, digits, `.`, `_` and `-`, and nothing
+/// blank, whitespace or control characters anywhere.
+///
+/// The key is the repository's, so a pull request controls it, and it is
+/// passed to `mise exec` as an argument: one that starts with `-` would be
+/// read as a flag (`-Cdir` runs the check in another directory), so it is
+/// refused outright rather than quoted or skipped.
+fn is_mise_tool_key(key: &str) -> bool {
+    if key.is_empty()
+        || key.starts_with('-')
+        || key.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    match key.split_once(':') {
+        Some((backend, name)) => {
+            !backend.is_empty()
+                && !name.is_empty()
+                && backend
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        }
+        None => true,
+    }
+}
+
 /// The tools the repository's own mise configuration pins: each tool's name
 /// to the `[tools]` key it is pinned under, the first file's key winning.
-#[must_use]
-pub fn repo_mise_pins(files: &[(Utf8PathBuf, String)]) -> BTreeMap<String, String> {
+///
+/// # Errors
+/// A message naming the file and the key, for a `[tools]` key that is not a
+/// mise tool spec ([`is_mise_tool_key`]). Such a key is never dropped: it
+/// would leave the tool unpinned and change what a check runs.
+pub fn repo_mise_pins(files: &[(Utf8PathBuf, String)]) -> Result<BTreeMap<String, String>, String> {
     let mut pins = BTreeMap::new();
-    for (_, text) in files {
+    for (path, text) in files {
         let Ok(doc) = toml::from_str::<toml::Table>(text) else {
             continue;
         };
         if let Some(toml::Value::Table(tools)) = doc.get("tools") {
             for key in tools.keys() {
+                if !is_mise_tool_key(key) {
+                    return Err(format!(
+                        "{path}: [tools] key {key:?} is not a mise tool spec \
+                         (NAME or BACKEND:NAME, not starting with `-`); vibe-check \
+                         will not pass it to `mise exec`"
+                    ));
+                }
                 pins.entry(mise_key_name(key).to_owned())
                     .or_insert_with(|| key.clone());
             }
         }
     }
-    pins
+    Ok(pins)
 }
 
 impl Provisioner {
-    /// A provisioner over `map`, knowing what the repository pins itself.
-    #[must_use]
-    pub fn new(mode: Provision, map: ToolMap, repo_pins: BTreeMap<String, String>) -> Self {
-        Self {
+    /// A provisioner over `map`, knowing what the repository rooted at the
+    /// absolute path `root` pins itself.
+    ///
+    /// # Errors
+    /// A message naming the path, where `root` is relative or its parent
+    /// cannot be written as `MISE_CEILING_PATHS` (it holds the platform's
+    /// path-list separator): mise would then read configuration above the
+    /// repository.
+    pub fn new(
+        mode: Provision,
+        map: ToolMap,
+        repo_pins: BTreeMap<String, String>,
+        root: &Utf8Path,
+    ) -> Result<Self, String> {
+        if !root.is_absolute() {
+            return Err(format!(
+                "the repository root {root} is not an absolute path"
+            ));
+        }
+        let ceiling = root
+            .parent()
+            .map(|parent| {
+                std::env::join_paths([parent.as_os_str()])
+                    .map(|_| parent.to_string())
+                    .map_err(|_| {
+                        format!(
+                            "the repository root's parent {parent} cannot be set as \
+                             MISE_CEILING_PATHS: it holds the path-list separator"
+                        )
+                    })
+            })
+            .transpose()?;
+        Ok(Self {
             mode,
             map,
             repo_pins,
-        }
+            ceiling,
+        })
     }
 
     /// The tool map.
@@ -227,6 +302,10 @@ impl Provisioner {
         if self.via_mise(tool) {
             for (key, value) in MISE_ISOLATION {
                 plan.env.insert((*key).to_owned(), (*value).to_owned());
+            }
+            if let Some(ceiling) = &self.ceiling {
+                plan.env
+                    .insert("MISE_CEILING_PATHS".to_owned(), ceiling.clone());
             }
         }
         plan
@@ -432,6 +511,91 @@ mod tests {
         ToolMap::builtin().unwrap()
     }
 
+    /// A provisioner for a repository at `/work/repo`.
+    fn provisioner(mode: Provision, pins: BTreeMap<String, String>) -> Provisioner {
+        Provisioner::new(mode, map(), pins, Utf8Path::new("/work/repo")).unwrap()
+    }
+
+    fn pins_of(text: &str) -> Result<BTreeMap<String, String>, String> {
+        repo_mise_pins(&[("mise.toml".into(), text.to_owned())])
+    }
+
+    #[test]
+    fn a_tools_key_mise_would_read_as_a_flag_is_refused_by_name() {
+        for key in [
+            "-Cclean/rust",
+            "--cd=/tmp",
+            "-",
+            "",
+            "rust x",
+            ":rust",
+            "aqua:",
+            "a b:c",
+        ] {
+            let err = pins_of(&format!("[tools]\n{key:?} = \"1\"\n"))
+                .expect_err(&format!("{key:?} is not a tool spec"));
+            assert!(err.contains(&format!("{key:?}")), "{err}");
+            assert!(err.contains("mise.toml"), "{err}");
+        }
+        let accepted = pins_of(
+            "[tools]\nrust = \"1\"\n\"aqua:EmbarkStudios/cargo-deny\" = \"1\"\n\
+             \"npm:@scope/pkg\" = \"1\"\n\"go:github.com/a/b-c\" = \"1\"\n\
+             \"ubi:owner/repo[exe=x]\" = \"1\"\n\"vfox-npm:prettier\" = \"1\"\n",
+        )
+        .unwrap();
+        assert_eq!(accepted.len(), 6, "{accepted:?}");
+    }
+
+    #[test]
+    fn mise_reads_no_configuration_above_the_repository() {
+        let p = provisioner(Provision::Mise, BTreeMap::new());
+        let deny = Some("cargo-deny");
+        let plan = p.plan(
+            deny,
+            p.command(deny, "cargo", &["deny".into()]),
+            Utf8PathBuf::from("/work/repo/sub"),
+        );
+        assert_eq!(
+            plan.env.get("MISE_CEILING_PATHS").map(String::as_str),
+            Some("/work")
+        );
+        let plan = p.plan(
+            Some("cargo"),
+            p.command(Some("cargo"), "cargo", &[]),
+            Utf8PathBuf::from("/work/repo"),
+        );
+        assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
+        assert!(
+            Provisioner::new(
+                Provision::Mise,
+                map(),
+                BTreeMap::new(),
+                Utf8Path::new("repo")
+            )
+            .is_err(),
+            "a relative root has no parent to stop mise at"
+        );
+        #[cfg(unix)]
+        assert!(
+            Provisioner::new(
+                Provision::Mise,
+                map(),
+                BTreeMap::new(),
+                Utf8Path::new("/a:b/repo")
+            )
+            .is_err(),
+            "a parent mise would split in two is refused, not set"
+        );
+        let at_fs_root =
+            Provisioner::new(Provision::Mise, map(), BTreeMap::new(), Utf8Path::new("/")).unwrap();
+        let plan = at_fs_root.plan(
+            deny,
+            at_fs_root.command(deny, "cargo", &[]),
+            Utf8PathBuf::from("/"),
+        );
+        assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
+    }
+
     #[test]
     fn every_tool_a_catalogue_check_names_is_in_the_map() {
         let config = Config::parse(
@@ -472,7 +636,7 @@ mod tests {
 
     #[test]
     fn mise_mode_pins_check_tools_and_leaves_toolchains_alone() {
-        let p = Provisioner::new(Provision::Mise, map(), BTreeMap::new());
+        let p = provisioner(Provision::Mise, BTreeMap::new());
         let (program, args) = p.command(Some("cargo-deny"), "cargo", &["deny".into()]);
         assert_eq!(program, "mise");
         assert_eq!(
@@ -498,7 +662,8 @@ mod tests {
             "[tools]\n\"aqua:EmbarkStudios/cargo-deny\" = \"0.20.0\"\ngo = \"1.23\"\n\
              java = \"temurin-21.0.12+101.0.LTS\"\nnode = { version = \"22\" }\n"
                 .into(),
-        )]);
+        )])
+        .unwrap();
         assert_eq!(
             pins,
             BTreeMap::from(
@@ -511,7 +676,7 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
             )
         );
-        let p = Provisioner::new(Provision::Mise, map(), pins);
+        let p = provisioner(Provision::Mise, pins);
         let (_, args) = p.command(Some("cargo-deny"), "cargo", &["deny".into()]);
         assert_eq!(
             args,
@@ -546,8 +711,9 @@ mod tests {
         let pins = repo_mise_pins(&[(
             "mise.toml".into(),
             "[tools]\nrust = \"1.90\"\njava = \"21\"\n".into(),
-        )]);
-        let p = Provisioner::new(Provision::Mise, map(), pins);
+        )])
+        .unwrap();
+        let p = provisioner(Provision::Mise, pins);
         let map = map();
         let tools = map.iter().map(|(id, _)| Some(id.clone())).chain([None]);
         for tool in tools {
@@ -562,7 +728,7 @@ mod tests {
 
     #[test]
     fn mise_runs_without_the_users_own_configuration() {
-        let p = Provisioner::new(Provision::Mise, map(), BTreeMap::new());
+        let p = provisioner(Provision::Mise, BTreeMap::new());
         let cwd = Utf8PathBuf::from("/repo");
         let deny = Some("cargo-deny");
         let plan = p.plan(
@@ -592,7 +758,7 @@ mod tests {
 
     #[test]
     fn path_mode_runs_directly() {
-        let p = Provisioner::new(Provision::Path, map(), BTreeMap::new());
+        let p = provisioner(Provision::Path, BTreeMap::new());
         assert_eq!(
             p.command(Some("cargo-deny"), "cargo", &["deny".into()]),
             ("cargo".to_owned(), vec!["deny".to_owned()])
@@ -630,7 +796,7 @@ mod tests {
 
     #[test]
     fn the_toolchain_installs_through_the_same_route_as_cargo() {
-        let p = Provisioner::new(Provision::Mise, map(), BTreeMap::new());
+        let p = provisioner(Provision::Mise, BTreeMap::new());
         assert_eq!(
             p.rust_toolchain_install(),
             (
@@ -643,7 +809,7 @@ mod tests {
             )
         );
         let pins = BTreeMap::from([("rust".to_owned(), "rust".to_owned())]);
-        let p = Provisioner::new(Provision::Mise, map(), pins);
+        let p = provisioner(Provision::Mise, pins);
         let (program, args) = p.rust_toolchain_install();
         assert_eq!(program, "mise");
         assert_eq!(args[..4], ["exec", "rust", "--", "rustup"]);

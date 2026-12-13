@@ -41,7 +41,11 @@ until = 2027-01-15
 - **Choices, not commands.** Each check is picked from a fixed set of options.
   You never write a command line or a tool version. Tool versions come from the
   tool map built into vibe-check ([integrations](integrations.md)); a version
-  pinned in your own `mise.toml` wins.
+  pinned in your own `mise.toml` wins. Every key in its `[tools]` table must
+  be a mise tool spec (`NAME` or `BACKEND:NAME`, never starting with `-`), or
+  vibe-check exits 2 naming the key. mise configuration outside the
+  repository, in your home directory or any directory above the repository
+  root, is not applied to checks.
 - **A detected ecosystem needs a section.** If the repository tracks a
   `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` and the matching
   section is missing, vibe-check exits 2 and points at `vibe-check init`. Use
