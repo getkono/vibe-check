@@ -266,6 +266,65 @@ fn a_baseline_run_stops_mise_above_the_merge_base_checkout() {
     );
 }
 
+/// The cargo-deny command lines of a baselined `rust.deny` run whose head
+/// commits `Cargo.lock`, split into those run in the head and those run in
+/// the merge base, which commits one only when `base_has_lockfile`.
+fn deny_lines_by_tree(base_has_lockfile: bool) -> (Vec<String>, Vec<String>) {
+    let mut f = Fixture::new(MISE_TOML);
+    if base_has_lockfile {
+        f.repo.write("Cargo.lock", "version = 4\n");
+        f.repo.commit("chore: lockfile");
+    }
+    let base = f.repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{CONFIG}[baseline]\n\"rust.deny\" = true\n"),
+    );
+    f.repo.write("Cargo.lock", "version = 4\n\n# head\n");
+    f.repo.commit("feat: head");
+    std::fs::write(f.state().join("deny-fail"), "").unwrap();
+    let report = f.run_against(ResultCache::new(None), Some(base));
+    assert!(
+        report.results.iter().any(|r| r.id == "rust.deny"),
+        "{report:#?}"
+    );
+    // The stub appends one line to each file per mise call, in step.
+    let head = f.repo.root().canonicalize_utf8().unwrap();
+    let cwds = std::fs::read_to_string(f.state().join("ceilings")).unwrap();
+    let (mut in_head, mut in_base) = (Vec::new(), Vec::new());
+    for (line, cwd) in f.log().into_iter().zip(cwds.lines()) {
+        if !line.contains("-- cargo deny") || !line.contains(" check bans") {
+            continue;
+        }
+        if Utf8Path::new(cwd.split(' ').next().unwrap()).starts_with(&head) {
+            in_head.push(line);
+        } else {
+            in_base.push(line);
+        }
+    }
+    assert!(!in_head.is_empty() && !in_base.is_empty(), "{report:#?}");
+    (in_head, in_base)
+}
+
+#[test]
+fn a_merge_base_with_no_lockfile_runs_its_baseline_unlocked() {
+    let (in_head, in_base) = deny_lines_by_tree(false);
+    for line in &in_head {
+        assert!(line.contains(" --locked "), "{line}");
+    }
+    for line in &in_base {
+        assert!(!line.contains("--locked"), "{line}");
+    }
+}
+
+#[test]
+fn a_merge_base_with_a_lockfile_runs_its_baseline_locked() {
+    let (in_head, in_base) = deny_lines_by_tree(true);
+    for line in in_head.iter().chain(&in_base) {
+        assert!(line.contains(" --locked "), "{line}");
+    }
+}
+
 #[test]
 fn a_tool_mise_cannot_provision_is_an_error_carrying_mises_own_error() {
     let f = Fixture::new("[tools]\njava = \"temurin-21.0.12+101.0.LTS\"\n");
