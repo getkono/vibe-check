@@ -849,4 +849,7 @@ fn a_declared_biome_finding_on_the_merge_base_is_pre_existing_through_the_heads_
         )]
     );
     assert_eq!(tools(biome)["@biomejs/biome"], PROJECT_BIOME);
+    // Removing the merge-base checkout removed the link, not the head's
+    // install it pointed to.
+    assert!(f.repo.root().join("node_modules/.bin/biome").is_file());
 }

@@ -57,7 +57,11 @@ until = 2027-01-15
 - **Choices, not commands.** Each check is picked from a fixed set of options.
   You never write a command line or a tool version. Tool versions come from the
   tool map built into vibe-check ([integrations](integrations.md)); a version
-  pinned in your own `mise.toml` wins. Every key in its `[tools]` table must
+  pinned in your own `mise.toml` wins, and so does a check tool your package
+  declares as a dependency, at the version its lockfile pins
+  ([Tools your package declares](#tools-your-package-declares)). The version
+  each tool reported is in the result's `tools` in the JSON report, and a
+  new version misses the result cache. Every key in its `[tools]` table must
   be a mise tool spec (`NAME` or `BACKEND:NAME`, never starting with `-`), or
   vibe-check exits 2 naming the key. mise configuration outside the
   repository, in your home directory or any directory above the repository
@@ -133,7 +137,7 @@ workspace's `exclude`, or give each workspace its own `rust.scope`.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. bun and pnpm run through mise at the version the repository pins for each scope, by the precedence in [Package manager versions](#package-manager-versions); npm comes with node, which the repository provides. |
-| `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome. |
+| `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome, after `js.install`. Where the package declares `@biomejs/biome`, its own install runs; see [Tools your package declares](#tools-your-package-declares). |
 | `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. When that `tsconfig.json` is solution-style (`references`, with `"files": []` or `"include": []` and no other inputs), `tsc --noEmit` would check no file, so the check runs `tsc -b <tsconfig> --noEmit` instead, which checks every referenced project and needs TypeScript 5.6 or later (an older one fails with TS5094). A `tsconfig.json` that cannot be parsed is an error. Input lists inherited through `extends` count when the base is named by a relative path within the repository; a `tsconfig.json` with `references` whose inputs come from any other base (a package, a path outside the repository or in `node_modules`, an unreadable file, or a chain more than 16 bases deep or 64 `extends` entries in all) is an error, because whether tsc checks any file from it cannot be told. |
 | `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |
 | `js.scope` | array of tables | the root | Packages checked as separate units, each of which may override the keys above; see [Scopes](#scopes). |
@@ -185,6 +189,39 @@ version such as `1.2` is an error that names the file. So is a pin file that
 cannot be read or parsed, or that is larger than 1 MiB. The checks in that
 scope error and do not run. With `--tools path`, or without mise on PATH, no
 pin is read and the package manager runs from PATH.
+
+### Tools your package declares
+
+A check tool your package declares as a dependency is pinned by your lockfile,
+and that pin wins over the tool map. Where the scope's own `package.json`
+lists `@biomejs/biome` under `dependencies`, `devDependencies` or
+`optionalDependencies`, `js.biome` runs the binary `js.install` installed,
+through the scope's package manager without installing anything:
+`bun x --no-install biome`, `pnpm exec biome` or `npm exec --no -- biome`.
+Otherwise it runs the tool map's biome. `peerDependencies` does not count,
+and neither does a `package.json` in a directory above the scope.
+
+- A `package.json` that cannot be read or parsed, or whose dependency table
+  is not an object, is an error: whether the package pins biome is unknown.
+- A declared biome that the install did not provide (the no-install exec
+  cannot run it) is an error. The tool map's biome never runs in its place.
+- The result's `tools` names the version that ran: `@biomejs/biome` for your
+  install, `biome` for the tool map's.
+- A [baseline](#baselines) run uses the same install: the merge-base
+  checkout's `node_modules` links to the head's.
+
+tsc already runs from your install (`js.typecheck` runs `tsc` through the
+package manager), and `js.test` runs your own test script, so the version of
+vitest, eslint or prettier it calls is yours.
+
+Python follows the same rule
+([#217](https://github.com/getkono/vibe-check/issues/217), not yet
+implemented): where the scope's
+`pyproject.toml` declares `ruff` as a dependency `uv sync --locked` installs,
+`python.format` and `python.lint` will run `uv run --frozen --no-sync ruff`
+after `python.sync`, at the version `uv.lock` locks, and a declared ruff the
+sync did not provide will be an error. Until then they run the tool map's
+ruff. `python.typecheck` and `python.test` already run through `uv run`.
 
 ## `[python]`
 
