@@ -99,7 +99,8 @@ pub struct Provisioner {
     /// Tool name to the `[tools]` key the repository pins it under.
     repo_pins: BTreeMap<String, String>,
     /// `MISE_CEILING_PATHS` for every command routed through mise: the
-    /// repository root's parent, or `None` where the root is `/`.
+    /// repository root's parent, or `None` where the root is `/` or the
+    /// mode is [`Provision::Path`].
     ceiling: Option<String>,
 }
 
@@ -198,10 +199,10 @@ impl Provisioner {
     /// absolute path `root` pins itself.
     ///
     /// # Errors
-    /// A message naming the path, where `root` is relative or its parent
-    /// cannot be written as `MISE_CEILING_PATHS` (it holds the platform's
-    /// path-list separator): mise would then read configuration above the
-    /// repository.
+    /// A message naming the path, where `root` is relative or, under
+    /// [`Provision::Mise`], its parent cannot be written as
+    /// `MISE_CEILING_PATHS` (it holds the platform's path-list separator):
+    /// mise would then read configuration above the repository.
     pub fn new(
         mode: Provision,
         map: ToolMap,
@@ -213,8 +214,11 @@ impl Provisioner {
                 "the repository root {root} is not an absolute path"
             ));
         }
+        // Under `Provision::Path` no command goes through mise, so there is
+        // no ceiling to set and no separator to refuse.
         let ceiling = root
             .parent()
+            .filter(|_| mode == Provision::Mise)
             .map(|parent| {
                 std::env::join_paths([parent.as_os_str()])
                     .map(|_| parent.to_string())
@@ -607,6 +611,22 @@ mod tests {
             .is_err(),
             "a parent mise would split in two is refused, not set"
         );
+        #[cfg(unix)]
+        {
+            let on_path = Provisioner::new(
+                Provision::Path,
+                map(),
+                BTreeMap::new(),
+                Utf8Path::new("/a:b/repo"),
+            )
+            .expect("no command goes through mise under Provision::Path");
+            let plan = on_path.plan(
+                deny,
+                on_path.command(deny, "cargo", &[]),
+                Utf8PathBuf::from("/a:b/repo"),
+            );
+            assert!(!plan.env.contains_key("MISE_CEILING_PATHS"));
+        }
         let at_fs_root =
             Provisioner::new(Provision::Mise, map(), BTreeMap::new(), Utf8Path::new("/")).unwrap();
         let plan = at_fs_root.plan(

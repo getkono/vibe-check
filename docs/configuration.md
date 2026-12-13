@@ -11,6 +11,14 @@ every default spelled out. A manifest under a directory named `fixtures`,
 `ignore-paths` instead of scoping it, and names it in its output. At run time
 only `ignore-paths` decides, so edit the list if `init` guessed wrong.
 
+`init` picks `js.package-manager` from the lockfile tracked in each JS scope,
+or the nearest directory above it: `bun.lock` or `bun.lockb` for bun,
+`pnpm-lock.yaml` for pnpm, `package-lock.json` for npm. A scope with none
+falls back to the `packageManager` field of its `package.json`, and only then
+to `"bun"`. The key holds one value for every scope, so when scopes disagree
+`init` writes the most common choice and says so in its output and in a comment
+above the key.
+
 ```toml
 version = 1
 
@@ -80,7 +88,7 @@ ecosystem name (`rust`).
 | `go` | table | absent | Go checks. Required when a `go.mod` is tracked. |
 | `repo` | table | all defaults | Repository-wide checks. Applies whether or not the section is written. |
 | `ignore` | list of `"rust"`, `"js"`, `"python"`, `"go"`, `"repo"` | `[]` | Ecosystems that are detected but deliberately not checked: no section is required for them. A section that is present still runs. `"repo"` is rejected: the repository-wide checks are not detected, so turn them off one by one in [`[repo]`](#repo). |
-| `ignore-paths` | list of strings | `[]` | Directory prefixes, relative to the root, whose manifests do not count when detecting ecosystems: fixtures, examples, generated trees. `node_modules`, `vendor`, `target` and `.venv` are always skipped. |
+| `ignore-paths` | list of strings | `[]` | Directory prefixes, relative to the root, whose manifests do not count when detecting ecosystems: fixtures, examples, generated trees. `node_modules`, `vendor`, `target`, `.venv` and `.mise` are always skipped. |
 | `baseline` | table of check id to bool | `{}` | Per-check baseline override; see [Baselines](#baselines). |
 | `waive` | array of tables | `[]` | Time-limited waivers; see [Waivers](#waivers). |
 

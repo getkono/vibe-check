@@ -3,13 +3,213 @@
 //! Every choice is written out, defaults included, so the file a repository
 //! commits says what runs rather than relying on what this build defaults to.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
-use crate::config::VERSION;
+use crate::config::{PackageManager, VERSION};
 use crate::ecosystem::{Detected, Ecosystem};
+
+/// Every package manager, in the order a tie between them is broken.
+const PACKAGE_MANAGERS: [PackageManager; 3] = [
+    PackageManager::Bun,
+    PackageManager::Pnpm,
+    PackageManager::Npm,
+];
+
+/// The configuration value naming a package manager.
+const fn package_manager_name(pm: PackageManager) -> &'static str {
+    match pm {
+        PackageManager::Bun => "bun",
+        PackageManager::Pnpm => "pnpm",
+        PackageManager::Npm => "npm",
+    }
+}
+
+/// The package manager whose lockfile has this file name, if any.
+#[must_use]
+pub fn lockfile_package_manager(file_name: &str) -> Option<PackageManager> {
+    match file_name {
+        "bun.lock" | "bun.lockb" => Some(PackageManager::Bun),
+        "pnpm-lock.yaml" => Some(PackageManager::Pnpm),
+        "package-lock.json" => Some(PackageManager::Npm),
+        _ => None,
+    }
+}
+
+/// The package manager a `package.json`'s `packageManager` field names
+/// (`"pnpm@9.1.0"`), from the file's text. `None` when the text does not
+/// parse, has no such field, or names a manager vibe-check does not support.
+#[must_use]
+pub fn package_manager_field(package_json: &str) -> Option<PackageManager> {
+    let value: serde_json::Value = serde_json::from_str(package_json).ok()?;
+    let field = value.get("packageManager")?.as_str()?;
+    let name = field.split_once('@').map_or(field, |(name, _)| name);
+    PACKAGE_MANAGERS
+        .into_iter()
+        .find(|pm| package_manager_name(*pm) == name.trim())
+}
+
+/// The JS directories `init` configures: the root alone when it has a
+/// `package.json` (it covers the tree, so no scope is written), otherwise
+/// each directory holding one, matching the `[[js.scope]]` entries written.
+#[must_use]
+pub fn js_units(detected: &Detected) -> Vec<Utf8PathBuf> {
+    let Some(dirs) = detected.roots.get(&Ecosystem::Js) else {
+        return Vec::new();
+    };
+    let root = Utf8PathBuf::from(".");
+    if dirs.contains(&root) {
+        vec![root]
+    } else {
+        dirs.iter().cloned().collect()
+    }
+}
+
+/// The package manager `init` writes for `[js]`, and what it has to say
+/// about how it chose.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct JsChoice {
+    /// The value written to `js.package-manager`.
+    pub package_manager: PackageManager,
+    /// Notes for the user: scopes that disagree, or several lockfiles in one
+    /// directory. Empty when the evidence was unambiguous.
+    pub notes: Vec<String>,
+}
+
+/// `dir` and each directory above it, innermost first, ending at `.`.
+fn self_and_ancestors(dir: &Utf8Path) -> Vec<Utf8PathBuf> {
+    let mut out = Vec::new();
+    let mut current = Some(dir);
+    while let Some(d) = current {
+        if d.as_str().is_empty() || d == "." {
+            break;
+        }
+        out.push(d.to_owned());
+        current = d.parent();
+    }
+    out.push(Utf8PathBuf::from("."));
+    out
+}
+
+/// Choose `js.package-manager` for the JS units `init` configures (see
+/// [`js_units`]).
+///
+/// Each unit takes the manager of the lockfile in its directory, or failing
+/// that in the nearest directory above it holding one, among the
+/// repository-relative `tracked` paths. A unit with no lockfile falls back to
+/// the `packageManager` field of its `package.json`, whose text `package_json`
+/// holds keyed by unit directory. A directory holding lockfiles of several
+/// managers takes the one the field names, else the first of bun, pnpm, npm,
+/// and is noted. The key is one value for every scope, so when units disagree
+/// the most common choice wins (ties in that same order) and the disagreement
+/// is noted. With no evidence at all the choice is bun, the default.
+#[must_use]
+pub fn choose_js_package_manager<'a>(
+    tracked: impl IntoIterator<Item = &'a Utf8Path>,
+    units: &[Utf8PathBuf],
+    package_json: &BTreeMap<Utf8PathBuf, String>,
+) -> JsChoice {
+    let mut lockfiles: BTreeMap<Utf8PathBuf, Vec<(PackageManager, Utf8PathBuf)>> = BTreeMap::new();
+    for path in tracked {
+        let Some(pm) = path.file_name().and_then(lockfile_package_manager) else {
+            continue;
+        };
+        let dir = match path.parent() {
+            Some(parent) if !parent.as_str().is_empty() => parent.to_owned(),
+            _ => Utf8PathBuf::from("."),
+        };
+        lockfiles
+            .entry(dir)
+            .or_default()
+            .push((pm, path.to_owned()));
+    }
+
+    let mut notes = Vec::new();
+    // Unit directory to the manager chosen for it and the evidence.
+    let mut chosen: Vec<(&Utf8PathBuf, PackageManager, String)> = Vec::new();
+    for unit in units {
+        let field = package_json
+            .get(unit)
+            .and_then(|text| package_manager_field(text));
+        let found = self_and_ancestors(unit)
+            .into_iter()
+            .find_map(|dir| lockfiles.get(&dir));
+        let Some(found) = found else {
+            if let Some(pm) = field {
+                chosen.push((unit, pm, format!("`packageManager` in {}", manifest(unit))));
+            }
+            continue;
+        };
+        let kinds: Vec<PackageManager> = PACKAGE_MANAGERS
+            .into_iter()
+            .filter(|pm| found.iter().any(|(f, _)| f == pm))
+            .collect();
+        let pm = match field {
+            Some(f) if kinds.contains(&f) => f,
+            _ => kinds[0],
+        };
+        let evidence = found
+            .iter()
+            .filter(|(f, _)| *f == pm)
+            .map(|(_, path)| path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if kinds.len() > 1 {
+            let all = found
+                .iter()
+                .map(|(_, path)| path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            notes.push(format!(
+                "JS scope `{unit}` has lockfiles for more than one package manager ({all}); \
+                 chose {} from {evidence}",
+                package_manager_name(pm)
+            ));
+        }
+        chosen.push((unit, pm, evidence));
+    }
+
+    let counts: Vec<(PackageManager, usize)> = PACKAGE_MANAGERS
+        .into_iter()
+        .map(|pm| (pm, chosen.iter().filter(|(_, c, _)| *c == pm).count()))
+        .collect();
+    // `max_by_key` keeps the last maximum, so scan in reverse to keep the
+    // first in tie-break order.
+    let package_manager = counts
+        .iter()
+        .rev()
+        .filter(|(_, n)| *n > 0)
+        .max_by_key(|(_, n)| *n)
+        .map_or(PackageManager::default(), |(pm, _)| *pm);
+    if counts.iter().filter(|(_, n)| *n > 0).count() > 1 {
+        let each = chosen
+            .iter()
+            .map(|(unit, pm, evidence)| {
+                format!("`{unit}` uses {} ({evidence})", package_manager_name(*pm))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        notes.push(format!(
+            "JS scopes disagree on the package manager: {each}. `js.package-manager` is one \
+             value for every scope, so init wrote \"{}\"; check that it suits every scope",
+            package_manager_name(package_manager)
+        ));
+    }
+    JsChoice {
+        package_manager,
+        notes,
+    }
+}
+
+fn manifest(unit: &Utf8Path) -> String {
+    if unit == "." {
+        "package.json".to_owned()
+    } else {
+        format!("{unit}/package.json")
+    }
+}
 
 fn scopes(out: &mut String, section: &str, detected: &Detected, ecosystem: Ecosystem) {
     let Some(dirs) = detected.roots.get(&ecosystem) else {
@@ -74,9 +274,11 @@ pub fn cargo_workspace_excludes(manifest: &str) -> Vec<Utf8PathBuf> {
 /// The configuration file for a repository with these ecosystems, listing
 /// `fixtures` (see [`crate::ecosystem::fixture_paths`]) in `ignore-paths`.
 /// `detected` is expected to have been detected with `fixtures` ignored, so
-/// that no fixture is also scoped.
+/// that no fixture is also scoped. `js` is the package manager chosen by
+/// [`choose_js_package_manager`]; its notes are written as comments above the
+/// key.
 #[must_use]
-pub fn config_for(detected: &Detected, fixtures: &BTreeSet<Utf8PathBuf>) -> String {
+pub fn config_for(detected: &Detected, fixtures: &BTreeSet<Utf8PathBuf>, js: &JsChoice) -> String {
     let mut out = format!(
         "# vibe-check configuration. Every key is documented by `vibe-check schema`.\n\
          version = {VERSION}\n"
@@ -101,9 +303,17 @@ pub fn config_for(detected: &Detected, fixtures: &BTreeSet<Utf8PathBuf>) -> Stri
         scopes(&mut out, "rust", detected, Ecosystem::Rust);
     }
     if detected.contains(Ecosystem::Js) {
-        out.push_str(
-            "\n[js]\npackage-manager = \"bun\"\ncheck = \"biome\"\ntypecheck = \"tsc\"\n\
+        out.push_str("\n[js]\n");
+        for note in &js.notes {
+            for line in note.lines() {
+                let _ = writeln!(out, "# note: {line}");
+            }
+        }
+        let _ = write!(
+            out,
+            "package-manager = \"{}\"\ncheck = \"biome\"\ntypecheck = \"tsc\"\n\
              test = \"script\"\n",
+            package_manager_name(js.package_manager)
         );
         scopes(&mut out, "js", detected, Ecosystem::Js);
     }
@@ -178,7 +388,7 @@ mod tests {
             "svc/go.mod",
             "pyproject.toml",
         ]);
-        let text = config_for(&found, &BTreeSet::new());
+        let text = config_for(&found, &BTreeSet::new(), &JsChoice::default());
         let config = Config::parse(&text).unwrap();
         assert!(config.js.as_ref().unwrap().scope[0].path == "web");
         assert!(config.rust.as_ref().unwrap().scope.is_empty());
@@ -201,7 +411,8 @@ mod tests {
             "Cargo.toml",
             "crates/a/Cargo.toml",
         ]);
-        let config = Config::parse(&config_for(&found, &BTreeSet::new())).unwrap();
+        let config =
+            Config::parse(&config_for(&found, &BTreeSet::new(), &JsChoice::default())).unwrap();
         let go: Vec<&str> = config
             .go
             .as_ref()
@@ -225,7 +436,12 @@ mod tests {
         let ids: Vec<String> = planned.iter().map(|p| p.def.instance_id()).collect();
         assert_eq!(ids, ["go.test", "go.test@svc", "go.test@svc/tools"]);
 
-        let lone = Config::parse(&config_for(&detected(&["go.mod"]), &BTreeSet::new())).unwrap();
+        let lone = Config::parse(&config_for(
+            &detected(&["go.mod"]),
+            &BTreeSet::new(),
+            &JsChoice::default(),
+        ))
+        .unwrap();
         assert!(
             lone.go.unwrap().scope.is_empty(),
             "a lone root module is the default"
@@ -234,6 +450,7 @@ mod tests {
         let fixtures = Config::parse(&config_for(
             &detected(&["go.mod", "testdata/go.mod", "_examples/go.mod"]),
             &BTreeSet::new(),
+            &JsChoice::default(),
         ))
         .unwrap();
         assert!(
@@ -245,7 +462,8 @@ mod tests {
     #[test]
     fn the_generated_file_matches_the_defaults_it_spells_out() {
         let found = detected(&["Cargo.toml", "package.json", "go.mod", "pyproject.toml"]);
-        let explicit = Config::parse(&config_for(&found, &BTreeSet::new())).unwrap();
+        let explicit =
+            Config::parse(&config_for(&found, &BTreeSet::new(), &JsChoice::default())).unwrap();
         let implicit =
             Config::parse("version = 1\n[rust]\n[js]\n[python]\n[go]\n[repo]\n").unwrap();
         assert_eq!(catalogue::build(&explicit), catalogue::build(&implicit));
@@ -286,7 +504,7 @@ mod tests {
         );
         let ignored: Vec<Utf8PathBuf> = fixtures.iter().cloned().collect();
         let found = detect(files.iter().map(Utf8PathBuf::as_path), &ignored, &[]);
-        let text = config_for(&found, &fixtures);
+        let text = config_for(&found, &fixtures, &JsChoice::default());
         let config = Config::parse(&text).unwrap();
         assert_eq!(
             config.ignore_paths,
@@ -309,6 +527,156 @@ mod tests {
             select: &[],
         })
         .unwrap();
+    }
+
+    /// The choice for a repository whose tracked files are `files`, with
+    /// `package_json` the text of each unit's manifest that has one.
+    fn choice(files: &[&str], package_json: &[(&str, &str)]) -> JsChoice {
+        let paths: Vec<Utf8PathBuf> = files.iter().map(Utf8PathBuf::from).collect();
+        let found = detect(paths.iter().map(Utf8PathBuf::as_path), &[], &[]);
+        let manifests = package_json
+            .iter()
+            .map(|(dir, text)| (Utf8PathBuf::from(*dir), (*text).to_owned()))
+            .collect();
+        choose_js_package_manager(
+            paths.iter().map(Utf8PathBuf::as_path),
+            &js_units(&found),
+            &manifests,
+        )
+    }
+
+    #[test]
+    fn each_lockfile_chooses_its_package_manager() {
+        for (lockfile, pm) in [
+            ("bun.lock", PackageManager::Bun),
+            ("bun.lockb", PackageManager::Bun),
+            ("pnpm-lock.yaml", PackageManager::Pnpm),
+            ("package-lock.json", PackageManager::Npm),
+        ] {
+            let root = choice(&["package.json", lockfile], &[]);
+            assert_eq!(
+                root,
+                JsChoice {
+                    package_manager: pm,
+                    notes: vec![]
+                },
+                "{lockfile}"
+            );
+            let nested = choice(
+                &["web/package.json", &format!("web/{lockfile}")],
+                &[("web", r#"{"packageManager": "bun@1.2.0"}"#)],
+            );
+            assert_eq!(
+                nested.package_manager, pm,
+                "the lockfile outranks the field"
+            );
+            assert!(nested.notes.is_empty(), "{:?}", nested.notes);
+        }
+    }
+
+    #[test]
+    fn a_lockfile_above_the_scope_governs_it() {
+        let found = choice(
+            &[
+                "pnpm-lock.yaml",
+                "apps/a/package.json",
+                "apps/b/package.json",
+            ],
+            &[],
+        );
+        assert_eq!(found.package_manager, PackageManager::Pnpm);
+        assert!(found.notes.is_empty());
+    }
+
+    #[test]
+    fn the_package_manager_field_is_the_fallback_and_bun_the_default() {
+        let field = choice(
+            &["package.json"],
+            &[(
+                ".",
+                r#"{"name": "x", "packageManager": "pnpm@9.1.0+sha512.abc"}"#,
+            )],
+        );
+        assert_eq!(field.package_manager, PackageManager::Pnpm);
+        assert_eq!(
+            choice(
+                &["package.json"],
+                &[(".", r#"{"packageManager": "npm@10"}"#)]
+            )
+            .package_manager,
+            PackageManager::Npm
+        );
+        for text in [r#"{"packageManager": "yarn@4.0.0"}"#, "{}", "not json"] {
+            assert_eq!(
+                choice(&["package.json"], &[(".", text)]),
+                JsChoice::default(),
+                "{text}"
+            );
+        }
+        assert_eq!(choice(&["package.json"], &[]), JsChoice::default());
+    }
+
+    #[test]
+    fn scopes_that_disagree_are_noted_and_the_most_common_wins() {
+        let found = choice(
+            &[
+                "web/package.json",
+                "web/package-lock.json",
+                "app/package.json",
+                "app/bun.lock",
+                "admin/package.json",
+                "admin/package-lock.json",
+            ],
+            &[],
+        );
+        assert_eq!(found.package_manager, PackageManager::Npm);
+        assert_eq!(found.notes.len(), 1, "{:?}", found.notes);
+        let note = &found.notes[0];
+        assert!(note.contains("disagree"), "{note}");
+        assert!(note.contains("`app` uses bun (app/bun.lock)"), "{note}");
+        assert!(
+            note.contains("`web` uses npm (web/package-lock.json)"),
+            "{note}"
+        );
+
+        let tie = choice(
+            &[
+                "a/package.json",
+                "a/package-lock.json",
+                "b/package.json",
+                "b/pnpm-lock.yaml",
+            ],
+            &[],
+        );
+        assert_eq!(
+            tie.package_manager,
+            PackageManager::Pnpm,
+            "ties go to the first of bun, pnpm, npm"
+        );
+        assert_eq!(tie.notes.len(), 1);
+
+        let text = config_for(
+            &detected(&["a/package.json", "b/package.json"]),
+            &BTreeSet::new(),
+            &tie,
+        );
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.js.unwrap().package_manager, PackageManager::Pnpm);
+        assert!(text.contains("# note: JS scopes disagree"), "{text}");
+    }
+
+    #[test]
+    fn several_lockfiles_in_one_directory_defer_to_the_field_and_are_noted() {
+        let files = ["package.json", "bun.lock", "package-lock.json"];
+        let field = choice(&files, &[(".", r#"{"packageManager": "npm@10.0.0"}"#)]);
+        assert_eq!(field.package_manager, PackageManager::Npm);
+        assert_eq!(field.notes.len(), 1, "{:?}", field.notes);
+        assert!(
+            field.notes[0].contains("more than one"),
+            "{:?}",
+            field.notes
+        );
+        assert_eq!(choice(&files, &[]).package_manager, PackageManager::Bun);
     }
 
     #[test]

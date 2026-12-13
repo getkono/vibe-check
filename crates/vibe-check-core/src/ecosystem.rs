@@ -105,8 +105,10 @@ pub fn marker_path(ecosystem: Ecosystem, dir: &Utf8Path) -> Option<Utf8PathBuf> 
 }
 
 /// Directories whose contents never mark an ecosystem: vendored or generated
-/// trees that happen to contain a manifest.
-const IGNORED_COMPONENTS: [&str; 4] = ["node_modules", "vendor", "target", ".venv"];
+/// trees, and tool-manager state (mise keeps `.mise/locks/<tool>/<version>/`
+/// with the `pyproject.toml` of each pipx tool it pins), that happen to
+/// contain a manifest.
+const IGNORED_COMPONENTS: [&str; 5] = ["node_modules", "vendor", "target", ".venv", ".mise"];
 
 /// Whether the go tool skips `dir` when expanding `./...` from the innermost
 /// of `go_scopes` holding it (the root `.` when none does): a directory named
@@ -137,7 +139,8 @@ fn go_skips(dir: &Utf8Path, go_scopes: &[Scope]) -> bool {
 
 /// Detect ecosystems from repository-relative tracked paths.
 ///
-/// Paths under `node_modules`, `vendor`, `target` or `.venv` are ignored, and
+/// Paths under `node_modules`, `vendor`, `target`, `.venv` or `.mise` are
+/// ignored, and
 /// so is anything the caller lists in `ignore_paths` (prefix match on whole
 /// components). A `go.mod` in a directory `./...` skips (`testdata`, or a
 /// `_`- or `.`-prefixed name) does not mark Go, where the names count only
@@ -295,6 +298,8 @@ mod tests {
             "node_modules/x/package.json",
             "vendor/go.mod",
             "fixtures/py/pyproject.toml",
+            ".mise/locks/pipx-hyfetch/2.1.0/pyproject.toml",
+            "tools/.mise/locks/x/1/package.json",
         ]);
         let detected = detect(
             files.iter().map(Utf8PathBuf::as_path),
