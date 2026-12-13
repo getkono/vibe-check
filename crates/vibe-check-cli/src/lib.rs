@@ -142,13 +142,19 @@ fn provisioner(
             }
         }
     };
-    let mise_files: Vec<(Utf8PathBuf, String)> = ["mise.toml", ".mise.toml"]
-        .iter()
-        .filter_map(|name| {
-            let path = prepared.root.join(name);
-            std::fs::read_to_string(&path).ok().map(|t| (path, t))
-        })
-        .collect();
+    let mut mise_files: Vec<(Utf8PathBuf, String)> = Vec::new();
+    for name in ["mise.toml", ".mise.toml"] {
+        let path = prepared.root.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => mise_files.push((path, text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Failure::Usage(format!(
+                    "{path}: cannot be read, so the tools it pins are unknown: {e}"
+                )));
+            }
+        }
+    }
     let pins = tools::repo_mise_pins(&mise_files).map_err(Failure::Usage)?;
     Provisioner::new(mode, map, pins, &prepared.root).map_err(Failure::Usage)
 }

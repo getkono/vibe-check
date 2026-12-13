@@ -163,15 +163,19 @@ fn is_mise_tool_key(key: &str) -> bool {
 /// to the `[tools]` key it is pinned under, the first file's key winning.
 ///
 /// # Errors
-/// A message naming the file and the key, for a `[tools]` key that is not a
-/// mise tool spec ([`is_mise_tool_key`]). Such a key is never dropped: it
-/// would leave the tool unpinned and change what a check runs.
+/// A message naming the file, for a file that is not valid TOML, or for a
+/// `[tools]` key that is not a mise tool spec (`NAME` or `BACKEND:NAME`, not
+/// starting with `-`). Neither is ever skipped: skipping would leave the
+/// file's tools unpinned and change what a check runs.
 pub fn repo_mise_pins(files: &[(Utf8PathBuf, String)]) -> Result<BTreeMap<String, String>, String> {
     let mut pins = BTreeMap::new();
     for (path, text) in files {
-        let Ok(doc) = toml::from_str::<toml::Table>(text) else {
-            continue;
-        };
+        let doc = toml::from_str::<toml::Table>(text).map_err(|e| {
+            format!(
+                "{path}: not valid TOML, so the tools it pins cannot be read: {}",
+                e.message()
+            )
+        })?;
         if let Some(toml::Value::Table(tools)) = doc.get("tools") {
             for key in tools.keys() {
                 if !is_mise_tool_key(key) {
@@ -544,6 +548,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(accepted.len(), 6, "{accepted:?}");
+    }
+
+    #[test]
+    fn a_mise_file_that_is_not_toml_is_refused_by_name_not_skipped() {
+        let err = repo_mise_pins(&[
+            (
+                "/work/repo/mise.toml".into(),
+                "[tools\nrust = \"1\"\n".to_owned(),
+            ),
+            (
+                "/work/repo/.mise.toml".into(),
+                "[tools]\ncargo-deny = \"1\"\n".to_owned(),
+            ),
+        ])
+        .expect_err("an unparseable mise.toml must not be skipped");
+        assert!(err.starts_with("/work/repo/mise.toml: "), "{err}");
+        assert!(err.contains("not valid TOML"), "{err}");
     }
 
     #[test]
