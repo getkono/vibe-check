@@ -282,7 +282,7 @@ ruff. `python.typecheck` and `python.test` already run through `uv run`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `repo.commits` | `"conventional"`, `"none"` | `"conventional"` | `repo.commits`: every commit in the pull request follows Conventional Commits (convco). |
+| `repo.commits` | `"conventional"`, `"none"` | `"conventional"` | `repo.commits`: each non-merge commit in the pull request follows Conventional Commits (convco). Merge commits are not checked: convco skips them, so the `Merge branch ...` commit GitHub's update-branch writes does not fail the check. A commit whose whole message is git's revert template is exempt: the subject `Revert "<subject>"`, a blank line, and `This reverts commit <full hash>.`, with nothing else (convco `--ignore-message-pattern`). The message alone decides, so a hand-written commit in that exact form is exempt too; each exempt commit is listed under Notices. If a commit in the range declares an `encoding` header, has a message that contains a NUL byte or is not UTF-8, or the commits cannot be read, the exempt commits cannot be listed and `repo.commits` errors. A revert with an edited message or a sign-off, or one that reverts a merge (git adds `reversing changes made to ...`), is checked. |
 | `repo.actions` | list of `"actionlint"`, `"zizmor"` | `["actionlint", "zizmor"]` | `repo.actionlint` and `repo.zizmor` on GitHub Actions workflows. |
 | `repo.shell` | list of `"shellcheck"`, `"shfmt"` | `["shellcheck"]` | `repo.shellcheck` and `repo.shfmt` on shell scripts. |
 | `repo.toml` | `"taplo"`, `"none"` | `"taplo"` | `repo.taplo`: TOML formatting. |

@@ -1243,6 +1243,9 @@ impl Engine {
                 )
             });
         }
+        if let Some(why) = self.prepared.check_errors.get(&def.check) {
+            return Some(make(Outcome::Error, why.clone()));
+        }
         // A plan is made before the prerequisites run.
         for required in def.requires.iter().filter(|_| pass != Pass::Plan) {
             match prior.get(required) {

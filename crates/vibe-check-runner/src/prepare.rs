@@ -6,9 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use vibe_check_core::catalogue;
 use vibe_check_core::config::{self, Config};
 use vibe_check_core::ecosystem::{Detected, detect};
 use vibe_check_core::plan::{self, PlanRequest, PlannedCheck};
+use vibe_check_core::report;
 use vibe_check_core::result::Weakening;
 use vibe_check_core::waiver::{DecisionTime, Waivers, parse_trailers};
 use vibe_check_core::weaken;
@@ -81,6 +83,8 @@ pub struct Prepared {
     pub weakenings: Vec<Weakening>,
     /// Lines the report must show.
     pub notices: Vec<String>,
+    /// Checks that error before they run, by check name, with the reason.
+    pub check_errors: BTreeMap<String, String>,
 }
 
 fn read_config(root: &Utf8Path) -> Result<Config, PrepareError> {
@@ -231,6 +235,19 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     for skip in &request.skip {
         notices.push(format!("`{skip}` skipped with --skip (local runs only)"));
     }
+    // convco skips these without a word, so each is listed like a waiver,
+    // and a range that cannot be listed blocks the check.
+    let mut check_errors = BTreeMap::new();
+    if let (Some(mb), Some(h)) = (&merge_base, &head)
+        && defs.iter().any(|d| d.check == "repo.commits")
+    {
+        match exempt_commits(&root, mb, &h.sha) {
+            Ok(lines) => notices.extend(lines),
+            Err(why) => {
+                check_errors.insert("repo.commits".to_owned(), why);
+            }
+        }
+    }
 
     Ok(Prepared {
         root,
@@ -246,7 +263,52 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
         waivers,
         weakenings,
         notices,
+        check_errors,
     })
+}
+
+/// How many characters of an exempt commit's subject a notice quotes.
+const SUBJECT_SHOWN: usize = 72;
+
+/// A notice for each commit in `base..head` that `repo.commits` exempts,
+/// read as convco reads it, so the list is never shorter than what convco
+/// skips. A commit that declares an `encoding`, whose message holds a NUL
+/// (libgit2 ends the message there, so convco would read a shorter one), or
+/// whose message is not UTF-8, cannot be read the same way, so it is an error
+/// rather than a guess.
+fn exempt_commits(root: &Utf8Path, base: &str, head: &str) -> Result<Vec<String>, String> {
+    let cannot = "so the revert commits `repo.commits` exempts cannot be listed";
+    let commits = git::raw_commit_messages(root, base, head)
+        .map_err(|e| format!("could not read the commits, {cannot}: {e}"))?;
+    let mut lines = Vec::new();
+    for commit in commits {
+        let sha = &commit.sha;
+        if let Some(encoding) = &commit.encoding {
+            return Err(format!(
+                "commit {sha} declares `encoding {}`, {cannot}; rewrite it as UTF-8 without \
+                 the header",
+                report::inline_untrusted(&String::from_utf8_lossy(encoding), SUBJECT_SHOWN)
+            ));
+        }
+        if commit.message.contains(&0) {
+            return Err(format!(
+                "commit {sha}'s message contains a NUL byte, which libgit2 truncates at, \
+                 {cannot}; rewrite it without the NUL"
+            ));
+        }
+        let Ok(message) = std::str::from_utf8(&commit.message) else {
+            return Err(format!(
+                "commit {sha}'s message is not UTF-8, {cannot}; rewrite it as UTF-8"
+            ));
+        };
+        if catalogue::is_git_revert(message) {
+            lines.push(format!(
+                "`repo.commits` exempts {sha} `{}`: its message is git's revert template",
+                report::inline_untrusted(message.lines().next().unwrap_or_default(), SUBJECT_SHOWN)
+            ));
+        }
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -307,6 +369,38 @@ mod tests {
             prepared.waivers.targets().collect::<Vec<_>>(),
             ["repo.shellcheck"]
         );
+    }
+
+    #[test]
+    fn commits_that_cannot_be_listed_error_the_commit_check() {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        let base = repo.commit("chore: init");
+        repo.branch("feature");
+        let head = repo.commit("feat: x");
+        assert_eq!(exempt_commits(repo.root(), &base, &head), Ok(Vec::new()));
+        let err = exempt_commits(repo.root(), "no-such-rev", &head).unwrap_err();
+        assert!(err.contains("could not read the commits"), "{err}");
+
+        // Written as an object: `git commit` would re-encode the bad byte.
+        let tree = repo.rev_parse("HEAD^{tree}");
+        let who = "a <a@b> 1700000000 +0000";
+        let mut object =
+            format!("tree {tree}\nparent {head}\nauthor {who}\ncommitter {who}\n\n").into_bytes();
+        object.extend_from_slice(b"feat: \xff\n");
+        std::fs::write(repo.root().join("object"), object).unwrap();
+        let bad = repo
+            .git(&["hash-object", "-t", "commit", "-w", "object"])
+            .trim()
+            .to_owned();
+        repo.git(&["update-ref", "HEAD", &bad]);
+        let err = exempt_commits(repo.root(), &base, &bad).unwrap_err();
+        assert!(
+            err.contains(&format!("{bad}'s message is not UTF-8")),
+            "{err}"
+        );
+        let prepared = prepare(&request(&repo)).unwrap();
+        assert_eq!(prepared.check_errors.get("repo.commits"), Some(&err));
     }
 
     #[test]

@@ -1114,7 +1114,7 @@ fn the_commit_range_reaches_the_tool() {
     let base = f.repo.rev_parse("HEAD");
     f.stubs.add(
         "convco",
-        "if [ \"$1\" = \"--version\" ]; then echo convco-stub; exit 0; fi\necho \"$@\" >&2; exit 1",
+        "if [ \"$1\" = \"--version\" ]; then echo convco-stub; exit 0; fi\nprintf '%s\\n' \"$*\" >&2; exit 1",
     );
     f.repo.branch("feature");
     f.repo.write("c.txt", "x\n");
@@ -1122,10 +1122,138 @@ fn the_commit_range_reaches_the_tool() {
     let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
     assert_eq!(code(&out), 1);
     assert!(
-        stdout(&out).contains(&format!("check {base}..{head}")),
+        stdout(&out).contains(&format!(
+            "check --ignore-message-pattern {} {base}..{head}",
+            vibe_check_core::catalogue::GIT_REVERT_PATTERN
+        )),
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+fn each_revert_commit_exempt_from_conventional_commits_is_listed() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let mut f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "x\n");
+    let added = f.repo.commit("feat: add c");
+    f.repo.git(&["revert", "--no-edit", &added]);
+    let reverted = f.repo.rev_parse("HEAD");
+    f.repo.write("d.txt", "x\n");
+    let hand = f.repo.commit("Revert \"feat: add c\"\n\nanything else");
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "`repo.commits` exempts {reverted} `Revert \"feat: add c\"`"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains(&format!("exempts {hand}")), "{text}");
+    assert!(!text.contains(&format!("exempts {added}")), "{text}");
+}
+
+/// A commit whose message is stored as-is: `git commit -m` would strip it.
+fn commit_verbatim(f: &Fixture, config: &[&str], message: &str) -> String {
+    let mut args: Vec<&str> = config.iter().flat_map(|c| ["-c", c]).collect();
+    args.extend([
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "--no-gpg-sign",
+        "--cleanup=verbatim",
+        "-m",
+        message,
+    ]);
+    f.repo.git(&args);
+    f.repo.rev_parse("HEAD")
+}
+
+#[test]
+fn a_revert_with_leading_newlines_is_listed_as_convco_reads_it() {
+    // libgit2 drops a message's leading newlines, so convco skips this one.
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.branch("feature");
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let subject = format!("Revert \"{}`x\"", "a".repeat(80));
+    let sha = commit_verbatim(
+        &f,
+        &[],
+        &format!("\n\n{subject}\n\nThis reverts commit {hash}.\n"),
+    );
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let shown = vibe_check_core::report::inline_untrusted(&subject, 72);
+    assert!(shown.ends_with('…'), "{shown}");
+    assert!(
+        stdout(&out).contains(&format!("`repo.commits` exempts {sha} `{shown}`")),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_commit_that_declares_an_encoding_blocks_the_commit_check() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.branch("feature");
+    let sha = commit_verbatim(&f, &["i18n.commitEncoding=ISO-8859-1"], "feat: x\n");
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(text.contains("error"), "{text}");
+    assert!(
+        text.contains(&format!("commit {sha} declares `encoding ISO-8859-1`")),
+        "{text}"
+    );
+    assert!(!text.contains("convco-stub"), "{text}");
+}
+
+#[test]
+fn a_revert_followed_by_a_nul_blocks_the_commit_check() {
+    // libgit2 ends a message at its first NUL, so convco skips this commit as
+    // a revert while the bytes after the NUL go unread: it must not pass.
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.branch("feature");
+    let tree = f.repo.rev_parse("HEAD^{tree}");
+    let parent = f.repo.rev_parse("HEAD");
+    let who = "A <a@example.com> 1700000000 +0000";
+    let object = format!(
+        "tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\n\n\
+         Revert \"feat: x\"\n\nThis reverts commit {parent}.\n\0anything\n"
+    );
+    let file = f.repo.root().join(".git").join("nul-commit");
+    std::fs::write(&file, object).unwrap();
+    let sha = f
+        .repo
+        .git(&[
+            "hash-object",
+            "--literally",
+            "-t",
+            "commit",
+            "-w",
+            file.as_str(),
+        ])
+        .trim()
+        .to_owned();
+    f.repo.git(&["update-ref", "HEAD", &sha]);
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("commit {sha}'s message contains a NUL byte")),
+        "{text}"
+    );
+    assert!(!text.contains(&format!("exempts {sha}")), "{text}");
+    assert!(!text.contains("convco-stub"), "{text}");
 }
 
 #[test]

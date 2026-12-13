@@ -292,6 +292,106 @@ fn run_git(root: &Utf8Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     Ok(out.stdout)
 }
 
+/// A commit's message as libgit2, and so convco, reads it.
+#[derive(Clone, Debug)]
+pub struct RawMessage {
+    /// Full hash.
+    pub sha: String,
+    /// The value of the commit's `encoding` header, when it has one.
+    pub encoding: Option<Vec<u8>>,
+    /// The bytes after the header's blank line, leading newlines removed as
+    /// `git_commit_message` removes them, never re-encoded.
+    pub message: Vec<u8>,
+}
+
+/// Each commit in `base..head`, read as a raw object. `git log` is not used:
+/// it re-encodes a message that declares an `encoding`, and keeps leading
+/// newlines libgit2 drops, so it can disagree with convco about the message.
+/// Replace refs are ignored, as libgit2 ignores them.
+///
+/// # Errors
+/// [`GitError`] when git fails or prints something that is not a commit.
+pub fn raw_commit_messages(
+    root: &Utf8Path,
+    base: &str,
+    head: &str,
+) -> Result<Vec<RawMessage>, GitError> {
+    let range = format!("{base}..{head}");
+    let listed = raw_git(root, &["rev-list", &range, "--"], &[])?;
+    let batch = raw_git(root, &["cat-file", "--batch"], &listed)?;
+    let bad = || GitError::Git("git cat-file printed something that is not a commit".to_owned());
+    let mut rest = batch.as_slice();
+    let mut commits = Vec::new();
+    while !rest.is_empty() {
+        let eol = rest.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
+        let header = String::from_utf8_lossy(&rest[..eol]).into_owned();
+        let mut fields = header.split(' ');
+        let (Some(sha), Some("commit"), Some(size), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(GitError::Git(format!(
+                "git cat-file: `{header}` is not a commit"
+            )));
+        };
+        let size: usize = size.parse().map_err(|_| bad())?;
+        let body = rest.get(eol + 1..eol + 1 + size).ok_or_else(bad)?;
+        rest = rest.get(eol + 2 + size..).ok_or_else(bad)?;
+        let (headers, message) = match body.windows(2).position(|w| w == b"\n\n") {
+            Some(at) => (&body[..at], &body[at + 2..]),
+            None => (body, &[][..]),
+        };
+        let start = message
+            .iter()
+            .position(|b| *b != b'\n')
+            .unwrap_or(message.len());
+        commits.push(RawMessage {
+            sha: sha.to_owned(),
+            encoding: headers
+                .split(|b| *b == b'\n')
+                .find_map(|line| line.strip_prefix(b"encoding ".as_slice()))
+                .map(<[u8]>::to_vec),
+            message: message[start..].to_vec(),
+        });
+    }
+    Ok(commits)
+}
+
+/// `git` with `input` on stdin and replace refs ignored; its stdout.
+fn raw_git(root: &Utf8Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, GitError> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = git(root)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GitError::Git(format!("cannot run git: {e}")))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| GitError::Git("git has no stdin".to_owned()))?;
+    let input = input.to_vec();
+    // A thread, so a long input cannot deadlock against a full stdout pipe.
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child
+        .wait_with_output()
+        .map_err(|e| GitError::Git(format!("cannot run git: {e}")))?;
+    let written = writer
+        .join()
+        .map_err(|_| GitError::Git("writing to git panicked".to_owned()))?;
+    if !out.status.success() {
+        return Err(GitError::Git(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    written.map_err(|e| GitError::Git(format!("cannot write to git: {e}")))?;
+    Ok(out.stdout)
+}
+
 /// Tracked files plus untracked files that are not ignored, sorted.
 ///
 /// # Errors

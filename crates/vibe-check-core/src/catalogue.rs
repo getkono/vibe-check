@@ -1358,6 +1358,40 @@ fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
     }
 }
 
+/// The commit message `repo.commits` exempts, as the regex convco's
+/// `--ignore-message-pattern` matches against the whole raw message: git's
+/// own revert template, `Revert "<subject>"`, a blank line, and
+/// `This reverts commit <full hash>.`, with nothing else.
+///
+/// `git revert` writes a subject no repository can make conventional, so it
+/// is exempt. convco's `--ignore-reverts` is not used: it skips any message
+/// that merely starts with `Revert "`, whatever else it says. A revert whose
+/// message was edited, signed off, or reverts a merge does not match and is
+/// checked. A hand-written message can still copy the template, so the run
+/// lists every commit it exempts (see [`is_git_revert`]).
+pub const GIT_REVERT_PATTERN: &str =
+    r#"\A(?:Revert "[^\n]+"\n\nThis reverts commit (?:[0-9a-f]{40}|[0-9a-f]{64})\.\n?)\z"#;
+
+/// Whether convco may exempt `message` under [`GIT_REVERT_PATTERN`], for
+/// listing the exempted commits. It accepts any number of trailing newlines,
+/// so it lists a superset of what convco skips, never less.
+#[must_use]
+pub fn is_git_revert(message: &str) -> bool {
+    let Some((subject, body)) = message.trim_end_matches('\n').split_once("\n\n") else {
+        return false;
+    };
+    let quoted = subject
+        .strip_prefix("Revert \"")
+        .and_then(|s| s.strip_suffix('"'));
+    let hash = body
+        .strip_prefix("This reverts commit ")
+        .and_then(|s| s.strip_suffix('.'));
+    quoted.is_some_and(|q| !q.is_empty() && !q.contains('\n'))
+        && hash.is_some_and(|h| {
+            matches!(h.len(), 40 | 64) && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
     let default = RepoConfig::default();
     let repo = config.repo.as_ref().unwrap_or(&default);
@@ -1370,7 +1404,14 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
         let def = b.add(
             "repo.commits",
             "conventional commits on the pull request",
-            vec![Step::new("convco", "convco", &["check"]).arg(Arg::Range)],
+            vec![
+                Step::new(
+                    "convco",
+                    "convco",
+                    &["check", "--ignore-message-pattern", GIT_REVERT_PATTERN],
+                )
+                .arg(Arg::Range),
+            ],
             Inputs::CommitRange,
         );
         def.output = OutputFormat::Convco;
@@ -2259,7 +2300,40 @@ group = "cargo"
         let defs = build(&Config::parse("version = 1\n").unwrap());
         let commits = defs.iter().find(|d| d.check == "repo.commits").unwrap();
         assert!(commits.needs_base);
-        assert_eq!(commits.steps[0].display(), "convco check {base}..{head}");
+        assert_eq!(
+            commits.steps[0].display(),
+            format!(
+                "convco check --ignore-message-pattern {GIT_REVERT_PATTERN} {{base}}..{{head}}"
+            )
+        );
+    }
+
+    #[test]
+    fn only_git_revert_template_is_a_git_revert() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let revert = format!("Revert \"feat: add f\"\n\nThis reverts commit {hash}.\n");
+        assert!(is_git_revert(&revert));
+        assert!(is_git_revert(revert.trim_end()));
+        assert!(is_git_revert(&format!(
+            "Revert \"Revert \"x\"\"\n\nThis reverts commit {hash}{}.",
+            &hash[..24]
+        )));
+        for checked in [
+            "Revert \"fake\"".to_owned(),
+            "Revert \"fake\"\n\nanything".to_owned(),
+            format!("Revert \"\"\n\nThis reverts commit {hash}."),
+            format!("Revert x\n\nThis reverts commit {hash}."),
+            format!("Revert \"a\nb\"\n\nThis reverts commit {hash}."),
+            format!("Revert \"a\"\n\nThis reverts commit {}.", &hash[..39]),
+            format!(
+                "Revert \"a\"\n\nThis reverts commit {}.",
+                hash.to_uppercase()
+            ),
+            format!("Revert \"a\"\n\nThis reverts commit {hash}.\n\nextra"),
+            format!("Revert \"a\"\n\nThis reverts commit {hash}.\n\nSigned-off-by: a <a@b>"),
+        ] {
+            assert!(!is_git_revert(&checked), "{checked:?}");
+        }
     }
 
     #[test]
