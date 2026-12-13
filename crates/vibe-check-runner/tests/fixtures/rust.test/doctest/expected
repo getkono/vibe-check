@@ -1,1 +1,5 @@
 src/lib.rs:23 [doctest] doctest `double` failed
+    thread 'main' (2652920) panicked at /home/user/.cache/tmp/rustdoctestZbLdw9/doctest_bundle_2024.rs:6:1:
+    assertion `left == right` failed
+      left: 4
+     right: 5

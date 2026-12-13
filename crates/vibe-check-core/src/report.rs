@@ -92,6 +92,9 @@ pub fn human(report: &Report) -> String {
                 _ => String::new(),
             };
             let _ = writeln!(out, "  {location}{}", finding.message);
+            for line in finding.detail.iter().flat_map(|d| d.lines()) {
+                let _ = writeln!(out, "      {line}");
+            }
         }
         if new.len() > FINDINGS_SHOWN {
             let _ = writeln!(out, "  … and {} more", new.len() - FINDINGS_SHOWN);
@@ -146,9 +149,11 @@ fn escape_property(s: &str) -> String {
 
 /// GitHub Actions workflow commands: one annotation per new finding of a
 /// blocking or waived check, or one per such check without findings, followed
-/// by the human text with workflow commands switched off.
+/// by the human text with workflow commands switched off. A finding's detail
+/// follows its message inside the same escaped annotation data.
 ///
-/// The human text carries untrusted output — finding messages and the log
+/// The human text carries untrusted output — finding messages and details,
+/// and the log
 /// tails of failed checks come from tools run over pull-request code — and
 /// the runner treats any line that starts with `::` after leading whitespace
 /// as a command. So it is printed between `::stop-commands::{stop_token}` and
@@ -184,7 +189,11 @@ pub fn github(report: &Report, stop_token: &str) -> String {
                     let _ = write!(props, ",line={line}");
                 }
             }
-            let _ = writeln!(out, "::{level} {props}::{}", escape_data(&finding.message));
+            let message = match &finding.detail {
+                Some(detail) => format!("{}\n{detail}", finding.message),
+                None => finding.message.clone(),
+            };
+            let _ = writeln!(out, "::{level} {props}::{}", escape_data(&message));
         }
     }
     for line in report.results.iter().filter_map(waiver_line) {
@@ -376,12 +385,22 @@ mod tests {
         let mut logged = CheckResult::new("js.biome", "js.biome", Outcome::Fail, "exit 1");
         logged.log = hostile.into();
         report.results.push(logged);
+        let mut detailed = CheckResult::new("rust.test", "rust.test", Outcome::Fail, "exit 101");
+        detailed.findings.push(
+            Finding::new("rust.test", None, None, None, "`t` failed".into())
+                .with_detail(Some("::warning file=src/x.rs::detail spoof\n::guess::")),
+        );
+        report.results.push(detailed);
 
         let token = "t0k3n";
         let text = github(&report, token);
         for (shown, why) in [
             ("  ::error file=src/evil.rs", "finding message"),
             ("  \t ::add-mask::secret", "log tail"),
+            (
+                "      ::warning file=src/x.rs::detail spoof",
+                "finding detail",
+            ),
         ] {
             assert!(text.contains(shown), "{why} is printed: {text}");
         }
@@ -402,6 +421,26 @@ mod tests {
                 .any(|c| c.ends_with("::::error file=src/evil.rs,line=1::spoofed%0A\t ::add-mask::secret%0A::stop-commands::guess%0A::guess::")),
             "the finding's own annotation carries the hostile text only as escaped data: {run:?}"
         );
+        assert!(
+            run.iter()
+                .any(|c| c
+                    .ends_with("::`t` failed%0A::warning file=src/x.rs::detail spoof%0A::guess::")),
+            "the detail rides in its finding's annotation as escaped data: {run:?}"
+        );
+    }
+
+    #[test]
+    fn a_finding_detail_is_printed_under_its_message() {
+        let mut report = sample();
+        report.results[0].findings[0] = report.results[0].findings[0]
+            .clone()
+            .with_detail(Some("panicked at src/a.rs:1:1:\nboom"));
+        let text = human(&report);
+        assert!(
+            text.contains("really\n      panicked at src/a.rs:1:1:\n      boom\n"),
+            "{text}"
+        );
+        assert!(json(&report).contains(r#""detail": "panicked at src/a.rs:1:1:\nboom""#));
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! check's tool printed for a failing input, captured from the pinned
 //! version and with the capture directory rewritten to `/repo`, and
 //! `expected`: one line per finding the check's parser must produce, as
-//! `path:line [rule] message` with `-` for an absent field. Where the
+//! `path:line [rule] message` with `-` for an absent field, followed by the
+//! finding's detail, if any, one line each indented by four. Where the
 //! variants of one check read different formats (`python.typecheck` under
 //! mypy, pyright or ty), a case also holds `format`, the output format it
 //! was captured in, and every format needs a case of its own.
@@ -83,8 +84,14 @@ fn render(findings: &[Finding]) -> String {
         .iter()
         .map(|f| {
             let line = f.line.map_or_else(|| "-".to_owned(), |l| l.to_string());
+            let detail: String = f
+                .detail
+                .iter()
+                .flat_map(|d| d.lines())
+                .map(|l| format!("    {l}\n"))
+                .collect();
             format!(
-                "{}:{line} [{}] {}\n",
+                "{}:{line} [{}] {}\n{detail}",
                 f.path.as_deref().unwrap_or("-"),
                 f.rule.as_deref().unwrap_or("-"),
                 f.message
