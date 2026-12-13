@@ -599,19 +599,16 @@ impl Config {
     /// no section it covers nothing.
     #[must_use]
     pub fn covers(&self, ecosystem: Ecosystem, dir: &Utf8Path) -> bool {
-        fn parts(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
-            path.components()
-                .filter(|c| !matches!(c, Utf8Component::CurDir))
-                .collect()
-        }
         let Some(scopes) = self.scopes(ecosystem) else {
             return false;
         };
         if scopes.is_empty() {
             return true;
         }
-        let dir = parts(dir);
-        scopes.iter().any(|s| dir.starts_with(&parts(&s.path)))
+        let dir = path_components(dir);
+        scopes
+            .iter()
+            .any(|s| dir.starts_with(&path_components(&s.path)))
     }
 
     /// The JSON Schema of this file, pretty-printed.
@@ -620,6 +617,18 @@ impl Config {
         let schema = schemars::schema_for!(Config);
         serde_json::to_string_pretty(&schema).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
     }
+}
+
+/// A path's components without `.`, so `./svc`, `svc` and `.` (empty) compare
+/// as directories rather than as strings.
+///
+/// The one definition both scope containment ([`Config::covers`]) and scope
+/// matching in planning use, so the two cannot disagree about what a scope
+/// path names.
+pub(crate) fn path_components(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
+    path.components()
+        .filter(|c| !matches!(c, Utf8Component::CurDir))
+        .collect()
 }
 
 #[cfg(test)]

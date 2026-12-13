@@ -20,7 +20,7 @@ use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde::Serialize;
 
 use crate::catalogue::{self, CheckDef};
-use crate::config::{Config, Scope};
+use crate::config::{Config, Scope, path_components};
 use crate::ecosystem::{Detected, Ecosystem, marker_path};
 
 /// What planning reads.
@@ -127,14 +127,6 @@ fn ignore_paths_fix(dir: &Utf8Path) -> String {
     }
 }
 
-/// A path's components without `.`, so `./svc`, `svc` and `.` (empty) compare
-/// as directories rather than as strings.
-fn components(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
-    path.components()
-        .filter(|c| !matches!(c, Utf8Component::CurDir))
-        .collect()
-}
-
 /// Reject a detected `go.mod` directory that is not itself a `[[go.scope]]`.
 ///
 /// Containment, which [`Config::covers`] decides and is right for Cargo and JS
@@ -155,15 +147,15 @@ fn nested_go_module(config: &Config, detected: &Detected) -> Result<(), PlanErro
         Some(listed) => listed,
     };
     for dir in dirs {
-        let parts = components(dir);
-        if scopes.iter().any(|s| components(&s.path) == parts) {
+        let parts = path_components(dir);
+        if scopes.iter().any(|s| path_components(&s.path) == parts) {
             continue;
         }
         // The innermost scope holding it is the one whose `./...` stops short.
         let Some(scope) = scopes
             .iter()
-            .filter(|s| parts.starts_with(&components(&s.path)))
-            .max_by_key(|s| components(&s.path).len())
+            .filter(|s| parts.starts_with(&path_components(&s.path)))
+            .max_by_key(|s| path_components(&s.path).len())
         else {
             continue;
         };
