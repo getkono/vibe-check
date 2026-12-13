@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use vibe_check_runner::exec::{Exec, ExecError, ProcessOutput, ProcessPlan};
+use vibe_check_runner::exec::{Exec, ExecError, ProcessOutput, ProcessPlan, SystemExec};
 
 /// Returns canned output keyed by the full command line (program and
 /// arguments joined by spaces), falling back to the program name.
@@ -73,6 +73,30 @@ impl Exec for FakeExec {
                 program: plan.program.clone(),
                 detail: "no canned output registered for this program".into(),
             })
+    }
+}
+
+/// The real [`SystemExec`], with `PATH` replaced: runs [`crate::ToolStubs`]
+/// in-process, where the test's own environment cannot be changed safely.
+#[derive(Debug)]
+pub struct PathExec {
+    path: String,
+}
+
+impl PathExec {
+    /// Run every plan with `PATH` set to `path`.
+    #[must_use]
+    pub fn new(path: impl Into<String>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+#[async_trait]
+impl Exec for PathExec {
+    async fn run(&self, plan: &ProcessPlan) -> Result<ProcessOutput, ExecError> {
+        let mut plan = plan.clone();
+        plan.env.insert("PATH".to_owned(), self.path.clone());
+        SystemExec.run(&plan).await
     }
 }
 

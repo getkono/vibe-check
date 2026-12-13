@@ -180,6 +180,23 @@ impl Provisioner {
         Some(self.command(Some(tool), program, args))
     }
 
+    /// The command that installs the Rust toolchain the nearest toolchain
+    /// file names, with its components, when run from that file's directory.
+    /// Routed as `cargo` is, so a repository whose mise configuration pins
+    /// rust installs through that rust's rustup.
+    #[must_use]
+    pub fn rust_toolchain_install(&self) -> (String, Vec<String>) {
+        self.command(
+            Some("cargo"),
+            "rustup",
+            &[
+                "toolchain".to_owned(),
+                "install".to_owned(),
+                "--no-self-update".to_owned(),
+            ],
+        )
+    }
+
     /// How to install a tool, for an error message.
     #[must_use]
     pub fn install_hint(&self, tool: &str) -> String {
@@ -195,6 +212,54 @@ impl Provisioner {
             None => format!("`{tool}` must be on PATH"),
         }
     }
+}
+
+/// The files rustup reads a directory's toolchain from.
+pub const RUST_TOOLCHAIN_FILES: &[&str] = &["rust-toolchain.toml", "rust-toolchain"];
+
+/// The repository-relative directory holding the toolchain file rustup
+/// reads for a check scoped at `scope`: the nearest one at or above it, or
+/// `None` where no tracked file pins a toolchain and the default one applies.
+#[must_use]
+pub fn rust_toolchain_dir(
+    tracked: &BTreeSet<Utf8PathBuf>,
+    scope: &Utf8Path,
+) -> Option<Utf8PathBuf> {
+    let scope = if scope == "." {
+        Utf8Path::new("")
+    } else {
+        scope
+    };
+    scope.ancestors().find_map(|dir| {
+        RUST_TOOLCHAIN_FILES
+            .iter()
+            .any(|name| tracked.contains(&dir.join(name)))
+            .then(|| dir.to_owned())
+    })
+}
+
+/// Lines only a failure to provision a tool prints: mise failing to install
+/// or resolve one, and rustup failing to install a toolchain or component
+/// (concurrent installs racing on `~/.rustup/downloads` among them).
+const PROVISIONING_MARKERS: &[&str] = &[
+    "mise ERROR",
+    "component download failed",
+    "could not rename 'downloaded' file",
+    "detected conflict: '",
+    "failed to install component",
+    "could not download file",
+    "Missing manifest in toolchain",
+];
+
+/// The first line of `stderr` saying a tool could not be provisioned, if
+/// one does: the process that failed never got as far as checking anything,
+/// so its exit code is no finding about the code.
+#[must_use]
+pub fn provisioning_failure(stderr: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .find(|line| PROVISIONING_MARKERS.iter().any(|m| line.contains(m)))
+        .map(|line| line.trim().to_owned())
 }
 
 /// Find `bin` on `PATH`.
@@ -347,6 +412,72 @@ mod tests {
         assert!(
             p.install_hint("cargo-deny")
                 .contains("mise use aqua:EmbarkStudios/cargo-deny@0.22.3")
+        );
+    }
+
+    #[test]
+    fn the_nearest_toolchain_file_names_the_directory() {
+        let tracked: BTreeSet<Utf8PathBuf> =
+            ["rust-toolchain.toml", "b/rust-toolchain", "b/c/x.rs"]
+                .into_iter()
+                .map(Utf8PathBuf::from)
+                .collect();
+        assert_eq!(
+            rust_toolchain_dir(&tracked, Utf8Path::new(".")),
+            Some(Utf8PathBuf::new())
+        );
+        assert_eq!(
+            rust_toolchain_dir(&tracked, Utf8Path::new("a")),
+            Some(Utf8PathBuf::new())
+        );
+        assert_eq!(
+            rust_toolchain_dir(&tracked, Utf8Path::new("b/c")),
+            Some(Utf8PathBuf::from("b"))
+        );
+        assert_eq!(
+            rust_toolchain_dir(&BTreeSet::new(), Utf8Path::new(".")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_toolchain_installs_through_the_same_route_as_cargo() {
+        let p = Provisioner::new(Provision::Mise, map(), BTreeSet::new(), false);
+        assert_eq!(
+            p.rust_toolchain_install(),
+            (
+                "rustup".to_owned(),
+                vec![
+                    "toolchain".to_owned(),
+                    "install".to_owned(),
+                    "--no-self-update".to_owned()
+                ]
+            )
+        );
+        let pins = BTreeSet::from(["rust".to_owned()]);
+        let p = Provisioner::new(Provision::Mise, map(), pins, true);
+        let (program, args) = p.rust_toolchain_install();
+        assert_eq!(program, "mise");
+        assert_eq!(args[..3], ["exec", "--", "rustup"]);
+    }
+
+    #[test]
+    fn provisioning_failures_are_told_from_findings() {
+        for line in [
+            "error: component download failed for clippy-x86_64-unknown-linux-gnu: could not \
+             rename 'downloaded' file from 'a.partial' to 'a': No such file or directory",
+            "error: detected conflict: 'lib/rustlib/x86_64-unknown-linux-gnu/bin/llc'",
+            "mise ERROR Failed to install aqua:EmbarkStudios/cargo-deny@0.22.3",
+        ] {
+            let stderr = format!("info: syncing channel updates\n{line}\n");
+            assert_eq!(
+                provisioning_failure(stderr.as_bytes()).as_deref(),
+                Some(line)
+            );
+        }
+        assert_eq!(
+            provisioning_failure(b"error[E0308]: mismatched types\nerror: could not compile `a`\n"),
+            None
         );
     }
 
