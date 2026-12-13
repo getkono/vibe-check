@@ -12,7 +12,7 @@
 //! A repository picks each check from an enumerated set of options (`test =
 //! "nextest"`), never by writing a command line, and never by naming a tool
 //! version: versions come from the tool map compiled into vibe-check, and a
-//! repository's own `mise.toml` pin wins over it.
+//! pin in the repository's own mise configuration wins over it.
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use jiff::civil::Date;
