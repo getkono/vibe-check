@@ -1,2 +1,2 @@
--:- [banned] crate 'winapi = 0.3.9' is explicitly banned
--:- [unlicensed] demo = 0.1.0 is unlicensed
+-:- [banned] winapi: crate 'winapi' is explicitly banned
+-:- [unlicensed] demo: demo is unlicensed

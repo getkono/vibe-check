@@ -158,10 +158,14 @@ pub(crate) fn failed_tests(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Fin
 /// cargo-deny's `--format json` diagnostics of severity `error`.
 ///
 /// The rule is the advisory id where there is one, and cargo-deny's
-/// diagnostic code (`banned`, `rejected`, `unlicensed`, …) otherwise. An
-/// advisory's message gains the crate it affects, since its title alone does
-/// not always name it; the version is left out, so the same advisory on a
-/// bumped but still affected version is still the same finding.
+/// diagnostic code (`banned`, `rejected`, `unlicensed`, …) otherwise. Every
+/// message gains the crate it is about, from `graphs/0/Krate/name`: an
+/// advisory's title does not always name it, and some messages never do —
+/// `rejected` is `failed to satisfy license requirements` for every crate, so
+/// without the name N rejected crates would be one finding and a newly
+/// rejected one would match a pre-existing one. Versions are left out, and
+/// the `name = 1.2.3` cargo-deny writes into its own messages is cut to
+/// `name`, so a bump that is still affected is still the same finding.
 pub(crate) fn deny(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Finding> {
     let mut sink = Sink::dedup();
     for value in json_lines(stderr).chain(json_lines(stdout)) {
@@ -181,20 +185,44 @@ pub(crate) fn deny(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Finding> {
         let rule = advisory
             .or_else(|| fields.get("code").and_then(Value::as_str))
             .map(str::to_owned);
-        let message = match (
-            advisory,
-            fields
-                .pointer("/graphs/0/Krate/name")
-                .and_then(Value::as_str),
-        ) {
-            (Some(_), Some(krate)) => format!("{krate}: {message}"),
-            _ => message.to_owned(),
+        let message = without_versions(message);
+        let message = match fields
+            .pointer("/graphs/0/Krate/name")
+            .and_then(Value::as_str)
+        {
+            Some(krate) => format!("{krate}: {message}"),
+            None => message,
         };
         if !sink.push(ctx.finding(None, None, rule, message)) {
             break;
         }
     }
     sink.into_findings()
+}
+
+/// `message` with every ` = VERSION` cargo-deny writes after a crate name
+/// removed: `crate 'winapi = 0.3.9' is explicitly banned` becomes
+/// `crate 'winapi' is explicitly banned`. A version starts with a digit and
+/// runs over the characters semver allows.
+fn without_versions(message: &str) -> String {
+    const SEPARATOR: &str = " = ";
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(at) = rest.find(SEPARATOR) {
+        let after = &rest[at + SEPARATOR.len()..];
+        let len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')))
+            .unwrap_or(after.len());
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(&rest[..at]);
+            rest = &after[len..];
+        } else {
+            out.push_str(&rest[..at + SEPARATOR.len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -266,6 +294,62 @@ mod tests {
             ),
             b"error: m\n"
         );
+    }
+
+    fn deny_line(code: &str, krate: &str, version: &str, message: &str) -> String {
+        format!(
+            r#"{{"type":"diagnostic","fields":{{"severity":"error","code":"{code}","message":"{message}","graphs":[{{"Krate":{{"name":"{krate}","version":"{version}"}}}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn each_rejected_crate_is_its_own_finding() {
+        let rejected = "failed to satisfy license requirements";
+        let one = deny(&ctx(), "", &deny_line("rejected", "a", "1.0.0", rejected));
+        let two = deny(
+            &ctx(),
+            "",
+            &format!(
+                "{}\n{}\n",
+                deny_line("rejected", "a", "1.0.0", rejected),
+                deny_line("rejected", "b", "2.0.0", rejected)
+            ),
+        );
+        assert_eq!(two.len(), 2);
+        assert_eq!(one[0].message, "a: failed to satisfy license requirements");
+        assert_ne!(two[0].fingerprint, two[1].fingerprint);
+    }
+
+    #[test]
+    fn a_version_bump_keeps_a_deny_finding() {
+        let at = |version: &str| {
+            deny(
+                &ctx(),
+                "",
+                &deny_line(
+                    "banned",
+                    "winapi",
+                    version,
+                    &format!("crate 'winapi = {version}' is explicitly banned"),
+                ),
+            )
+        };
+        let (old, new) = (at("0.3.9"), at("0.3.10-rc.1+build"));
+        assert_eq!(
+            old[0].message,
+            "winapi: crate 'winapi' is explicitly banned"
+        );
+        assert_eq!(old[0].fingerprint, new[0].fingerprint);
+    }
+
+    #[test]
+    fn only_a_version_after_the_separator_is_cut() {
+        assert_eq!(
+            without_versions("demo = 0.1.0 is unlicensed"),
+            "demo is unlicensed"
+        );
+        assert_eq!(without_versions("a = b, c = 1"), "a = b, c");
+        assert_eq!(without_versions("trailing = "), "trailing = ");
     }
 
     #[test]
