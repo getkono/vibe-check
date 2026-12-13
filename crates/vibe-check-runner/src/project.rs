@@ -19,8 +19,10 @@
 //! are followed when named by a relative path within the repository. Where
 //! the inputs cannot be known that way (a base that is a package, lies
 //! outside the repository or in `node_modules`, cannot be read, or forms a
-//! cycle), a file with `references` is an error naming it, for the same
-//! reason. `references` itself is never inherited.
+//! cycle, or bases more than 16 deep or 64 `extends` entries in all), a file
+//! with `references` is an error naming it, for the same reason. Each base is
+//! read once however many routes reach it. `references` itself is never
+//! inherited.
 //!
 //! tsconfig files are JSON with comments and trailing commas, which tsc
 //! accepts; both are removed before parsing. The file is the pull request's
@@ -101,14 +103,16 @@ fn is_solution(tree: &Utf8Path, path: &Utf8Path) -> Result<bool, String> {
     if !has_references {
         return Ok(false);
     }
-    let input = |key: &str| {
-        inherited(tree, path, &object, key, &mut Vec::new()).map_err(|e| {
-            format!(
-                "cannot tell which files `{path}` gives tsc, so its `references` could go \
+    let mut walk = Walk::new(tree);
+    let mut input = |key: &str| {
+        walk.inherited(path, &object, key, &mut Vec::new())
+            .map_err(|e| {
+                format!(
+                    "cannot tell which files `{path}` gives tsc, so its `references` could go \
                  unchecked: {e}; give it its own `files` and `include`, or extend a \
                  tsconfig by a relative path within the repository"
-            )
-        })
+                )
+            })
     };
     let files = input("files")?;
     let include = input("include")?;
@@ -125,54 +129,102 @@ fn is_solution(tree: &Utf8Path, path: &Utf8Path) -> Result<bool, String> {
 /// How many `extends` hops are followed before the inputs count as unknown.
 const EXTENDS_DEPTH: usize = 16;
 
-/// The value of `key` (`files` or `include`) that the tsconfig `object` at
-/// `path` ends up with: its own, or else the one it inherits through
-/// `extends`, where a later base in an array overrides an earlier one, as in
-/// tsc. `chain` holds the bases being followed, to catch a cycle. An error
-/// means the value cannot be known: a base that is a package, lies outside
-/// the repository, or cannot be read.
-fn inherited(
-    tree: &Utf8Path,
-    path: &Utf8Path,
-    object: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    chain: &mut Vec<Utf8PathBuf>,
-) -> Result<Option<serde_json::Value>, String> {
-    if let Some(value) = object.get(key) {
-        return Ok(Some(value.clone()));
-    }
-    let bases: Vec<&str> = match object.get("extends") {
-        None => return Ok(None),
-        Some(serde_json::Value::String(base)) => vec![base.as_str()],
-        Some(serde_json::Value::Array(bases)) => bases
-            .iter()
-            .map(|b| {
-                b.as_str()
-                    .ok_or_else(|| format!("`{path}` has an `extends` entry that is not a string"))
-            })
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err(format!("`{path}` has an `extends` that is not a string")),
-    };
-    for spec in bases.into_iter().rev() {
-        let base = resolve_extends(tree, path, spec)?;
-        if chain.contains(&base) {
-            return Err(format!("`{path}` extends `{base}`, which extends it back"));
-        }
-        if chain.len() >= EXTENDS_DEPTH {
-            return Err(format!(
-                "`{path}` is more than {EXTENDS_DEPTH} `extends` deep"
-            ));
-        }
-        let base_object =
-            read_object(&tree.join(&base)).map_err(|e| format!("cannot read `{base}`: {e}"))?;
-        chain.push(base.clone());
-        let value = inherited(tree, &base, &base_object, key, chain);
-        chain.pop();
-        if let Some(value) = value? {
-            return Ok(Some(value));
+/// How many `extends` entries one [`find`] follows, across `files` and
+/// `include` together, before the inputs count as unknown. Depth alone does
+/// not bound the work: 16 levels of arrays listing k bases each are k^16
+/// entries.
+const EXTENDS_FOLLOWED: usize = 64;
+
+/// One walk of a tsconfig's `extends` graph: the bases read so far, by
+/// canonical path, so a base reached by two routes or for both `files` and
+/// `include` is read once, and how many `extends` entries have been followed.
+struct Walk<'a> {
+    tree: &'a Utf8Path,
+    read: std::collections::BTreeMap<Utf8PathBuf, serde_json::Map<String, serde_json::Value>>,
+    followed: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn new(tree: &'a Utf8Path) -> Self {
+        Self {
+            tree,
+            read: std::collections::BTreeMap::new(),
+            followed: 0,
         }
     }
-    Ok(None)
+
+    /// The value of `key` (`files` or `include`) that the tsconfig `object`
+    /// at `path` ends up with: its own, or else the one it inherits through
+    /// `extends`, where a later base in an array overrides an earlier one, as
+    /// in tsc. `chain` holds the bases being followed, to catch a cycle. An
+    /// error means the value cannot be known: a base that is a package, lies
+    /// outside the repository, or cannot be read, or a graph too deep or too
+    /// large to follow.
+    fn inherited(
+        &mut self,
+        path: &Utf8Path,
+        object: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        chain: &mut Vec<Utf8PathBuf>,
+    ) -> Result<Option<serde_json::Value>, String> {
+        if let Some(value) = object.get(key) {
+            return Ok(Some(value.clone()));
+        }
+        let bases: Vec<&str> = match object.get("extends") {
+            None => return Ok(None),
+            Some(serde_json::Value::String(base)) => vec![base.as_str()],
+            Some(serde_json::Value::Array(bases)) => bases
+                .iter()
+                .map(|b| {
+                    b.as_str().ok_or_else(|| {
+                        format!("`{path}` has an `extends` entry that is not a string")
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(format!("`{path}` has an `extends` that is not a string")),
+        };
+        for spec in bases.into_iter().rev() {
+            self.followed += 1;
+            if self.followed > EXTENDS_FOLLOWED {
+                return Err(format!(
+                    "`{path}` leads to more than {EXTENDS_FOLLOWED} `extends` entries"
+                ));
+            }
+            let base = resolve_extends(self.tree, path, spec)?;
+            if chain.contains(&base) {
+                return Err(format!("`{path}` extends `{base}`, which extends it back"));
+            }
+            if chain.len() >= EXTENDS_DEPTH {
+                return Err(format!(
+                    "`{path}` is more than {EXTENDS_DEPTH} `extends` deep"
+                ));
+            }
+            let base_object = self.read(&base)?;
+            chain.push(base.clone());
+            let value = self.inherited(&base, &base_object, key, chain);
+            chain.pop();
+            if let Some(value) = value? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The tsconfig object at `base` (relative to the tree), read once per
+    /// canonical path.
+    fn read(
+        &mut self,
+        base: &Utf8Path,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        let full = self.tree.join(base);
+        let canonical = full.canonicalize_utf8().unwrap_or(full);
+        if let Some(object) = self.read.get(&canonical) {
+            return Ok(object.clone());
+        }
+        let object = read_object(&canonical).map_err(|e| format!("cannot read `{base}`: {e}"))?;
+        self.read.insert(canonical, object.clone());
+        Ok(object)
+    }
 }
 
 /// The tsconfig, relative to `tree`, that `spec` in the `extends` of the one
@@ -542,6 +594,53 @@ mod tests {
         );
         unknown(&format!(r#"{{"extends": 1, {refs}}}"#), "not a string");
 
+        // A symlink inside the repository that leads out of it.
+        #[cfg(unix)]
+        {
+            let (_outside_dir, outside) = self::tree();
+            std::fs::write(outside.join("base.json"), r#"{"files": []}"#).unwrap();
+            std::os::unix::fs::symlink(outside.join("base.json"), tree.join("link.json")).unwrap();
+            unknown(
+                &format!(r#"{{"extends": "./link.json", {refs}}}"#),
+                "outside the repository",
+            );
+        }
+
+        // A chain of 16 bases is followed; a 17th is one too deep.
+        for n in 1..=17 {
+            write(
+                &format!("deep/{n}.json"),
+                &format!(r#"{{"extends": "./{}.json"}}"#, n + 1),
+            );
+        }
+        write("deep/17.json", r#"{"files": []}"#);
+        write("deep/16.json", r#"{"files": []}"#);
+        assert_eq!(
+            solution(&format!(r#"{{"extends": "./deep/1.json", {refs}}}"#)),
+            Ok(true)
+        );
+        write("deep/16.json", r#"{"extends": "./17.json"}"#);
+        unknown(
+            &format!(r#"{{"extends": "./deep/1.json", {refs}}}"#),
+            "more than 16 `extends` deep",
+        );
+
+        // Arrays that fan out are capped by the entries followed in all, not
+        // by depth: 8 levels listing a base three times are 3^8 entries,
+        // all within the depth limit.
+        for n in 1..=8 {
+            let next = format!("./{}.json", n + 1);
+            write(
+                &format!("fan/{n}.json"),
+                &format!(r#"{{"extends": ["{next}", "{next}", "{next}"]}}"#),
+            );
+        }
+        write("fan/9.json", r#"{"compilerOptions": {}}"#);
+        unknown(
+            &format!(r#"{{"extends": "./fan/1.json", {refs}}}"#),
+            "more than 64 `extends` entries",
+        );
+
         // Bases are not read when the answer does not depend on them: no
         // `references`, or both input lists of the file's own.
         assert_eq!(
@@ -554,6 +653,34 @@ mod tests {
             )),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn a_base_reached_by_two_routes_is_read_once() {
+        let (_dir, tree) = tree();
+        for (name, text) in [
+            ("b.json", r#"{"extends": "./d.json"}"#),
+            ("c.json", r#"{"extends": "./d"}"#),
+            ("d.json", r#"{"compilerOptions": {}}"#),
+        ] {
+            std::fs::write(tree.join(name), text).unwrap();
+        }
+        let top = read_object(&{
+            std::fs::write(
+                tree.join("tsconfig.json"),
+                r#"{"extends": ["./b.json", "./c.json"]}"#,
+            )
+            .unwrap();
+            tree.join("tsconfig.json")
+        })
+        .unwrap();
+        let mut walk = Walk::new(&tree);
+        for key in ["files", "include"] {
+            let value = walk.inherited(Utf8Path::new("tsconfig.json"), &top, key, &mut Vec::new());
+            assert_eq!(value, Ok(None));
+        }
+        assert_eq!(walk.read.len(), 3);
+        assert_eq!(walk.followed, 8);
     }
 
     #[test]
