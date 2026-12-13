@@ -4,15 +4,18 @@
 //! A detected but unconfigured ecosystem is an error, not a silent omission:
 //! a repository that gains a `package.json` and no `[js]` section would
 //! otherwise have its JavaScript go unchecked without anyone deciding that.
+//! For the same reason a marker outside every configured `[[<eco>.scope]]` is
+//! an error: a monorepo that scopes `svc-a` and gains `svc-b/go.mod` would
+//! otherwise have `svc-b` go unchecked while the `[go]` section looks complete.
 
 use std::collections::BTreeSet;
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde::Serialize;
 
 use crate::catalogue::{self, CheckDef};
 use crate::config::Config;
-use crate::ecosystem::{Detected, Ecosystem};
+use crate::ecosystem::{Detected, Ecosystem, marker_path};
 
 /// What planning reads.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +60,25 @@ pub enum PlanError {
         /// The marker file that revealed it.
         evidence: Utf8PathBuf,
     },
+    /// An ecosystem is configured, but a directory holding its marker lies
+    /// outside every `[[<ecosystem>.scope]]`, so no check would read it.
+    #[error(
+        "found `{evidence}` outside every [[{ecosystem}.scope]] in {file} (scopes: {scopes}). \
+         Add a [[{ecosystem}.scope]] with path = \"{dir}\", {ignore_paths}\
+         or add \"{ecosystem}\" to `ignore`",
+        file = crate::config::FILE_NAME,
+        ignore_paths = ignore_paths_fix(dir)
+    )]
+    OutsideScope {
+        /// The ecosystem.
+        ecosystem: Ecosystem,
+        /// The marker file that lies outside.
+        evidence: Utf8PathBuf,
+        /// The directory holding it.
+        dir: Utf8PathBuf,
+        /// The configured scope paths, comma-separated.
+        scopes: String,
+    },
     /// A `--check`, `--skip`, waiver or baseline key names nothing.
     #[error(
         "{origin} names `{target}`, which is not a check this configuration can run; \
@@ -68,6 +90,18 @@ pub enum PlanError {
         /// The name.
         target: String,
     },
+}
+
+/// The `ignore-paths` fix for a marker directory outside every scope, or
+/// nothing for the root: `detect` prefix-matches `ignore-paths` entries by
+/// whole components, and `.` is a prefix of no repository-relative path, so
+/// suggesting it there would name a fix that changes nothing.
+fn ignore_paths_fix(dir: &Utf8Path) -> String {
+    if dir.components().all(|c| matches!(c, Utf8Component::CurDir)) {
+        String::new()
+    } else {
+        format!("list `{dir}` in `ignore-paths`, ")
+    }
 }
 
 /// Whether `target` names something: an ecosystem, a catalogue id, or an
@@ -107,20 +141,42 @@ pub fn check_target(
 /// Make the plan.
 ///
 /// # Errors
-/// [`PlanError`] for an unconfigured ecosystem or a name that matches nothing.
+/// [`PlanError`] for an unconfigured ecosystem, a detected directory outside
+/// every configured scope, or a name that matches nothing.
 pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
     let config = request.config;
     for ecosystem in Ecosystem::LANGUAGES {
-        if request.detected.contains(ecosystem)
-            && !config.configures(ecosystem)
-            && !config.ignore.contains(&ecosystem)
-        {
+        if !request.detected.contains(ecosystem) || config.ignore.contains(&ecosystem) {
+            continue;
+        }
+        if !config.configures(ecosystem) {
             return Err(PlanError::Unconfigured {
                 ecosystem,
                 evidence: request
                     .detected
                     .evidence(ecosystem)
                     .unwrap_or_else(|| Utf8PathBuf::from(ecosystem.as_str())),
+            });
+        }
+        // A section is not enough: a marker added outside every scope (a new
+        // `svc-b/go.mod` beside a scoped `svc-a`) would otherwise go unchecked.
+        let outside = request.detected.roots.get(&ecosystem).and_then(|dirs| {
+            dirs.iter()
+                .find(|dir| !config.covers(ecosystem, dir.as_path()))
+        });
+        if let Some(dir) = outside {
+            let scopes = config
+                .scopes(ecosystem)
+                .unwrap_or_default()
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(PlanError::OutsideScope {
+                ecosystem,
+                evidence: marker_path(ecosystem, dir).unwrap_or_else(|| dir.clone()),
+                dir: dir.clone(),
+                scopes,
             });
         }
     }
@@ -208,6 +264,92 @@ mod tests {
         assert!(message.contains("web/package.json"), "{message}");
         assert!(message.contains("vibe-check init"), "{message}");
         assert!(message.contains("[js]"), "{message}");
+    }
+
+    #[test]
+    fn a_marker_outside_every_scope_is_an_error_naming_the_fix() {
+        let config = Config::parse("version = 1\n[go]\n[[go.scope]]\npath = \"svc-a\"\n").unwrap();
+        let err = plan(PlanRequest {
+            config: &config,
+            detected: &detected(&["svc-a/go.mod", "svc-b/go.mod"]),
+            changed: None,
+            select: &[],
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PlanError::OutsideScope {
+                ecosystem: Ecosystem::Go,
+                evidence: Utf8PathBuf::from("svc-b/go.mod"),
+                dir: Utf8PathBuf::from("svc-b"),
+                scopes: "svc-a".to_owned(),
+            }
+        );
+        let message = err.to_string();
+        assert!(message.contains("svc-b/go.mod"), "{message}");
+        assert!(message.contains("[[go.scope]]"), "{message}");
+        assert!(message.contains("ignore-paths"), "{message}");
+
+        let root = plan(PlanRequest {
+            config: &config,
+            detected: &detected(&["go.mod", "svc-a/go.mod"]),
+            changed: None,
+            select: &[],
+        });
+        assert!(
+            matches!(&root, Err(PlanError::OutsideScope { dir, .. }) if dir == "."),
+            "a root marker is outside a scope list that does not name the root"
+        );
+        let message = root.unwrap_err().to_string();
+        assert!(
+            !message.contains("ignore-paths"),
+            "`ignore-paths` cannot exclude the root, so it is not offered: {message}"
+        );
+        assert!(message.contains("path = \".\""), "{message}");
+    }
+
+    #[test]
+    fn markers_inside_a_scope_or_an_unscoped_section_plan() {
+        let scoped = Config::parse(
+            "version = 1\n[go]\n[[go.scope]]\npath = \"svc-a\"\n[[go.scope]]\npath = \"svc-b\"\n",
+        )
+        .unwrap();
+        let planned = plan(PlanRequest {
+            config: &scoped,
+            detected: &detected(&["svc-a/go.mod", "svc-b/go.mod", "svc-a/tools/go.mod"]),
+            changed: None,
+            select: &["go".to_owned()],
+        })
+        .unwrap();
+        assert!(ids(&planned).contains(&"go.test@svc-b".to_owned()));
+
+        let unscoped = Config::parse("version = 1\n[rust]\n").unwrap();
+        assert!(
+            plan(PlanRequest {
+                config: &unscoped,
+                detected: &detected(&["Cargo.toml", "crates/a/Cargo.toml"]),
+                changed: None,
+                select: &[],
+            })
+            .is_ok(),
+            "a section with no scope covers the whole tree"
+        );
+    }
+
+    #[test]
+    fn an_ignored_ecosystem_outside_its_scopes_is_not_an_error() {
+        let config =
+            Config::parse("version = 1\nignore = [\"go\"]\n[go]\n[[go.scope]]\npath = \"svc-a\"\n")
+                .unwrap();
+        assert!(
+            plan(PlanRequest {
+                config: &config,
+                detected: &detected(&["svc-b/go.mod"]),
+                changed: None,
+                select: &[],
+            })
+            .is_ok()
+        );
     }
 
     #[test]

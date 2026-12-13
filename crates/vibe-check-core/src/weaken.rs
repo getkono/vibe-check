@@ -84,8 +84,11 @@ pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
         }
     }
 
-    let base_baseline = |key: &str| {
-        base.baseline.get(key).copied().unwrap_or_else(|| {
+    // Compare effective values over every key either side overrides, so a
+    // merge-base `false` the head simply deletes is caught when the check's
+    // default is on.
+    let effective = |config: &Config, key: &str| {
+        config.baseline.get(key).copied().unwrap_or_else(|| {
             base_defs
                 .iter()
                 .chain(&head_defs)
@@ -93,8 +96,9 @@ pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
                 .is_some_and(|d| d.baseline_default)
         })
     };
-    for (key, on) in &head.baseline {
-        if *on && !base_baseline(key) {
+    let keys: BTreeSet<&String> = base.baseline.keys().chain(head.baseline.keys()).collect();
+    for key in keys {
+        if effective(head, key) && !effective(base, key) {
             out.push(weakening(
                 "baseline-enabled",
                 format!("`{key}` now tolerates findings already on the merge base"),
@@ -171,6 +175,24 @@ mod tests {
                 "version = 1\nignore = [\"go\"]\nignore-paths = [\"x\"]\n[baseline]\n\"repo.typos\" = true\n\"repo.dependable\" = true\n"
             ),
             ["baseline-enabled", "ecosystem-ignored", "path-ignored"]
+        );
+    }
+
+    #[test]
+    fn dropping_a_baseline_opt_out_is_surfaced() {
+        let opted_out = "version = 1\n[baseline]\n\"repo.dependable\" = false\n";
+        assert_eq!(kinds(opted_out, "version = 1\n"), ["baseline-enabled"]);
+        assert!(
+            kinds("version = 1\n", opted_out).is_empty(),
+            "opting out narrows the baseline"
+        );
+        assert!(
+            kinds(
+                "version = 1\n[baseline]\n\"repo.typos\" = false\n",
+                "version = 1\n"
+            )
+            .is_empty(),
+            "dropping an override that matches the default changes nothing"
         );
     }
 
