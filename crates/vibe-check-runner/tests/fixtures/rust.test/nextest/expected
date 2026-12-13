@@ -1,1 +1,5 @@
 -:- [fail] `demo tests::fails` failed
+    thread 'tests::fails' (2550563) panicked at src/lib.rs:18:18:
+    assertion `left == right` failed
+      left: 3
+     right: 4
