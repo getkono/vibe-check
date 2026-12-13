@@ -6,22 +6,30 @@
 //! 2. Needs a merge base and has none → error in CI, skipped locally.
 //! 3. A prerequisite did not pass → error.
 //! 4. A Rust check whose toolchain could not be provisioned → error.
-//! 5. A tool is unavailable → error, with how to install it and the failing
+//! 5. A tool that reads its project from a file that is in neither the
+//!    scope nor a directory above it (tsc with no `tsconfig.json`, which
+//!    prints its help and exits 1) → error naming the file; nothing runs.
+//!    Checked again in the merge-base checkout before a baseline run.
+//! 6. A tool is unavailable → error, with how to install it and the failing
 //!    command's own error lines. Each tool is probed through mise scoped to
 //!    that tool alone ([`Provisioner`]), so a pin no check needs cannot fail
 //!    a check, and a tool that could not be provisioned is never a pass or a
 //!    failure.
-//! 6. Inputs unchanged since a cached pass → cached.
-//! 7. Run `--fix` steps if asked, then the check's steps. A step that failed
+//! 7. Inputs unchanged since a cached pass → cached.
+//! 8. Run `--fix` steps if asked, then the check's steps. A step that failed
 //!    because a tool could not be provisioned is an error, not a failure, and
 //!    so is a step whose tool says it ignored part of its configuration
 //!    (rustfmt skipping nightly-only options), whatever its exit status.
-//! 8. A failure with baseline on → re-run on the merge base, over only the
+//!    That includes a repository's own command (a freshness command) whose
+//!    program is not installed, or is a mise shim that could not start it:
+//!    a freshness failure means the command ran and the tree differs, or
+//!    the command itself failed.
+//! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
 //!    unless either output was truncated or the base did not fail at the same
 //!    step with the same exit code, which keeps it blocking.
-//! 9. A blocking result with a live waiver → waived.
+//! 10. A blocking result with a live waiver → waived.
 //!
 //! Before any check starts, the Rust toolchain each planned Rust check's
 //! toolchain file names (or rustup's nightly, for `[rust] fmt = "nightly"`)
@@ -187,6 +195,41 @@ fn incomparable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
     None
 }
 
+/// Why `def` cannot run in `tree` (the worktree root, or the merge-base
+/// checkout), if a file its tool reads its project from
+/// ([`CheckDef::project_files`]) is in neither its scope nor any directory
+/// above it within `tree`. Looked for on disk, as the tool looks for it.
+fn missing_project_file(def: &CheckDef, tree: &Utf8Path) -> Option<String> {
+    if def.project_files.is_empty() {
+        return None;
+    }
+    let scope = if def.scope == "." {
+        Utf8Path::new("")
+    } else {
+        def.scope.as_path()
+    };
+    let found = scope.ancestors().any(|dir| {
+        def.project_files
+            .iter()
+            .any(|name| tree.join(dir).join(name).is_file())
+    });
+    if found {
+        return None;
+    }
+    let names = def
+        .project_files
+        .iter()
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let program = def.steps.first().map_or_else(String::new, Step::display);
+    Some(format!(
+        "no {names} in `{}` or a directory above it in the repository, so `{program}` \
+         has no project to check; add one, or turn the check off in vibe-check.toml",
+        def.scope
+    ))
+}
+
 impl Engine {
     fn head_sha(&self) -> Option<&str> {
         self.prepared.head.as_ref().map(|h| h.sha.as_str())
@@ -323,6 +366,9 @@ impl Engine {
         tree: &Utf8Path,
         files: &[Utf8PathBuf],
     ) -> StepsOutcome {
+        if let Some(why) = missing_project_file(def, tree) {
+            return StepsOutcome::error(why, String::new());
+        }
         let base = self.prepared.merge_base.as_deref();
         let mut last: Option<ProcessOutput> = None;
         for (index, step) in steps.iter().enumerate() {
@@ -594,6 +640,11 @@ impl Engine {
             && let Some(e) = self.toolchain_errors.get(&def.instance_id())
         {
             return make(Outcome::Error, e.clone());
+        }
+        // Before the cache: a project file need not be tracked, so removing
+        // one can leave the cache key unchanged.
+        if let Some(why) = missing_project_file(def, &self.prepared.root) {
+            return make(Outcome::Error, why);
         }
 
         let steps_tools: Vec<&str> = if self.options.fix {
@@ -1005,6 +1056,44 @@ mod tests {
         passed.outcome = Outcome::Pass;
         passed.failed_at = None;
         assert!(incomparable(&failed(0, 1, false), &passed).is_some());
+    }
+
+    #[test]
+    fn a_project_file_is_found_in_the_scope_or_above_it_and_named_when_missing() {
+        let config = Config::parse(
+            "version = 1\n[js]\n[[js.scope]]\npath = \"packages/a\"\n\
+             [[js.scope]]\npath = \"packages/b\"\n",
+        )
+        .unwrap();
+        let defs = vibe_check_core::catalogue::build(&config);
+        let typecheck = |scope: &str| {
+            defs.iter()
+                .find(|d| d.check == "js.typecheck" && d.scope == scope)
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let tree = Utf8Path::from_path(dir.path()).unwrap();
+        std::fs::create_dir_all(tree.join("packages/a")).unwrap();
+        std::fs::create_dir_all(tree.join("packages/b")).unwrap();
+
+        let why = missing_project_file(typecheck("packages/a"), tree).unwrap();
+        assert!(why.contains("no `tsconfig.json` in `packages/a`"), "{why}");
+
+        std::fs::write(tree.join("packages/a/tsconfig.json"), "{}").unwrap();
+        assert_eq!(missing_project_file(typecheck("packages/a"), tree), None);
+        assert!(missing_project_file(typecheck("packages/b"), tree).is_some());
+
+        // tsc walks up from where it runs, so a root tsconfig.json serves
+        // every scope below it.
+        std::fs::write(tree.join("tsconfig.json"), "{}").unwrap();
+        assert_eq!(missing_project_file(typecheck("packages/b"), tree), None);
+
+        // A check that reads no project file never asks.
+        let install = defs.iter().find(|d| d.check == "js.install").unwrap();
+        assert_eq!(
+            missing_project_file(install, Utf8Path::new("/nonexistent")),
+            None
+        );
     }
 
     #[test]

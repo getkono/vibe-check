@@ -203,6 +203,48 @@ fn no_fixture_names_a_check_that_does_not_exist() {
     }
 }
 
+/// What `tsc --noEmit` prints with no `tsconfig.json` in reach, cut short:
+/// its help, on stdout, with exit 1.
+const TSC_HELP: &str = "Version 5.9.3
+tsc: The TypeScript Compiler - Version 5.9.3
+
+COMMON COMMANDS
+
+  tsc
+  Compiles the current project (tsconfig.json in the working directory.)
+
+  tsc app.ts util.ts
+  Ignoring tsconfig.json, compiles the specified files with default compiler options.
+
+COMMAND LINE FLAGS
+
+--help, -h
+Print this message.
+
+--project, -p
+Compile the project given the path to its configuration file, or to a folder with a 'tsconfig.json'.
+";
+
+#[test]
+fn tsc_help_text_is_never_a_finding() {
+    // The engine never runs tsc without a project; should tsc print its
+    // help anyway, none of it may be read as a type error.
+    let found = parse::findings(
+        OutputFormat::Tsc,
+        "js.typecheck",
+        Utf8Path::new(ROOT),
+        Utf8Path::new("."),
+        TSC_HELP.as_bytes(),
+        b"",
+    );
+    assert!(found.is_empty(), "{}", render(&found));
+    let js_typecheck = catalogue::every_variant()
+        .into_iter()
+        .find(|d| d.check == "js.typecheck")
+        .unwrap();
+    assert_eq!(js_typecheck.project_files, ["tsconfig.json"]);
+}
+
 #[test]
 fn a_finding_that_moves_keeps_its_fingerprint() {
     // The same clippy finding, reported two lines further down.

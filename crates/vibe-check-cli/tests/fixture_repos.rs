@@ -119,6 +119,19 @@ fn outcome_of(output: &Output, id: &str) -> String {
         .to_owned()
 }
 
+/// The JSON report's result for `id`.
+fn result_of(output: &Output, id: &str) -> serde_json::Value {
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}{}", stdout(output), stderr(output)));
+    report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} in {report}"))
+        .clone()
+}
+
 #[test]
 fn a_clean_tree_passes_and_a_finding_blocks() {
     let mut f = Fixture::new(TYPOS_ONLY);
@@ -558,6 +571,127 @@ fn a_stale_generated_file_blocks_and_no_other_check_reads_the_rewrite() {
     // Regeneration writes `teh` into `generated.txt`. Freshness runs alone
     // after every other check, so typos saw the committed file, not that.
     assert_eq!(outcome_of(&out, "repo.typos"), "pass");
+}
+
+/// A freshness check whose command runs `bun`, as the Sunrise trial's did.
+fn bun_freshness_fixture() -> Fixture {
+    let config = format!(
+        "{TYPOS_ONLY}[[repo.freshness]]\nname = \"i18n\"\ncommand = [\"bun\", \"run\", \"build.ts\"]\n"
+    );
+    Fixture::new(&config)
+}
+
+#[test]
+fn a_freshness_command_whose_program_is_not_installed_errors() {
+    let f = bun_freshness_fixture();
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.freshness.i18n");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("`bun` was not found"), "{summary}");
+}
+
+#[test]
+fn a_freshness_command_whose_toolchain_a_shim_cannot_start_errors_with_the_cause() {
+    let f = bun_freshness_fixture();
+    // What a mise shim prints when the tool it stands for is not installed.
+    f.stubs.add(
+        "bun",
+        "echo 'mise ERROR \"bun\" couldn'\"'\"'t exec process: No such file or directory (os error 2)' >&2\n\
+         echo 'mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information' >&2\n\
+         exit 1",
+    );
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.freshness.i18n");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("failed to provision"), "{summary}");
+    assert!(summary.contains("couldn't exec process"), "{summary}");
+    assert!(!summary.contains("--verbose"), "{summary}");
+}
+
+/// `js.typecheck` alone, under bun, whose stub records that tsc ran and
+/// prints tsc's answer to a run with no project: its help, and exit 1.
+/// `extra` is appended to the config.
+fn typecheck_fixture(extra: &str) -> Fixture {
+    let config = format!("{TYPOS_ONLY}[js]\ncheck = \"none\"\ntest = \"none\"\n{extra}");
+    let mut f = Fixture::new(&config);
+    f.repo.write("package.json", "{\"name\": \"a\"}\n");
+    f.repo.write("src/a.ts", "export const a: number = 1;\n");
+    f.repo.commit("feat: a package");
+    let ran = f.stubs.dir().join("tsc-ran");
+    f.stubs.add(
+        "bun",
+        &format!(
+            "case \"$1\" in\n\
+             --version) echo 1.0.0 ;;\n\
+             install) exit 0 ;;\n\
+             x) touch '{ran}'\n\
+             if [ -f tsconfig.json ]; then\n\
+             echo \"src/a.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\"\n\
+             exit 2\n\
+             fi\n\
+             echo 'Version 5.9.3'\n\
+             echo 'tsc: The TypeScript Compiler - Version 5.9.3'\n\
+             echo 'COMMON COMMANDS'\n\
+             exit 1 ;;\n\
+             esac"
+        ),
+    );
+    f
+}
+
+#[test]
+fn typecheck_without_a_tsconfig_errors_naming_it_and_never_runs_tsc() {
+    let f = typecheck_fixture("");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "js.typecheck");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("no `tsconfig.json`"), "{summary}");
+    assert!(
+        result["findings"].as_array().is_none_or(Vec::is_empty),
+        "{result}"
+    );
+    assert!(
+        !stdout(&out).contains("TypeScript Compiler"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!f.stubs.dir().join("tsc-ran").exists(), "tsc ran");
+}
+
+#[test]
+fn typecheck_with_a_tsconfig_runs_tsc_and_reports_its_findings() {
+    let mut f = typecheck_fixture("");
+    f.repo.write("tsconfig.json", "{}\n");
+    f.repo.commit("build: tsconfig");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "js.typecheck");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    assert_eq!(result["findings"][0]["rule"], "TS2322", "{result}");
+    assert!(f.stubs.dir().join("tsc-ran").exists(), "tsc did not run");
+}
+
+#[test]
+fn a_baseline_whose_merge_base_lacks_the_tsconfig_is_unavailable_and_the_head_blocks() {
+    let mut f = typecheck_fixture("[baseline]\n\"js.typecheck\" = true\n");
+    f.repo.branch("feature");
+    f.repo.write("tsconfig.json", "{}\n");
+    f.repo.commit("build: tsconfig");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "js.typecheck");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("baseline unavailable"), "{summary}");
+    assert!(summary.contains("no `tsconfig.json`"), "{summary}");
+    assert_eq!(result["findings"][0]["rule"], "TS2322", "{result}");
+    assert_eq!(result["findings"][0]["pre_existing"], false, "{result}");
 }
 
 #[test]
