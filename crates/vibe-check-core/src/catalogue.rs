@@ -377,6 +377,10 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// everything else has finished.
 pub const WORKTREE_WRITER: &str = "worktree";
 
+/// Where `rust.coverage` writes its lcov report, relative to the scope it
+/// runs in. dist/run.sh reads the same path for the action's output.
+const COVERAGE_LCOV: &str = "target/lcov.info";
+
 /// A fully described check, ready to run.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct CheckDef {
@@ -958,22 +962,58 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             // `--no-tests=pass` matches `rust.test` too. Doctests are not
             // measured under either runner, as `cargo llvm-cov` leaves them
             // out unless asked.
-            let step = match rust.test {
+            let test = match rust.test {
                 RustTest::Nextest => Step::cargo(
                     "cargo-llvm-cov",
-                    &["llvm-cov", "nextest", "--workspace", "--no-tests=pass"],
+                    &[
+                        "llvm-cov",
+                        "nextest",
+                        "--no-report",
+                        "--workspace",
+                        "--no-tests=pass",
+                    ],
                 )
                 .with("cargo-nextest"),
-                RustTest::Cargo | RustTest::None => {
-                    Step::cargo("cargo-llvm-cov", &["llvm-cov", "--workspace"])
-                }
+                RustTest::Cargo | RustTest::None => Step::cargo(
+                    "cargo-llvm-cov",
+                    &["llvm-cov", "--no-report", "--workspace"],
+                ),
+            };
+            // The tests run with `--no-report`, and two `report` steps
+            // read the profiles they left. A failing test fails the first
+            // step, so neither report runs.
+            //
+            // The first report is the lcov file, kept for CI to upload at a
+            // path relative to the scope: `target/` exists once
+            // cargo-llvm-cov has built into `target/llvm-cov-target`, and
+            // cargo-llvm-cov does not create the report's parent directory
+            // itself. The action publishes it as its `coverage-lcov` output
+            // (dist/run.sh). It comes first so a threshold failure keeps it.
+            //
+            // The second prints the summary table and applies the
+            // threshold. Asked of the lcov step, `--fail-under-lines` would
+            // exit 1 with nothing in the log but "report saved to", so a
+            // failure would show neither the measured percentage nor the
+            // threshold; here the table's TOTAL row is the log's last line
+            // and the step's command line names the threshold.
+            //
+            // `--failure-mode all` goes on both, since each merges the
+            // profiles: a test that kills a child process while it writes
+            // its profile leaves a `.profraw` that cannot be merged, and by
+            // default that one profile fails the check after every test
+            // passed. It still fails when no profile merges.
+            let report = |args: &[&str]| {
+                Step::cargo("cargo-llvm-cov", &["llvm-cov", "report", "--workspace"])
+                    .lits(&["--failure-mode", "all"])
+                    .lits(args)
             };
             let def = b.add(
                 "rust.coverage",
                 "line coverage threshold",
                 vec![
-                    step.lits(features)
-                        .lits(&["--fail-under-lines", &percent.to_string()]),
+                    test.lits(features),
+                    report(&["--lcov", "--output-path", COVERAGE_LCOV]),
+                    report(&["--fail-under-lines", &percent.to_string()]),
                 ],
                 all_files(),
             );
@@ -2556,11 +2596,26 @@ command = ["cargo", "run", "--", "schema"]
 
     #[test]
     fn coverage_runs_the_tests_with_the_configured_test_runner() {
+        // Every form writes the lcov report, then prints the summary and
+        // applies the threshold last.
+        let reports = [
+            "cargo llvm-cov report --workspace --locked --failure-mode all --lcov \
+             --output-path target/lcov.info",
+            "cargo llvm-cov report --workspace --locked --failure-mode all \
+             --fail-under-lines 80",
+        ];
+        let lines =
+            |def: &CheckDef| -> Vec<String> { def.steps.iter().map(Step::display).collect() };
+
         let def = rust_def("rust.coverage", "coverage = 80\n");
         assert_eq!(
-            def.steps[0].display(),
-            "cargo llvm-cov nextest --workspace --no-tests=pass --locked --all-features \
-             --fail-under-lines 80"
+            lines(&def),
+            [
+                "cargo llvm-cov nextest --no-report --workspace --no-tests=pass --locked \
+                 --all-features",
+                reports[0],
+                reports[1],
+            ]
         );
         assert_eq!(def.steps[0].with, ["cargo-nextest"]);
         assert_eq!(def.tools(), ["cargo-llvm-cov", "cargo-nextest"]);
@@ -2571,8 +2626,12 @@ command = ["cargo", "run", "--", "schema"]
                 &format!("test = \"{test}\"\ncoverage = 80\nfeatures = \"default\"\n"),
             );
             assert_eq!(
-                def.steps[0].display(),
-                "cargo llvm-cov --workspace --locked --fail-under-lines 80",
+                lines(&def),
+                [
+                    "cargo llvm-cov --no-report --workspace --locked",
+                    reports[0],
+                    reports[1],
+                ],
                 "{test}"
             );
             assert_eq!(def.tools(), ["cargo-llvm-cov"], "{test}");
