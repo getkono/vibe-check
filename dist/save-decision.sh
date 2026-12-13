@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Decide whether this run saves the dependency cache, and print why (#171).
 #
-# The dependency cache is saved under a run-scoped key, `<inputs>-run<id>-<n>`,
-# and restored by the prefix `<inputs>-run` before any older fallback. So a
-# later save always wins the next restore, and a cold entry is replaceable. The
-# cost of a run-scoped key is one cache entry per save against the repository's
-# 10 GB budget, so this saves only when the entry would be new and worth having:
+# The dependency cache is saved under a run-scoped key,
+# `<inputs>-<selection>-run<id>-<n>`, where the selection is which checks the
+# job runs (dist/deps-selection.sh), and restored by the prefix
+# `<inputs>-<selection>-run` before any older fallback. So a later save always
+# wins the next restore, a cold entry is replaceable, and a light `--check`
+# job's entry never counts as a full run's. The cost of a run-scoped key is one
+# cache entry per save against the repository's 10 GB budget, so this saves
+# only when the entry would be new and worth having:
 #
 # - the binary ran and exited 0 or 1: never on 2 (a rejected configuration
 #   ran nothing), and never when it did not run at all;
@@ -14,9 +17,10 @@
 #   run;
 # - at least one check executed a tool: a run served wholly from the result
 #   cache built nothing either;
-# - the restore did not already match this run's own inputs (the
-#   `<inputs>-run` prefix): such an entry was saved by a run that passed every
-#   rule above, so saving again would only spend budget on a duplicate.
+# - the restore did not already match this run's own inputs and selection
+#   (the `<inputs>-<selection>-run` prefix): such an entry was saved by a run
+#   of the same checks that passed every rule above, so saving again would
+#   only spend budget on a duplicate.
 #
 # Anything missing or unreadable is "do not save": a cache entry is never
 # written on a guess. That costs a cold next run, never a poisoned one. The
@@ -27,7 +31,7 @@
 #   EXIT_CODE          the binary's exit code, empty when it never ran.
 #   ERRORED, EXECUTED  the counts the binary appended to GITHUB_OUTPUT.
 #   MATCHED_KEY        the key the restore matched, empty on a miss.
-#   WARM_PREFIX        the `<inputs>-run` prefix prepare.sh resolved.
+#   WARM_PREFIX        the `<inputs>-<selection>-run` prefix prepare.sh resolved.
 # Output: `deps=true` or `deps=false` in GITHUB_OUTPUT.
 set -uo pipefail
 
@@ -74,7 +78,7 @@ decide() {
   fi
   case "${MATCHED_KEY:-}" in
     "${WARM_PREFIX}"*)
-      echo "the restored entry ${MATCHED_KEY} already holds a clean run with these inputs"
+      echo "the restored entry ${MATCHED_KEY} already holds a clean run of these checks with these inputs"
       return 1
       ;;
   esac

@@ -63,12 +63,17 @@ that reached the binary.
 
 The **dependency cache** (the build and tool directories `ci cache-spec`
 names) is saved under a key of the form
-`vibe-check-deps-<os>-<arch>-mise<version>-<inputs>-run<run id>-<attempt>`,
-where `<inputs>` hashes the lockfiles and pins the spec's keys hash. It is
-restored by prefix, newest first: an entry for the same inputs
-(`…-<inputs>-run`), else the newest entry for any inputs. Because the key is
-scoped to the run, a later save always takes precedence over an earlier one,
-so a cold entry is replaced rather than restored forever.
+`vibe-check-deps-<os>-<arch>-mise<version>-<inputs>-<selection>-run<run id>-<attempt>`,
+where `<inputs>` hashes the lockfiles and pins the spec's keys hash, and
+`<selection>` is `all`, or a hash of the `--check` values in `args` when a job
+runs only some checks. It is restored by prefix, newest first: an entry for
+the same inputs and selection (`…-<inputs>-<selection>-run`), else the newest
+entry for the same inputs under any selection, else the newest entry for any
+inputs. Because the key is scoped to the run, a later save always takes
+precedence over an earlier one, so a cold entry is replaced rather than
+restored forever. Because it is scoped to the selection, a light job such as
+`--check rust.fmt`, which builds nothing, never saves the entry a full run
+treats as its own.
 
 A run saves the dependency cache only when all of these hold:
 
@@ -80,12 +85,13 @@ A run saves the dependency cache only when all of these hold:
   this count (`errored`) to the step's outputs itself, from the report.
 - At least one check ran a tool (`executed`), rather than every result being
   served from the result cache.
-- The restore did not already match an entry for the same inputs. That entry
-  was saved by a run that met every rule above, so saving again would only
-  duplicate it.
+- The restore did not already match an entry for the same inputs and
+  selection. That entry was saved by a run of the same checks that met every
+  rule above, so saving again would only duplicate it.
 
-So each set of inputs normally gets one entry, written by the first run
-that meets them. Concurrent first runs can each save one, and a pull request whose inputs
+So each set of inputs normally gets one entry per selection, written by the
+first run of it that meets them; a matrix split into N jobs keeps N entries.
+Concurrent first runs can each save one, and a pull request whose inputs
 differ from its base branch saves its own entry, which only that pull request
 and its later runs can restore. GitHub caps each repository's caches at 10 GB
 and evicts the least recently used entries beyond that, and any entry not

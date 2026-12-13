@@ -7,7 +7,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 status=0
-prefix="vibe-check-deps-Linux-X64-mise2026.11.14-6881e9dd7074145d-run"
+inputs="vibe-check-deps-Linux-X64-mise2026.11.14-6881e9dd7074145d"
+prefix="${inputs}-all-run"
 
 # expect WANT NAME VAR=VALUE...: run the decision with exactly these inputs.
 expect() {
@@ -32,12 +33,20 @@ clean=(DEPS_PATHS=target WARM_PREFIX="$prefix" EXIT_CODE=0 ERRORED=0 EXECUTED=3)
 
 expect true "a clean run with a cold restore" "${clean[@]}"
 expect true "a clean run that restored older inputs" "${clean[@]}" \
-  MATCHED_KEY="vibe-check-deps-Linux-X64-mise2026.11.14-0000000000000000-run1-1"
+  MATCHED_KEY="vibe-check-deps-Linux-X64-mise2026.11.14-0000000000000000-all-run1-1"
 expect true "a clean run that restored a legacy exact-key entry" "${clean[@]}" \
-  MATCHED_KEY="${prefix%-run}"
+  MATCHED_KEY="${inputs}"
+expect true "a clean run that restored an entry from before selections" "${clean[@]}" \
+  MATCHED_KEY="${inputs}-run49068962016-1"
 expect true "a blocking but runnable run" "${clean[@]}" EXIT_CODE=1
-expect false "a restore that already matched these inputs" "${clean[@]}" \
+expect false "a restore that already matched these inputs and checks" "${clean[@]}" \
   MATCHED_KEY="${prefix}49068962016-1"
+# A `--check rust.fmt` job saved first, building nothing: a full run that
+# restores its entry still saves its own, and the light job skips only its own.
+expect true "a full run that restored a light job's entry" "${clean[@]}" \
+  MATCHED_KEY="${inputs}-1a2b3c4d-run49068962016-1"
+expect false "a light job that restored its own entry" "${clean[@]}" \
+  WARM_PREFIX="${inputs}-1a2b3c4d-run" MATCHED_KEY="${inputs}-1a2b3c4d-run49068962016-1"
 
 # The trial on getkono/kynos: every check errored, the binary exited 1.
 expect false "every check errored" "${clean[@]}" EXIT_CODE=1 ERRORED=7 EXECUTED=0

@@ -78,6 +78,8 @@ runs:
         VIBE_CHECK_BIN: ${{ steps.install.outputs.path }}
         VIBE_CHECK_CACHE_DIR: ${{ runner.temp }}/vibe-check-results
         INPUT_CONFIG: ${{ inputs.config }}
+        # The `--check` values in it key the dependency cache by selection.
+        INPUT_ARGS: ${{ inputs.args }}
         # Part of the dependency cache key: a cached mise directory from another
         # mise version must not overwrite the one installed above. Not named
         # MISE_*: mise reads every such variable as one of its own settings.

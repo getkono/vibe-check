@@ -14,6 +14,7 @@ sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
 }
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$GITHUB_WORKSPACE"
 
 # --- the configuration ------------------------------------------------------
@@ -68,16 +69,21 @@ if [ "$(printf '%s' "$deps" | jq 'length')" -gt 0 ]; then
   out_lines deps-paths "$(printf '%s' "$deps" | jq -r --arg dir "$dir" '
     .[].paths[]
     | if $dir == "." or test("^(/|~|[A-Za-z]:)") then . else "\($dir)/\(.)" end')"
-  # Saved under a run-scoped key and restored newest-first by the inputs'
-  # `-run` prefix, so a warm entry saved later replaces a cold one in every
-  # restore after it; the key never matches exactly, so `cache-hit` is never
-  # true. dist/save-decision.sh decides whether a run saves, and why that
-  # bounds the entries to about one per set of inputs (#171). The bare
-  # `$prefix` is the fallback across inputs, and the only key under which an
+  # Saved under a run-scoped key and restored newest-first by the
+  # `<inputs>-<selection>-run` prefix, so a warm entry saved later replaces a
+  # cold one in every restore after it; the key never matches exactly, so
+  # `cache-hit` is never true. The selection is which checks this job runs
+  # (dist/deps-selection.sh), so a light `--check` job never seeds the entry a
+  # full run treats as its own. dist/save-decision.sh decides whether a run
+  # saves, and why that bounds the entries to about one per set of inputs and
+  # selection (#171). Then come the same inputs under any selection, and the
+  # bare `$prefix`, the fallback across inputs and the only key under which an
   # entry from before this scheme is still restored.
-  warm="${prefix}${digest}-run"
+  selection="$(bash "$here/deps-selection.sh")"
+  warm="${prefix}${digest}-${selection}-run"
   out "deps-key=${warm}${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
   out "deps-warm-prefix=${warm}"
   out_lines deps-restore-keys "${warm}
+${prefix}${digest}-
 ${prefix}"
 fi
