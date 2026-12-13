@@ -16,14 +16,28 @@ use std::process::{Command, Output};
 use camino::Utf8Path;
 use vibe_check_testkit::{TestRepo, ToolStubs};
 
-/// bun: installs nothing, runs the test script, and as `bun x tsc` reports
+/// bun: runs the test script, and as `bun x tsc` reports
 /// `const x: number = "…"` the way `tsc --pretty false` does. Like tsc, it
 /// checks no file from a solution-style `tsconfig.json` (`"files": []`)
 /// unless in build mode (`-b`), which checks every referenced project.
+/// `bun install` installs only biome, as `node_modules/.bin/biome` (the
+/// `project-biome` stub), and only where `package.json` declares
+/// `@biomejs/biome` and no `biome-not-installed` marker is in the scope;
+/// `bun x --no-install biome` runs that install, and fails as bun does
+/// where there is none.
 const BUN: &str = r#"case "$1" in
   --version) echo "1.0.0-stub" ;;
-  install) exit 0 ;;
+  install)
+    if grep -q '"@biomejs/biome"' package.json && [ ! -e biome-not-installed ]; then
+      mkdir -p node_modules/.bin && cp "$(command -v project-biome)" node_modules/.bin/biome
+    fi
+    exit 0 ;;
   x)
+    if [ "$2" = --no-install ] && [ "$3" = biome ]; then
+      [ -x node_modules/.bin/biome ] || { echo 'error: could not determine executable to run for package biome' >&2; exit 1; }
+      shift 3
+      exec node_modules/.bin/biome "$@"
+    fi
     dirs=src
     case " $* " in
       *" -b "*) dirs=packages ;;
@@ -36,6 +50,13 @@ const BUN: &str = r#"case "$1" in
   run) exit 0 ;;
   *) exit 64 ;;
 esac"#;
+
+/// The version the tool map's biome stub prints.
+const TOOL_MAP_BIOME: &str = "Version: stub";
+
+/// The version the project's own install of biome prints: the `BIOME` stub
+/// installed into `node_modules/.bin` by `bun install`.
+const PROJECT_BIOME: &str = "Version: 2.3.11";
 
 /// biome: `debugger` in a `.ts` file is an error, reported by absolute path
 /// as `--reporter=github` does.
@@ -144,6 +165,10 @@ impl Fixture {
         ] {
             stubs.add(tool, body);
         }
+        stubs.add(
+            "project-biome",
+            &BIOME.replace(TOOL_MAP_BIOME, PROJECT_BIOME),
+        );
         let path = stubs.path();
         Self {
             repo,
@@ -696,4 +721,132 @@ fn a_merge_base_run_that_fails_with_no_finding_leaves_the_baseline_unavailable()
         findings(lint),
         [("src/fixture_py/io.py".to_owned(), "F401".to_owned(), false)]
     );
+}
+
+/// Declare `@biomejs/biome` as a devDependency of the fixture's package.
+fn declare_biome(f: &mut Fixture) {
+    let manifest = std::fs::read_to_string(f.repo.root().join("package.json")).unwrap();
+    let declared = manifest.replace(
+        "\"typescript\": \"5.9.3\"",
+        "\"@biomejs/biome\": \"2.3.11\",\n\t\t\"typescript\": \"5.9.3\"",
+    );
+    assert_ne!(declared, manifest);
+    f.repo.write("package.json", declared);
+    f.repo.commit("build: pin biome in the lockfile");
+}
+
+/// Each tool a result reports it ran, to its version.
+fn tools(result: &serde_json::Value) -> BTreeMap<String, String> {
+    result["tools"]
+        .as_object()
+        .unwrap_or_else(|| panic!("no tools in {result}"))
+        .iter()
+        .map(|(tool, version)| (tool.clone(), version.as_str().unwrap().to_owned()))
+        .collect()
+}
+
+#[test]
+fn biome_runs_from_the_tool_map_unless_the_package_declares_it() {
+    let mut f = Fixture::new("js");
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 0, "{report}");
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "pass", "{biome}");
+    assert_eq!(
+        tools(biome),
+        BTreeMap::from([("biome".to_owned(), TOOL_MAP_BIOME.to_owned())])
+    );
+
+    declare_biome(&mut f);
+    f.repo.write("src/index.ts", DEBUGGER_TS);
+    f.repo.commit("feat: a debugger statement");
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "fail", "{biome}");
+    assert_eq!(
+        findings(biome),
+        [(
+            "src/index.ts".to_owned(),
+            "lint/suspicious/noDebugger".to_owned(),
+            false
+        )]
+    );
+    // The project's install ran, through bun, at the version it pins; the
+    // tool map's biome did not.
+    assert_eq!(
+        tools(biome),
+        BTreeMap::from([
+            ("@biomejs/biome".to_owned(), PROJECT_BIOME.to_owned()),
+            ("bun".to_owned(), "1.0.0-stub".to_owned()),
+        ])
+    );
+}
+
+#[test]
+fn a_declared_biome_the_install_did_not_provide_is_an_error_not_the_tool_maps() {
+    let mut f = Fixture::new("js");
+    declare_biome(&mut f);
+    f.repo.write("biome-not-installed", "");
+    f.repo.commit("test: an install that leaves biome out");
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(result(&report, "js.install")["outcome"], "pass");
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "error", "{biome}");
+    let summary = biome["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with(
+            "`package.json` declares @biomejs/biome, but `bun x --no-install biome --version` \
+             could not run the project's install of it (error: could not determine executable"
+        ),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("the tool map's is not run in its place"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn a_package_json_that_cannot_be_read_stops_biome_rather_than_run_the_tool_maps() {
+    let mut f = Fixture::new("js");
+    f.repo.write(
+        "package.json",
+        "{\"devDependencies\": [\"@biomejs/biome\"]}\n",
+    );
+    f.repo.commit("build: a malformed manifest");
+    let (_, report) = f.run(&["--no-cache", "--check", "js.biome"]);
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "error", "{biome}");
+    let summary = biome["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("package.json: its devDependencies is not an object"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn a_declared_biome_finding_on_the_merge_base_is_pre_existing_through_the_heads_install() {
+    let mut f = Fixture::configured("js", "\n[baseline]\n\"js.biome\" = true\n");
+    f.symlinked_tmpdir();
+    declare_biome(&mut f);
+    f.repo.write("src/index.ts", DEBUGGER_TS);
+    f.repo.commit("feat: a debugger statement on master");
+    f.repo.branch("feature");
+    f.repo.write("README.md", "unrelated\n");
+    f.repo.commit("docs: unrelated");
+    let (code, report) = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code, 0, "{report}");
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "pre-existing", "{biome}");
+    assert_eq!(
+        findings(biome),
+        [(
+            "src/index.ts".to_owned(),
+            "lint/suspicious/noDebugger".to_owned(),
+            true
+        )]
+    );
+    assert_eq!(tools(biome)["@biomejs/biome"], PROJECT_BIOME);
 }

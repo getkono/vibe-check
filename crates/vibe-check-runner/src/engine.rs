@@ -94,7 +94,7 @@ use crate::prepare::Prepared;
 use crate::project::{self, ProjectFile};
 use crate::store::ResultCache;
 use crate::tools::{
-    NIGHTLY_TOOL, Provision, Provisioner, RepoFiles, declares_package, error_excerpt,
+    NIGHTLY_TOOL, Provision, Provisioner, RepoFiles, declares_package, error_excerpt, package_json,
     provisioning_failure, rust_toolchain_dir, which,
 };
 
@@ -530,11 +530,7 @@ impl Engine {
         let step = &project.version;
         let scope = def.scope.as_path();
         let tool = step.tool.as_deref();
-        let declared = format!(
-            "`{}` declares {}",
-            scope.join("package.json"),
-            project.package
-        );
+        let declared = format!("`{}` declares {}", package_json(scope), project.package);
         let refused = |why: String| {
             format!(
                 "{declared}, but `{}` could not run the project's install of it ({why}); the \

@@ -608,6 +608,17 @@ pub fn read_pin_file(root: &Utf8Path, path: &Utf8Path) -> Result<Option<String>,
 pub const INSTALLED_DEPENDENCY_TABLES: &[&str] =
     &["dependencies", "devDependencies", "optionalDependencies"];
 
+/// The repository-relative path of the `package.json` in `scope` (`.` for
+/// the root).
+#[must_use]
+pub fn package_json(scope: &Utf8Path) -> Utf8PathBuf {
+    if scope == "." {
+        Utf8PathBuf::from("package.json")
+    } else {
+        scope.join("package.json")
+    }
+}
+
 /// Whether the `package.json` in the repository-relative directory `scope`
 /// declares `package` in one of [`INSTALLED_DEPENDENCY_TABLES`], read
 /// through `files`: such a package is the project's pin of the tool it
@@ -624,11 +635,7 @@ pub fn declares_package(
     scope: &Utf8Path,
     package: &str,
 ) -> Result<bool, String> {
-    let path = if scope == "." {
-        Utf8PathBuf::from("package.json")
-    } else {
-        scope.join("package.json")
-    };
+    let path = package_json(scope);
     let Some(text) = files.read(&path)? else {
         return Ok(false);
     };
