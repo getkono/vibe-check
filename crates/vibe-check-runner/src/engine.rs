@@ -30,9 +30,12 @@
 //!    of the tracked files that were clean and that the command changed,
 //!    through `git checkout-index` alone (`TreeRecord`), so a failed
 //!    command's partial writes never become the next check's diff. Nothing
-//!    else is written and nothing is removed. Its `git diff` failure stands
-//!    only for a clean committed file the command itself changed, and a
-//!    submodule it changed fails it too. Untracked files it created are left
+//!    else is written and nothing is removed. Its `git diff` failure is
+//!    excused only for changes that were in the tree before vibe-check
+//!    started, read from one record taken before any check runs: a file the
+//!    command changed, or one an earlier check in the run changed (a
+//!    `build.rs` regenerating a committed file during `rust.clippy`), fails
+//!    it, and so does a submodule it changed. Untracked files it created are left
 //!    and named, and do not yet decide the result. A change it staged, or
 //!    made to a file that already had uncommitted changes, is left as it is
 //!    and is an error, and so is a tree that cannot be recorded or put back.
@@ -131,6 +134,12 @@ struct Engine {
     /// The inherited environment every check's tools see, as it enters the
     /// cache key: read once, so every check in a run keys on the same values.
     key_env: Vec<(String, String)>,
+    /// The tree as it was before any check ran, taken only when a check
+    /// that rewrites tracked files is planned (`Ok(None)` otherwise): the
+    /// one record that tells a change already there when vibe-check started
+    /// from one a check made during the run. `Err` is why it could not be
+    /// read, which every such check reports as an error.
+    run_start: Result<Option<Arc<TreeRecord>>, String>,
 }
 
 /// The last lines of a process's output, stdout read as `format` would
@@ -616,14 +625,36 @@ fn left_untracked(effect: &TreeEffect) -> Option<String> {
     })
 }
 
-/// Decide a worktree writer's result from what its command itself changed,
-/// not from whatever `git diff` sees: a change that was in the tree before
-/// it ran (a developer's uncommitted edit, or an earlier check's leftovers)
-/// is not the command's. A change to a clean tracked path, or to a
-/// submodule, fails it; the command's own failure stands. Only a failure
+/// The tracked paths and submodules that differ from the record taken
+/// before any check ran (`since_start`, read after the command's own
+/// changes were put back), less the submodules the command itself changed
+/// (`own`): what an earlier check in this run changed.
+fn changed_during_run(since_start: &TreeEffect, own: &TreeEffect) -> Vec<Utf8PathBuf> {
+    let earlier: BTreeSet<&Utf8PathBuf> = since_start
+        .changed
+        .iter()
+        .chain(&since_start.unattributable)
+        .chain(&since_start.staged)
+        .chain(
+            since_start
+                .submodules
+                .iter()
+                .filter(|p| !own.submodules.contains(p)),
+        )
+        .collect();
+    earlier.into_iter().cloned().collect()
+}
+
+/// Decide a worktree writer's result from what changed since vibe-check
+/// started, not from whatever `git diff` sees. Only a change that was in
+/// the tree before the run started (a developer's uncommitted edit) is
+/// excused. A change to a clean tracked path or to a submodule by the
+/// command fails it, and so does a `git diff` failure while anything an
+/// earlier check in this run changed (`earlier`, [`changed_during_run`])
+/// is still in the tree; the command's own failure stands. Only a failure
 /// of the last step, the `git diff` that follows the command, is
 /// reconsidered.
-fn attribute(def: &CheckDef, ran: &mut StepsOutcome, effect: &TreeEffect) {
+fn attribute(def: &CheckDef, ran: &mut StepsOutcome, effect: &TreeEffect, earlier: &[Utf8PathBuf]) {
     if !matches!(ran.outcome, Outcome::Pass | Outcome::Fail) {
         return;
     }
@@ -648,6 +679,13 @@ fn attribute(def: &CheckDef, ran: &mut StepsOutcome, effect: &TreeEffect) {
             listed(&effect.submodules)
         ));
     }
+    if diff_failed && !earlier.is_empty() {
+        blame.push(format!(
+            "`git diff` reports changes made during this run, by a check before `{command}`, \
+             to {}; only changes that were in the tree before vibe-check started are excused",
+            listed(earlier)
+        ));
+    }
     let mut parts = Vec::new();
     if own_failure {
         parts.push(ran.summary.clone());
@@ -661,9 +699,11 @@ fn attribute(def: &CheckDef, ran: &mut StepsOutcome, effect: &TreeEffect) {
         ran.log.clear();
         ran.failed_at = None;
         ran.incomplete = false;
-        parts.push(format!(
-            "passed; the changes `git diff` reports were in the tree before `{command}` ran"
-        ));
+        parts.push(
+            "passed; the changes `git diff` reports were in the tree before vibe-check \
+             started, and only those are excused"
+                .to_string(),
+        );
     } else {
         parts.push(ran.summary.clone());
     }
@@ -1287,8 +1327,32 @@ impl Engine {
         if let Some(why) = unattributable(&command, &effect) {
             return Err(why);
         }
+        // With the command's own changes put back, whatever still differs
+        // from the record taken before any check ran was changed during
+        // this run, by an earlier check.
+        let start = match &self.run_start {
+            Ok(Some(start)) => Arc::clone(start),
+            Ok(None) => {
+                return Err(
+                    "the tree was not recorded before the run started, so a change made \
+                     during it cannot be told from one that was already there"
+                        .to_owned(),
+                );
+            }
+            Err(e) => {
+                return Err(format!(
+                    "the tree could not be recorded before the run started: {e}"
+                ));
+            }
+        };
+        let since_start = tokio::task::spawn_blocking(move || start.compare())
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|compared| compared)
+            .map_err(|e| format!("the tree could not be compared with the run's start: {e}"))?;
+        let earlier = changed_during_run(&since_start, &effect);
         Ok(ran.map(|mut ran| {
-            attribute(def, &mut ran, &effect);
+            attribute(def, &mut ran, &effect, &earlier);
             ran
         }))
     }
@@ -1485,6 +1549,23 @@ pub async fn run(
     options: RunOptions,
 ) -> Report {
     let stopwatch = Stopwatch::start();
+    // Before anything that could write the tree, toolchain installs
+    // included: a change already here is the developer's, and only that
+    // may excuse a freshness check's `git diff`.
+    let run_start = if prepared
+        .planned
+        .iter()
+        .any(|p| p.def.exclusive.as_deref() == Some(WORKTREE_WRITER))
+    {
+        let root = prepared.root.clone();
+        tokio::task::spawn_blocking(move || TreeRecord::take(&root))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|taken| taken)
+            .map(|record| Some(Arc::new(record)))
+    } else {
+        Ok(None)
+    };
     let jobs = options.jobs.max(1);
     let mut notices = prepared.notices.clone();
     if provisioner.mode == Provision::Path {
@@ -1508,6 +1589,7 @@ pub async fn run(
         base_tree: OnceCell::new(),
         base_dir: Mutex::new(None),
         key_env: keyed_env(std::env::vars()),
+        run_start,
     });
 
     let semaphore = Arc::new(Semaphore::new(jobs));
@@ -1917,7 +1999,7 @@ mod tests {
             ..TreeEffect::default()
         };
         let mut ran = failed(1, 1, false);
-        attribute(&def, &mut ran, &created);
+        attribute(&def, &mut ran, &created, &[]);
         assert_eq!(ran.outcome, Outcome::Pass, "{}", ran.summary);
         assert!(ran.summary.contains("`out/new.txt`"), "{}", ran.summary);
 
@@ -1926,14 +2008,56 @@ mod tests {
             ..TreeEffect::default()
         };
         let mut ran = failed(1, 1, false);
-        attribute(&def, &mut ran, &changed);
+        attribute(&def, &mut ran, &changed, &[]);
         assert_eq!(ran.outcome, Outcome::Fail);
         assert!(ran.summary.contains("`generated.txt`"), "{}", ran.summary);
 
         // The command's own failure stands, whatever it changed.
         let mut ran = failed(0, 1, false);
-        attribute(&def, &mut ran, &TreeEffect::default());
+        attribute(&def, &mut ran, &TreeEffect::default(), &[]);
         assert_eq!(ran.outcome, Outcome::Fail);
+    }
+
+    #[test]
+    fn a_diff_an_earlier_check_made_is_never_excused() {
+        let def = freshness_def();
+        let earlier = paths(&["src/gen.rs"]);
+        let mut ran = failed(1, 1, false);
+        attribute(&def, &mut ran, &TreeEffect::default(), &earlier);
+        assert_eq!(ran.outcome, Outcome::Fail, "{}", ran.summary);
+        assert!(ran.summary.contains("`src/gen.rs`"), "{}", ran.summary);
+        assert!(ran.summary.contains("during this run"), "{}", ran.summary);
+
+        // `git diff` did not fail: nothing to reconsider.
+        let mut ran = failed(1, 1, false);
+        ran.outcome = Outcome::Pass;
+        ran.failed_at = None;
+        attribute(&def, &mut ran, &TreeEffect::default(), &earlier);
+        assert_eq!(ran.outcome, Outcome::Pass, "{}", ran.summary);
+    }
+
+    #[test]
+    fn what_changed_during_the_run_is_read_from_the_run_start_record() {
+        let mut repo = vibe_check_testkit::TestRepo::init();
+        repo.write("gen.rs", "fresh\n");
+        repo.write("mine.txt", "a\n");
+        repo.commit("base");
+        repo.write("mine.txt", "edited before the run\n");
+        let start = TreeRecord::take(repo.root()).unwrap();
+        // An earlier check rewrites a committed file.
+        repo.write("gen.rs", "regenerated\n");
+        let since = start.compare().unwrap();
+        assert_eq!(
+            changed_during_run(&since, &TreeEffect::default()),
+            paths(&["gen.rs"])
+        );
+        // And then an edit the developer had made before the run changes too.
+        repo.write("mine.txt", "changed again\n");
+        let since = start.compare().unwrap();
+        assert_eq!(
+            changed_during_run(&since, &TreeEffect::default()),
+            paths(&["gen.rs", "mine.txt"])
+        );
     }
 
     #[test]
@@ -1945,7 +2069,7 @@ mod tests {
         };
         // `git diff` saw the submodule, and nothing else changed.
         let mut ran = failed(1, 1, false);
-        attribute(&def, &mut ran, &sub);
+        attribute(&def, &mut ran, &sub, &[]);
         assert_eq!(ran.outcome, Outcome::Fail);
         assert!(ran.summary.contains("`vendor/lib`"), "{}", ran.summary);
         assert!(!ran.summary.contains("before"), "{}", ran.summary);
@@ -1954,13 +2078,13 @@ mod tests {
         let mut ran = failed(1, 1, false);
         ran.outcome = Outcome::Pass;
         ran.failed_at = None;
-        attribute(&def, &mut ran, &sub);
+        attribute(&def, &mut ran, &sub, &[]);
         assert_eq!(ran.outcome, Outcome::Fail);
 
         // The command's own failure is kept, and the submodule named too.
         let mut ran = failed(0, 1, false);
         ran.summary = "gen exited 1".to_owned();
-        attribute(&def, &mut ran, &sub);
+        attribute(&def, &mut ran, &sub, &[]);
         assert_eq!(ran.outcome, Outcome::Fail);
         assert!(ran.summary.starts_with("gen exited 1"), "{}", ran.summary);
         assert!(ran.summary.contains("`vendor/lib`"), "{}", ran.summary);
