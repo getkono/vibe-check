@@ -37,8 +37,9 @@
 //!    whose install was itself served from the cache has no
 //!    `node_modules`. Its pass is stored under that key, which names the
 //!    package but not its version, and under one that adds the version the
-//!    entry reported, and only by a run that ran the entry. Every tracked
-//!    file is among its inputs, the lockfile that pinned that version too.
+//!    entry reported, and only by a run that ran the entry. The first key
+//!    exists only for a check whose inputs are every tracked file, the
+//!    lockfile that pinned that version among them.
 //! 8. Run `--fix` steps if asked, then the check's steps. A step that failed
 //!    because a tool could not be provisioned is an error, not a failure, and
 //!    so is a step whose tool says it ignored part of its configuration
@@ -1141,8 +1142,10 @@ impl Engine {
         // below, which adds the version the installed entry reported. Both
         // are stored only by a run that ran the entry on these inputs, every
         // tracked file among them, the lockfile that pinned it included.
+        // A check that hashes fewer files may miss the lockfile, so it gets
+        // no such key.
         let mut keys = Vec::new();
-        if let Some(project) = project {
+        if let Some(project) = project.filter(|_| planned_def.inputs == Inputs::Repository) {
             let mut unresolved = versions.clone();
             unresolved.push((project.package.clone(), "unresolved".to_owned()));
             let key = key_for(unresolved);
