@@ -2318,7 +2318,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibe-check-cli"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "camino",
  "clap",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-check-core"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "blake3",
  "camino",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-check-runner"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "vibe-check-testkit"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "camino",

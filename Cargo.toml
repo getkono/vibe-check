@@ -15,7 +15,7 @@ resolver = "3"
 members  = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-rc.1"
 edition = "2024"
 # Edition 2024 needs 1.85; this workspace needs 1.92, and that number is
 # MEASURED, not asserted. Two separate floors were found, and cargo takes the
