@@ -1,0 +1,261 @@
+//! Parsers for cargo and the Rust tools that run under it.
+
+use serde_json::Value;
+use vibe_check_core::result::Finding;
+
+use super::{Ctx, Sink, strip_ansi};
+
+/// The JSON objects among `text`'s lines; anything else is skipped.
+fn json_lines(text: &str) -> impl Iterator<Item = Value> + '_ {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+}
+
+/// The `message` of each `compiler-message` in a `--message-format=json`
+/// stream.
+fn compiler_messages(text: &str) -> impl Iterator<Item = Value> + '_ {
+    json_lines(text).filter_map(|v| {
+        (v.get("reason").and_then(Value::as_str) == Some("compiler-message"))
+            .then(|| v.get("message").cloned())
+            .flatten()
+    })
+}
+
+/// Diagnostics from rustc, clippy and rustdoc under `--message-format=json`.
+///
+/// Errors and warnings only; a diagnostic with neither a primary span nor a
+/// code is a summary (`aborting due to 2 previous errors`) and is skipped.
+/// The rule is the lint or error code; the path is the primary span's file.
+pub(crate) fn diagnostics(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
+    let mut sink = Sink::dedup();
+    for message in compiler_messages(stdout) {
+        let level = message.get("level").and_then(Value::as_str).unwrap_or("");
+        if !(level.starts_with("error") || level == "warning") {
+            continue;
+        }
+        let rule = message
+            .pointer("/code/code")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let primary = message
+            .get("spans")
+            .and_then(Value::as_array)
+            .and_then(|spans| {
+                spans
+                    .iter()
+                    .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
+            });
+        if primary.is_none() && rule.is_none() {
+            continue;
+        }
+        let Some(text) = message.get("message").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = primary.and_then(|s| s.get("file_name").and_then(Value::as_str));
+        let line = primary
+            .and_then(|s| s.get("line_start").and_then(Value::as_u64))
+            .and_then(|l| u32::try_from(l).ok());
+        if !sink.push(ctx.finding(path, line, rule, text.to_owned())) {
+            break;
+        }
+    }
+    sink.into_findings()
+}
+
+/// The diagnostics rustc rendered for humans, in order, without duplicates:
+/// what `cargo` would have printed without `--message-format=json`.
+pub(crate) fn rendered(stdout: &str) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = String::new();
+    for message in compiler_messages(stdout) {
+        if let Some(text) = message.get("rendered").and_then(Value::as_str)
+            && seen.insert(text.to_owned())
+        {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// Statuses cargo-nextest prints for a test that did not pass.
+fn nextest_failure(status: &str) -> bool {
+    matches!(status, "FAIL" | "TIMEOUT" | "ABORT" | "LEAK-FAIL") || status.starts_with("SIG")
+}
+
+/// `FAIL [   0.004s] (1/2) crate::bin tests::name`, from nextest.
+fn nextest_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let (status, rest) = line.split_once(' ')?;
+    if !nextest_failure(status) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix('[')?;
+    let (_, rest) = rest.split_once(']')?;
+    let rest = rest.trim_start();
+    // Newer releases print a `(N/M)` counter before the test id.
+    let rest = match rest.strip_prefix('(').and_then(|r| r.split_once(") ")) {
+        Some((counter, id)) if counter.contains('/') => id,
+        _ => rest,
+    };
+    let id = rest.trim();
+    (!id.is_empty()).then_some((status, id))
+}
+
+/// `test name ... FAILED`, from libtest. Indented lines are nextest echoing
+/// the test binary's own output, already counted from nextest's status line.
+fn libtest_line(line: &str) -> Option<&str> {
+    let name = line.strip_prefix("test ")?.strip_suffix(" ... FAILED")?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// A doctest's name, `src/lib.rs - module::item (line 12)`, as its file, its
+/// item and its line, so the fingerprint survives the item moving.
+fn doctest(name: &str) -> Option<(&str, &str, u32)> {
+    let (path, rest) = name.split_once(" - ")?;
+    let (item, line) = rest.rsplit_once(" (line ")?;
+    let line = line.strip_suffix(')')?.parse().ok()?;
+    Some((path, item, line))
+}
+
+/// Failed tests in cargo-nextest's or libtest's human output.
+///
+/// One finding per failed test, with the test's id as its identity: nextest's
+/// `binary-id test::path`, or libtest's `test::path`. A doctest becomes a
+/// finding on its file and line.
+pub(crate) fn failed_tests(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Finding> {
+    let text = strip_ansi(&format!("{stdout}\n{stderr}"));
+    let mut sink = Sink::dedup();
+    for line in text.lines() {
+        let finding = if let Some((status, id)) = nextest_line(line) {
+            ctx.finding(
+                None,
+                None,
+                Some(status.to_ascii_lowercase()),
+                format!("`{id}` failed"),
+            )
+        } else if let Some(name) = libtest_line(line) {
+            match doctest(name) {
+                Some((path, item, line)) => ctx.finding(
+                    Some(path),
+                    Some(line),
+                    Some("doctest".to_owned()),
+                    format!("doctest `{item}` failed"),
+                ),
+                None => ctx.finding(None, None, None, format!("`{name}` failed")),
+            }
+        } else {
+            continue;
+        };
+        if !sink.push(finding) {
+            break;
+        }
+    }
+    sink.into_findings()
+}
+
+/// cargo-deny's `--format json` diagnostics of severity `error`.
+///
+/// The rule is the advisory id where there is one, and cargo-deny's
+/// diagnostic code (`banned`, `rejected`, `unlicensed`, …) otherwise. An
+/// advisory's message gains the crate it affects, since its title alone does
+/// not always name it; the version is left out, so the same advisory on a
+/// bumped but still affected version is still the same finding.
+pub(crate) fn deny(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Finding> {
+    let mut sink = Sink::dedup();
+    for value in json_lines(stderr).chain(json_lines(stdout)) {
+        if value.get("type").and_then(Value::as_str) != Some("diagnostic") {
+            continue;
+        }
+        let Some(fields) = value.get("fields") else {
+            continue;
+        };
+        if fields.get("severity").and_then(Value::as_str) != Some("error") {
+            continue;
+        }
+        let Some(message) = fields.get("message").and_then(Value::as_str) else {
+            continue;
+        };
+        let advisory = fields.pointer("/advisory/id").and_then(Value::as_str);
+        let rule = advisory
+            .or_else(|| fields.get("code").and_then(Value::as_str))
+            .map(str::to_owned);
+        let message = match (
+            advisory,
+            fields
+                .pointer("/graphs/0/Krate/name")
+                .and_then(Value::as_str),
+        ) {
+            (Some(_), Some(krate)) => format!("{krate}: {message}"),
+            _ => message.to_owned(),
+        };
+        if !sink.push(ctx.finding(None, None, rule, message)) {
+            break;
+        }
+    }
+    sink.into_findings()
+}
+
+#[cfg(test)]
+mod tests {
+    use camino::Utf8Path;
+
+    use super::*;
+
+    fn ctx() -> Ctx<'static> {
+        Ctx {
+            check: "c",
+            root: Utf8Path::new("/repo"),
+            scope: Utf8Path::new("."),
+        }
+    }
+
+    #[test]
+    fn nextest_status_lines_with_and_without_a_counter() {
+        assert_eq!(
+            nextest_line("        FAIL [   0.007s] (1/2) demo tests::fails"),
+            Some(("FAIL", "demo tests::fails"))
+        );
+        assert_eq!(
+            nextest_line("   SIGSEGV [   0.100s] demo::it crashes"),
+            Some(("SIGSEGV", "demo::it crashes"))
+        );
+        assert_eq!(nextest_line("        PASS [   0.013s] (2/2) demo ok"), None);
+        assert_eq!(nextest_line("  TRY 1 FAIL [   0.1s] demo flaky"), None);
+    }
+
+    #[test]
+    fn a_doctest_keeps_its_file_and_line_out_of_the_fingerprint() {
+        let a = failed_tests(&ctx(), "test src/lib.rs - add (line 3) ... FAILED\n", "");
+        let b = failed_tests(&ctx(), "test src/lib.rs - add (line 9) ... FAILED\n", "");
+        assert_eq!(a[0].path.as_deref(), Some("src/lib.rs"));
+        assert_eq!((a[0].line, b[0].line), (Some(3), Some(9)));
+        assert_eq!(a[0].fingerprint, b[0].fingerprint);
+    }
+
+    #[test]
+    fn an_echoed_libtest_line_inside_nextest_output_is_not_counted_twice() {
+        let found = failed_tests(
+            &ctx(),
+            "",
+            "        FAIL [   0.007s] demo tests::fails\n    test tests::fails ... FAILED\n\
+             FAIL [   0.007s] demo tests::fails\n",
+        );
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn summaries_and_notes_are_not_findings() {
+        let line = r#"{"reason":"compiler-message","message":{"level":"error","message":"aborting due to 1 previous error","code":null,"spans":[]}}"#;
+        assert!(diagnostics(&ctx(), line).is_empty());
+        let note = r#"{"reason":"compiler-message","message":{"level":"note","message":"n","code":{"code":"x"},"spans":[]}}"#;
+        assert!(diagnostics(&ctx(), note).is_empty());
+    }
+
+    #[test]
+    fn garbage_is_no_finding() {
+        assert!(diagnostics(&ctx(), "{not json\n").is_empty());
+        assert!(deny(&ctx(), "", "{\"type\":\"diagnostic\"}\n").is_empty());
+    }
+}

@@ -28,7 +28,9 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::{OnceCell, Semaphore};
 use vibe_check_core::cache::{self, KeyInputs};
-use vibe_check_core::catalogue::{Arg, CheckDef, Inputs, PassWhen, Step, WORKTREE_WRITER};
+use vibe_check_core::catalogue::{
+    Arg, CheckDef, Inputs, OutputFormat, PassWhen, Step, WORKTREE_WRITER,
+};
 use vibe_check_core::plan::PlannedCheck;
 use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
 
@@ -87,9 +89,12 @@ struct Engine {
     key_env: Vec<(String, String)>,
 }
 
-fn tail(output: &ProcessOutput) -> String {
+/// The last lines of a process's output, stdout read as `format` would
+/// show it to a human.
+fn tail(output: &ProcessOutput, format: OutputFormat) -> String {
     let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = parse::readable_stdout(format, &output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout);
     if !stdout.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -242,7 +247,10 @@ impl Engine {
             Ok(out) => Err(format!(
                 "`{}` is unavailable ({}); {hint}",
                 plan.display(),
-                tail(&out).lines().last().unwrap_or("no output")
+                tail(&out, OutputFormat::ExitCode)
+                    .lines()
+                    .last()
+                    .unwrap_or("no output")
             )),
             Err(e) => Err(format!("{e}; {hint}")),
         }
@@ -325,14 +333,14 @@ impl Engine {
                         step.display(),
                         self.options.timeout.as_secs()
                     ),
-                    tail(&output),
+                    tail(&output, def.output),
                 );
             }
             if !output.succeeded() {
                 let findings = parse::findings(
                     def.output,
                     &def.check,
-                    &self.prepared.root,
+                    tree,
                     &def.scope,
                     &output.stdout,
                     &output.stderr,
@@ -349,7 +357,7 @@ impl Engine {
                     },
                     incomplete: output.truncated || findings.len() >= parse::MAX_FINDINGS,
                     findings,
-                    log: tail(&output),
+                    log: tail(&output, def.output),
                     failed_at: Some((index, output.exit_code)),
                 };
             }
@@ -361,7 +369,7 @@ impl Engine {
         let findings = parse::findings(
             def.output,
             &def.check,
-            &self.prepared.root,
+            tree,
             &def.scope,
             &output.stdout,
             &output.stderr,
@@ -372,7 +380,7 @@ impl Engine {
                 summary: format!("{} finding(s)", findings.len()),
                 incomplete: output.truncated || findings.len() >= parse::MAX_FINDINGS,
                 findings,
-                log: tail(&output),
+                log: tail(&output, def.output),
                 failed_at: Some((steps.len(), output.exit_code)),
             };
         }

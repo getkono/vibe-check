@@ -108,12 +108,45 @@ impl Step {
 pub enum OutputFormat {
     /// No findings are extracted; the exit code alone decides.
     ExitCode,
-    /// `path:line[:col]: message` lines on stdout or stderr.
+    /// `path:line[:col]: message [rule]` lines on stdout or stderr; the
+    /// trailing `[rule]` is optional.
     Located,
     /// Every non-empty stdout line is a path that needs attention.
     PathList,
     /// SARIF 2.1.0 on stdout.
     Sarif,
+    /// cargo's `--message-format=json` stream: compiler diagnostics from
+    /// rustc, clippy and rustdoc.
+    CargoJson,
+    /// Failed tests in cargo-nextest's or libtest's human output.
+    RustTests,
+    /// cargo-deny's `--format json` diagnostics, one object per stderr line.
+    CargoDeny,
+    /// taplo's `the file is not properly formatted path="…"` log lines.
+    Taplo,
+    /// convco's `FAIL  <sha>  <reason>  <subject>` lines.
+    Convco,
+    /// dependable's `check --format json` document.
+    Dependable,
+}
+
+impl OutputFormat {
+    /// The kebab-case name used in every output format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExitCode => "exit-code",
+            Self::Located => "located",
+            Self::PathList => "path-list",
+            Self::Sarif => "sarif",
+            Self::CargoJson => "cargo-json",
+            Self::RustTests => "rust-tests",
+            Self::CargoDeny => "cargo-deny",
+            Self::Taplo => "taplo",
+            Self::Convco => "convco",
+            Self::Dependable => "dependable",
+        }
+    }
 }
 
 /// When a check's last step counts as a pass.
@@ -363,9 +396,14 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "rust.fmt",
                 "rustfmt formatting",
-                vec![Step::new("cargo", "cargo", &["fmt", "--all", "--check"])],
+                vec![Step::new(
+                    "cargo",
+                    "cargo",
+                    &["fmt", "--all", "--check", "--", "--files-with-diff"],
+                )],
                 Inputs::files(&["rs"], &["rustfmt.toml", ".rustfmt.toml"]),
             );
+            def.output = OutputFormat::PathList;
             def.fix = vec![Step::new("cargo", "cargo", &["fmt", "--all"])];
         }
         if rust.clippy {
@@ -376,13 +414,19 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     Step::new(
                         "cargo",
                         "cargo",
-                        &["clippy", "--workspace", "--all-targets"],
+                        &[
+                            "clippy",
+                            "--workspace",
+                            "--all-targets",
+                            "--message-format=json",
+                        ],
                     )
                     .lits(features)
                     .lits(&["--", "-D", "warnings"]),
                 ],
                 all_files(),
             );
+            def.output = OutputFormat::CargoJson;
             def.fix = vec![
                 Step::new(
                     "cargo",
@@ -417,6 +461,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     ],
                     all_files(),
                 );
+                def.output = OutputFormat::RustTests;
                 def.exclusive = Some("cargo".to_owned());
             }
             RustTest::Cargo => {
@@ -426,6 +471,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     vec![Step::new("cargo", "cargo", &["test", "--workspace"]).lits(features)],
                     all_files(),
                 );
+                def.output = OutputFormat::RustTests;
                 def.exclusive = Some("cargo".to_owned());
             }
             RustTest::None => {}
@@ -435,25 +481,33 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 "rust.docs",
                 "rustdoc with warnings denied",
                 vec![
-                    Step::new("cargo", "cargo", &["doc", "--workspace", "--no-deps"])
-                        .lits(features)
-                        .env("RUSTDOCFLAGS", "-D warnings"),
+                    Step::new(
+                        "cargo",
+                        "cargo",
+                        &["doc", "--workspace", "--no-deps", "--message-format=json"],
+                    )
+                    .lits(features)
+                    .env("RUSTDOCFLAGS", "-D warnings"),
                 ],
                 all_files(),
             );
+            def.output = OutputFormat::CargoJson;
             def.exclusive = Some("cargo".to_owned());
         }
         if rust.deny {
-            b.add(
+            let def = b.add(
                 "rust.deny",
                 "cargo-deny bans, licenses and sources",
                 vec![Step::new(
                     "cargo-deny",
                     "cargo",
-                    &["deny", "check", "bans", "licenses", "sources"],
+                    &[
+                        "deny", "--format", "json", "check", "bans", "licenses", "sources",
+                    ],
                 )],
                 manifest_inputs(&[]),
             );
+            def.output = OutputFormat::CargoDeny;
         }
         if rust.advisories {
             let def = b.add(
@@ -462,10 +516,11 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 vec![Step::new(
                     "cargo-deny",
                     "cargo",
-                    &["deny", "check", "advisories"],
+                    &["deny", "--format", "json", "check", "advisories"],
                 )],
                 Inputs::Uncacheable,
             );
+            def.output = OutputFormat::CargoDeny;
             def.baseline_default = true;
         }
         if rust.msrv {
@@ -481,10 +536,12 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                         "--rust-version",
                         "--workspace",
                         "--all-targets",
+                        "--message-format=json",
                     ],
                 )],
                 all_files(),
             );
+            def.output = OutputFormat::CargoJson;
             def.exclusive = Some("cargo".to_owned());
         }
         if rust.semver {
@@ -511,10 +568,17 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 vec![Step::new(
                     "cargo-hack",
                     "cargo",
-                    &["hack", "check", "--feature-powerset", "--workspace"],
+                    &[
+                        "hack",
+                        "check",
+                        "--feature-powerset",
+                        "--workspace",
+                        "--message-format=json",
+                    ],
                 )],
                 all_files(),
             );
+            def.output = OutputFormat::CargoJson;
             def.exclusive = Some("cargo".to_owned());
         }
         if let Some(percent) = rust.coverage {
@@ -758,6 +822,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             vec![Step::new("convco", "convco", &["check"]).arg(Arg::Range)],
             Inputs::CommitRange,
         );
+        def.output = OutputFormat::Convco;
         def.needs_base = true;
     }
     let mut actions = repo.actions.clone();
@@ -769,7 +834,11 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                 let def = b.add(
                     "repo.actionlint",
                     "actionlint on workflows",
-                    vec![Step::new("actionlint", "actionlint", &["-no-color"])],
+                    vec![Step::new(
+                        "actionlint",
+                        "actionlint",
+                        &["-oneline", "-no-color"],
+                    )],
                     Inputs::under(&[".github/workflows"], &["yml", "yaml"]),
                 );
                 def.output = OutputFormat::Located;
@@ -790,6 +859,9 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                     },
                 );
                 def.output = OutputFormat::Sarif;
+                // zizmor exits 0 under `--format sarif` whatever it found, so
+                // that a SARIF upload step still runs: the findings decide.
+                def.pass_when = PassWhen::ExitZeroAndNoFindings;
             }
         }
     }
@@ -827,6 +899,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             vec![Step::new("taplo", "taplo", &["fmt", "--check"]).arg(Arg::Files)],
             Inputs::files(&["toml"], &[]),
         );
+        def.output = OutputFormat::Taplo;
         def.fix = vec![Step::new("taplo", "taplo", &["fmt"]).arg(Arg::Files)];
     }
     if repo.typos {
@@ -846,10 +919,13 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             vec![Step::new(
                 "dependable",
                 "dependable",
-                &["check", "--format", "json"],
+                // dependable's own default is `--fail-on none`: without the
+                // flag it exits 0 over a vulnerable lockfile.
+                &["check", "--format", "json", "--fail-on", "vulnerable"],
             )],
             Inputs::Uncacheable,
         );
+        def.output = OutputFormat::Dependable;
         def.baseline_default = true;
     }
     for fresh in &repo.freshness {
