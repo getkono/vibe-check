@@ -142,9 +142,9 @@ fn nested_go_module(config: &Config, detected: &Detected) -> Result<(), PlanErro
     let root = [Scope {
         path: Utf8PathBuf::from("."),
     }];
-    let scopes = match config.scopes(Ecosystem::Go) {
-        Some([]) | None => &root[..],
-        Some(listed) => listed,
+    let scopes = match config.go_scopes() {
+        [] => &root[..],
+        listed => listed,
     };
     for dir in dirs {
         let parts = path_components(dir);
@@ -231,10 +231,10 @@ pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
         });
         if let Some(dir) = outside {
             let scopes = config
-                .scopes(ecosystem)
+                .scope_paths(ecosystem)
                 .unwrap_or_default()
                 .iter()
-                .map(|s| s.path.as_str())
+                .map(|s| s.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(PlanError::OutsideScope {
@@ -408,7 +408,7 @@ mod tests {
     #[test]
     fn a_module_nested_in_an_underscore_scope_is_detected_and_flagged() {
         let config = Config::parse("version = 1\n[go]\n[[go.scope]]\npath = \"_tools\"\n").unwrap();
-        let go_scopes = config.scopes(Ecosystem::Go).unwrap_or_default();
+        let go_scopes = config.go_scopes();
         let go = |files: &[&str]| {
             let paths: Vec<Utf8PathBuf> = files.iter().map(Utf8PathBuf::from).collect();
             plan(PlanRequest {

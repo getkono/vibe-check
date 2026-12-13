@@ -15,15 +15,17 @@ only `ignore-paths` decides, so edit the list if `init` guessed wrong.
 or the nearest directory above it: `bun.lock` or `bun.lockb` for bun,
 `pnpm-lock.yaml` for pnpm, `package-lock.json` for npm. A scope with none
 falls back to the `packageManager` field of its `package.json`, and only then
-to `"bun"`. The key holds one value for every scope, so when scopes disagree
-`init` writes the most common choice and says so in its output and in a comment
-above the key.
+to `"bun"`. When scopes disagree, `init` writes the most common choice to
+`js.package-manager`, gives each scope that uses another its own
+`package-manager`, and says so in its output and in a comment above the key.
 
-`init` writes `js.test = "script"` only when every JS scope's `package.json`
-has a `test` script; the placeholder `npm init` writes
-(`echo "Error: no test specified" && exit 1`) counts as none. Otherwise it
-writes `"none"`, names the scopes without one in its output and in a comment
-above the key, and leaves it to you to add the script and switch it back.
+`init` writes `js.test = "script"` when any JS scope's `package.json` has a
+`test` script; the placeholder `npm init` writes
+(`echo "Error: no test specified" && exit 1`) counts as none. Each scope
+without one gets its own `test = "none"`, and when no scope has one `js.test`
+is `"none"`. Either way `init` names the scopes without one in its output and
+in a comment above the key, and leaves it to you to add the script and switch
+it back.
 
 ```toml
 version = 1
@@ -134,7 +136,7 @@ workspace's `exclude`, or give each workspace its own `rust.scope`.
 | `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome. |
 | `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. When that `tsconfig.json` is solution-style (`references`, with `"files": []` or `"include": []` and no other inputs), `tsc --noEmit` would check no file, so the check runs `tsc -b <tsconfig> --noEmit` instead, which checks every referenced project and needs TypeScript 5.6 or later (an older one fails with TS5094). A `tsconfig.json` that cannot be parsed is an error. Input lists inherited through `extends` count when the base is named by a relative path within the repository; a `tsconfig.json` with `references` whose inputs come from any other base (a package, a path outside the repository or in `node_modules`, an unreadable file, or a chain more than 16 bases deep or 64 `extends` entries in all) is an error, because whether tsc checks any file from it cannot be told. |
 | `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |
-| `js.scope` | array of tables | the root | Packages checked as separate units; see [Scopes](#scopes). |
+| `js.scope` | array of tables | the root | Packages checked as separate units, each of which may override the keys above; see [Scopes](#scopes). |
 
 ### Package manager versions
 
@@ -245,8 +247,32 @@ every scope is an error rather than an unchecked directory.
 |---|---|---|---|
 | `rust.scope.path` | string | required | A Rust workspace directory, relative to the root. |
 | `js.scope.path` | string | required | A package directory, relative to the root. |
+| `js.scope.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `js.package-manager` | This package's package manager, for a monorepo whose packages are locked with different ones. |
+| `js.scope.check` | `"biome"`, `"none"` | `js.check` | This package's format and lint. |
+| `js.scope.typecheck` | `"tsc"`, `"none"` | `js.typecheck` | This package's type check. |
+| `js.scope.test` | `"script"`, `"none"` | `js.test` | This package's tests, for a package whose `test` script cannot run where the others' can (an end-to-end suite against a composed stack). |
 | `python.scope.path` | string | required | A project directory, relative to the root. |
 | `go.scope.path` | string | required | A module directory, relative to the root. |
+
+A `[[js.scope]]` may override any of the `[js]` choices for that package
+alone; a key it leaves out falls back to `[js]`. The overrides change which
+commands the scope's checks run, so a result cached under the old choice is
+not reused, and `vibe-check ci cache-spec` caches the store of every package
+manager some scope uses. One directory listed twice with different overrides
+is an error.
+
+```toml
+[js]
+package-manager = "bun"
+[[js.scope]]
+path = "docs"
+[[js.scope]]
+path = "server/ui"
+package-manager = "npm"
+[[js.scope]]
+path = "e2e"
+test = "none"
+```
 
 Paths may not be absolute or contain `..`. Go is stricter: `./...` stops at a
 nested `go.mod`, so once there is more than one module, every module,

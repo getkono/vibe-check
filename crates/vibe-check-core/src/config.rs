@@ -294,7 +294,106 @@ pub struct JsConfig {
     pub test: JsTest,
     /// Packages checked as separate units. Default: the root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scope: Vec<Scope>,
+    pub scope: Vec<JsScope>,
+}
+
+/// A `[[js.scope]]`: a package checked as its own unit, which may override
+/// any of the `[js]` choices for itself.
+///
+/// The overrides exist because one monorepo's packages need not agree: one
+/// package locked with bun beside another locked with npm, or a package whose
+/// `test` script drives an end-to-end stack that cannot run where another's
+/// unit tests can. Each key left out falls back to `[js]`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct JsScope {
+    /// Repository-relative directory.
+    #[schemars(with = "String")]
+    pub path: Utf8PathBuf,
+    /// Package manager for this scope. Default: `js.package-manager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_manager: Option<PackageManager>,
+    /// Format and lint for this scope. Default: `js.check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<JsCheck>,
+    /// Type check for this scope. Default: `js.typecheck`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typecheck: Option<JsTypecheck>,
+    /// Tests for this scope. Default: `js.test`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<JsTest>,
+}
+
+impl JsScope {
+    /// A scope at `path` that overrides nothing.
+    #[must_use]
+    pub fn at(path: impl Into<Utf8PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            package_manager: None,
+            check: None,
+            typecheck: None,
+            test: None,
+        }
+    }
+
+    /// The overrides alone, for comparing two entries for the same path.
+    const fn overrides(
+        &self,
+    ) -> (
+        Option<PackageManager>,
+        Option<JsCheck>,
+        Option<JsTypecheck>,
+        Option<JsTest>,
+    ) {
+        (self.package_manager, self.check, self.typecheck, self.test)
+    }
+}
+
+/// The JS choices in effect for one unit: a scope's overrides over `[js]`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JsSettings {
+    /// Package manager.
+    pub package_manager: PackageManager,
+    /// Format and lint.
+    pub check: JsCheck,
+    /// Type check.
+    pub typecheck: JsTypecheck,
+    /// Tests.
+    pub test: JsTest,
+}
+
+impl JsConfig {
+    /// The choices in effect for `scope`, or for the root with `None`.
+    #[must_use]
+    pub fn settings(&self, scope: Option<&JsScope>) -> JsSettings {
+        JsSettings {
+            package_manager: scope
+                .and_then(|s| s.package_manager)
+                .unwrap_or(self.package_manager),
+            check: scope.and_then(|s| s.check).unwrap_or(self.check),
+            typecheck: scope.and_then(|s| s.typecheck).unwrap_or(self.typecheck),
+            test: scope.and_then(|s| s.test).unwrap_or(self.test),
+        }
+    }
+
+    /// Every unit this section checks with the choices in effect for it,
+    /// sorted by path with duplicates dropped: the root alone when no scope
+    /// is listed.
+    #[must_use]
+    pub fn units(&self) -> Vec<(Utf8PathBuf, JsSettings)> {
+        if self.scope.is_empty() {
+            return vec![(Utf8PathBuf::from("."), self.settings(None))];
+        }
+        let mut out: Vec<(Utf8PathBuf, JsSettings)> = self
+            .scope
+            .iter()
+            .map(|s| (s.path.clone(), self.settings(Some(s))))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+        out
+    }
 }
 
 /// Python project manager.
@@ -650,12 +749,28 @@ impl Config {
             }
         }
         for ecosystem in Ecosystem::LANGUAGES {
-            for scope in self.scopes(ecosystem).unwrap_or_default() {
-                if scope.path.is_absolute() || scope.path.components().any(|c| c.as_str() == "..") {
+            for path in self.scope_paths(ecosystem).unwrap_or_default() {
+                if path.is_absolute() || path.components().any(|c| c.as_str() == "..") {
                     return Err(ConfigError::Invalid(format!(
-                        "{ecosystem}.scope path `{}` must be repository-relative and \
-                         stay inside the repository",
-                        scope.path
+                        "{ecosystem}.scope path `{path}` must be repository-relative and \
+                         stay inside the repository"
+                    )));
+                }
+            }
+        }
+        if let Some(js) = &self.js {
+            // Two entries for one directory are one unit, so they must not
+            // disagree about how it is checked: either would silently lose.
+            for (i, a) in js.scope.iter().enumerate() {
+                let conflict = js.scope[..i].iter().find(|b| {
+                    path_components(&a.path) == path_components(&b.path)
+                        && a.overrides() != b.overrides()
+                });
+                if let Some(b) = conflict {
+                    return Err(ConfigError::Invalid(format!(
+                        "js.scope `{}` is listed twice with different choices (also as \
+                         `{}`); list it once",
+                        a.path, b.path
                     )));
                 }
             }
@@ -675,18 +790,31 @@ impl Config {
         }
     }
 
-    /// The `[[<ecosystem>.scope]]` entries of a language section, in file
-    /// order; `None` when the section is absent or the ecosystem has no scopes
-    /// (`repo`). An empty list means the root.
+    /// The paths of a language section's `[[<ecosystem>.scope]]` entries, in
+    /// file order; `None` when the section is absent or the ecosystem has no
+    /// scopes (`repo`). An empty list means the root.
     #[must_use]
-    pub fn scopes(&self, ecosystem: Ecosystem) -> Option<&[Scope]> {
+    pub fn scope_paths(&self, ecosystem: Ecosystem) -> Option<Vec<&Utf8Path>> {
+        fn paths(list: &[Scope]) -> Vec<&Utf8Path> {
+            list.iter().map(|s| s.path.as_path()).collect()
+        }
         match ecosystem {
-            Ecosystem::Rust => self.rust.as_ref().map(|c| c.scope.as_slice()),
-            Ecosystem::Js => self.js.as_ref().map(|c| c.scope.as_slice()),
-            Ecosystem::Python => self.python.as_ref().map(|c| c.scope.as_slice()),
-            Ecosystem::Go => self.go.as_ref().map(|c| c.scope.as_slice()),
+            Ecosystem::Rust => self.rust.as_ref().map(|c| paths(&c.scope)),
+            Ecosystem::Js => self
+                .js
+                .as_ref()
+                .map(|c| c.scope.iter().map(|s| s.path.as_path()).collect()),
+            Ecosystem::Python => self.python.as_ref().map(|c| paths(&c.scope)),
+            Ecosystem::Go => self.go.as_ref().map(|c| paths(&c.scope)),
             Ecosystem::Repo => None,
         }
+    }
+
+    /// The `[[go.scope]]` entries, in file order; empty when there are none
+    /// or no `[go]` section.
+    #[must_use]
+    pub fn go_scopes(&self) -> &[Scope] {
+        self.go.as_ref().map_or(&[], |c| c.scope.as_slice())
     }
 
     /// Whether a repository-relative directory lies inside one of the
@@ -696,16 +824,14 @@ impl Config {
     /// no section it covers nothing.
     #[must_use]
     pub fn covers(&self, ecosystem: Ecosystem, dir: &Utf8Path) -> bool {
-        let Some(scopes) = self.scopes(ecosystem) else {
+        let Some(scopes) = self.scope_paths(ecosystem) else {
             return false;
         };
         if scopes.is_empty() {
             return true;
         }
         let dir = path_components(dir);
-        scopes
-            .iter()
-            .any(|s| dir.starts_with(&path_components(&s.path)))
+        scopes.iter().any(|s| dir.starts_with(&path_components(s)))
     }
 
     /// The JSON Schema of this file, pretty-printed.
@@ -862,6 +988,91 @@ until = 2027-01-15
         assert!(Config::parse("version = 1\n[go]\n[[go.scope]]\npath = \"../x\"\n").is_err());
         assert!(Config::parse("version = 1\n[go]\n[[go.scope]]\npath = \"/x\"\n").is_err());
         assert!(Config::parse("version = 1\n[go]\n[[go.scope]]\npath = \"svc\"\n").is_ok());
+    }
+
+    #[test]
+    fn a_js_scope_overrides_the_section_and_falls_back_to_it() {
+        let config = Config::parse(
+            "version = 1\n[js]\npackage-manager = \"bun\"\ntest = \"script\"\n\
+             [[js.scope]]\npath = \"web\"\n\
+             [[js.scope]]\npath = \"e2e\"\npackage-manager = \"npm\"\ncheck = \"none\"\n\
+             typecheck = \"none\"\ntest = \"none\"\n",
+        )
+        .unwrap();
+        let js = config.js.unwrap();
+        let units = js.units();
+        let paths: Vec<&str> = units.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["e2e", "web"]);
+        assert_eq!(
+            units[0].1,
+            JsSettings {
+                package_manager: PackageManager::Npm,
+                check: JsCheck::None,
+                typecheck: JsTypecheck::None,
+                test: JsTest::None,
+            }
+        );
+        assert_eq!(units[1].1, js.settings(None), "no override is the section");
+        assert_eq!(
+            JsConfig {
+                scope: Vec::new(),
+                ..js
+            }
+            .units(),
+            [(Utf8PathBuf::from("."), js_defaults())],
+            "no scope is the root, under the section"
+        );
+    }
+
+    fn js_defaults() -> JsSettings {
+        JsSettings {
+            package_manager: PackageManager::Bun,
+            check: JsCheck::Biome,
+            typecheck: JsTypecheck::Tsc,
+            test: JsTest::Script,
+        }
+    }
+
+    #[test]
+    fn a_js_scope_rejects_unknown_keys_and_other_scopes_take_no_overrides() {
+        for text in [
+            "version = 1\n[js]\n[[js.scope]]\npath = \"a\"\nmanager = \"npm\"\n",
+            "version = 1\n[rust]\n[[rust.scope]]\npath = \"a\"\ntest = \"cargo\"\n",
+            "version = 1\n[python]\n[[python.scope]]\npath = \"a\"\ntest = \"none\"\n",
+        ] {
+            let err = Config::parse(text).unwrap_err();
+            assert!(
+                err.to_string().contains("unknown field"),
+                "{text:?} gave {err}"
+            );
+        }
+        assert!(
+            Config::parse("version = 1\n[js]\n[[js.scope]]\npath = \"a\"\ntest = \"jest\"\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn one_js_directory_listed_twice_must_not_disagree() {
+        let err = Config::parse(
+            "version = 1\n[js]\n[[js.scope]]\npath = \"web\"\n\
+             [[js.scope]]\npath = \"./web\"\ntest = \"none\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("listed twice"), "{err}");
+        assert!(
+            Config::parse(
+                "version = 1\n[js]\n[[js.scope]]\npath = \"web\"\ntest = \"none\"\n\
+                 [[js.scope]]\npath = \"web\"\ntest = \"none\"\n",
+            )
+            .is_ok(),
+            "an exact repeat is harmless"
+        );
+        assert!(
+            Config::parse("version = 1\n[js]\n[[js.scope]]\npath = \"../web\"\n").is_err(),
+            "js scope paths stay inside the repository"
+        );
     }
 
     #[test]
