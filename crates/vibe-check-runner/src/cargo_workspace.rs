@@ -1,0 +1,759 @@
+//! Which members of a Cargo workspace declare a `rust-version`.
+//!
+//! `rust.msrv` builds every member at the `rust-version` it declares, and
+//! cargo-hack refuses `--rust-version` outright on a member that declares
+//! none. A member without one promises no floor, so it is excluded by name:
+//! [`exclude_without_rust_version`] reads the scope's `Cargo.toml` and its
+//! members' manifests and returns the `--exclude NAME` arguments.
+//!
+//! The manifests are the pull request's own content, so they are read with
+//! a size cap, the member globs are walked with a cap on what they visit, and
+//! a member path that leaves the workspace root is refused: in its text (`..`
+//! or absolute), and on disk, where a symbolic link anywhere along a
+//! manifest's path or a literal glob component's path must resolve under the
+//! root. The walk itself never follows a link it lists. A manifest that
+//! cannot be read or parsed is an error naming it, never a member without a
+//! `rust-version`: that would quietly drop it from the check. And a workspace
+//! where no member declares one is an error too, because excluding every
+//! member would leave a check that builds nothing and passes.
+//!
+//! Membership itself stays cargo's: the step keeps `--workspace` and only
+//! subtracts. A member this reading misses (one cargo adds implicitly as a
+//! path dependency, say) is still built, and if it declares no
+//! `rust-version` cargo-hack fails on it, which blocks rather than passes.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+
+use camino::{Utf8Path, Utf8PathBuf};
+
+/// The largest manifest read; a larger one is an error.
+pub const MANIFEST_CAP: u64 = 1024 * 1024;
+
+/// The most directories a member glob may visit, and the most members.
+pub const VISIT_CAP: usize = 10_000;
+
+/// How deep a `**` member glob descends.
+const DEPTH_CAP: usize = 16;
+
+/// One workspace member, as its manifest declares it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Member {
+    name: String,
+    has_rust_version: bool,
+}
+
+/// `--exclude NAME` for each member of the workspace rooted at `root` that
+/// declares no `rust-version`, sorted by name.
+///
+/// # Errors
+///
+/// A manifest that cannot be read or parsed, a member path that leaves the
+/// root, a glob too large to walk, a `rust-version.workspace = true` with no
+/// workspace value to inherit, or no member declaring a `rust-version`.
+pub fn exclude_without_rust_version(root: &Utf8Path) -> Result<Vec<String>, String> {
+    let members = members(root)?;
+    if !members.iter().any(|m| m.has_rust_version) {
+        return Err(format!(
+            "no workspace member declares a rust-version ({} member(s) read), so rust.msrv \
+             would build nothing; declare one, or turn rust.msrv off",
+            members.len()
+        ));
+    }
+    let skipped: BTreeSet<&str> = members
+        .iter()
+        .filter(|m| !m.has_rust_version)
+        .map(|m| m.name.as_str())
+        .collect();
+    Ok(skipped
+        .into_iter()
+        .flat_map(|name| ["--exclude".to_owned(), name.to_owned()])
+        .collect())
+}
+
+/// Every member of the workspace rooted at `root`: the root package, if
+/// any, and each `workspace.members` entry not under a `workspace.exclude`.
+fn members(root: &Utf8Path) -> Result<Vec<Member>, String> {
+    let base = root
+        .canonicalize_utf8()
+        .map_err(|e| format!("cannot resolve the workspace root {root}: {e}"))?;
+    let root_manifest = read_manifest(root, &base, Utf8Path::new("Cargo.toml"))?;
+    let workspace = table(&root_manifest, "workspace", "Cargo.toml")?;
+    let inherited = match workspace {
+        Some(ws) => match table(ws, "package", "Cargo.toml")? {
+            Some(package) => package.contains_key("rust-version"),
+            None => false,
+        },
+        None => false,
+    };
+    let mut out = Vec::new();
+    if root_manifest.contains_key("package") {
+        out.push(member(&root_manifest, "Cargo.toml", inherited)?);
+    }
+    let Some(workspace) = workspace else {
+        if out.is_empty() {
+            return Err("Cargo.toml declares neither [package] nor [workspace]".to_owned());
+        }
+        return Ok(out);
+    };
+    let excluded = strings(workspace, "exclude")?
+        .iter()
+        .map(|e| relative(e))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut dirs = BTreeSet::new();
+    let mut visited = 0;
+    for pattern in strings(workspace, "members")? {
+        let path = relative(&pattern)?;
+        if is_glob(&pattern) {
+            for dir in glob(root, &base, &path, &mut visited)? {
+                let excluded = excluded.iter().any(|e| dir.starts_with(e));
+                if !excluded && root.join(&dir).join("Cargo.toml").is_file() {
+                    dirs.insert(dir);
+                }
+            }
+        } else {
+            dirs.insert(path);
+        }
+        if dirs.len() > VISIT_CAP {
+            return Err(format!(
+                "the workspace has more than {VISIT_CAP} members; vibe-check reads no more"
+            ));
+        }
+    }
+    // The root package is listed already; a `members = ["."]` names it again.
+    dirs.remove(Utf8Path::new(""));
+    for dir in dirs {
+        let manifest = dir.join("Cargo.toml");
+        let parsed = read_manifest(root, &base, &manifest)?;
+        out.push(member(&parsed, manifest.as_str(), inherited)?);
+    }
+    Ok(out)
+}
+
+/// A member's name, and whether it declares a `rust-version` of its own or
+/// inherits one the workspace declares.
+fn member(manifest: &toml::Table, path: &str, inherited: bool) -> Result<Member, String> {
+    let Some(package) = table(manifest, "package", path)? else {
+        return Err(format!("workspace member {path} has no [package]"));
+    };
+    let name = package
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| format!("{path} has no package.name"))?
+        .to_owned();
+    let has_rust_version = match package.get("rust-version") {
+        None => false,
+        Some(toml::Value::String(_)) => true,
+        Some(toml::Value::Table(t))
+            if t.len() == 1 && t.get("workspace") == Some(&toml::Value::Boolean(true)) =>
+        {
+            if !inherited {
+                return Err(format!(
+                    "{path} inherits rust-version from the workspace, which declares none \
+                     in [workspace.package]"
+                ));
+            }
+            true
+        }
+        Some(_) => {
+            return Err(format!(
+                "{path} has a package.rust-version cargo cannot read"
+            ));
+        }
+    };
+    Ok(Member {
+        name,
+        has_rust_version,
+    })
+}
+
+/// Read and parse `root/path`, refusing one over [`MANIFEST_CAP`] and one
+/// that resolves outside `base`, the canonical root.
+fn read_manifest(root: &Utf8Path, base: &Utf8Path, path: &Utf8Path) -> Result<toml::Table, String> {
+    let real = inside(root, base, path)?;
+    let file = std::fs::File::open(real).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let mut text = String::new();
+    file.take(MANIFEST_CAP + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if text.len() as u64 > MANIFEST_CAP {
+        return Err(format!("{path} is larger than {MANIFEST_CAP} bytes"));
+    }
+    text.parse::<toml::Table>()
+        .map_err(|e| format!("cannot parse {path}: {}", e.message()))
+}
+
+/// `key` in `parent`, which must be a table if present.
+fn table<'a>(
+    parent: &'a toml::Table,
+    key: &str,
+    path: &str,
+) -> Result<Option<&'a toml::Table>, String> {
+    match parent.get(key) {
+        None => Ok(None),
+        Some(toml::Value::Table(t)) => Ok(Some(t)),
+        Some(_) => Err(format!("{path}: `{key}` is not a table")),
+    }
+}
+
+/// `key` in `parent`, an array of strings, empty if absent.
+fn strings(parent: &toml::Table, key: &str) -> Result<Vec<String>, String> {
+    let Some(value) = parent.get(key) else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| format!("Cargo.toml: workspace.{key} is not an array of strings"))
+}
+
+/// A member or exclude path, normalised, that stays under the root.
+fn relative(path: &str) -> Result<Utf8PathBuf, String> {
+    let mut out = Utf8PathBuf::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                return Err(format!(
+                    "workspace path `{path}` leaves the workspace root; vibe-check reads only \
+                     members under it"
+                ));
+            }
+            part if part.contains(':') => {
+                return Err(format!("workspace path `{path}` is not relative"));
+            }
+            part => out.push(part),
+        }
+    }
+    if path.starts_with(['/', '\\']) {
+        return Err(format!("workspace path `{path}` is not relative"));
+    }
+    Ok(out)
+}
+
+/// `root/path` with every symbolic link resolved, which must stay under
+/// `base`, the canonical root: a link in the checkout may point anywhere on
+/// the host, and the manifests are untrusted.
+fn inside(root: &Utf8Path, base: &Utf8Path, path: &Utf8Path) -> Result<Utf8PathBuf, String> {
+    let real = root
+        .join(path)
+        .canonicalize_utf8()
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if real.starts_with(base) {
+        Ok(real)
+    } else {
+        Err(format!(
+            "workspace path `{path}` resolves outside the workspace root through a symbolic \
+             link; vibe-check reads only members under it"
+        ))
+    }
+}
+
+fn is_glob(pattern: &str) -> bool {
+    pattern.contains(['*', '?', '['])
+}
+
+/// The directories under `root` that `pattern` matches, relative to `root`.
+/// `*` and `?` match within one component and `**` any number of them;
+/// a character class is refused rather than guessed at.
+fn glob(
+    root: &Utf8Path,
+    base: &Utf8Path,
+    pattern: &Utf8Path,
+    visited: &mut usize,
+) -> Result<BTreeSet<Utf8PathBuf>, String> {
+    if pattern.as_str().contains('[') {
+        return Err(format!(
+            "workspace member glob `{pattern}` uses a character class, which vibe-check \
+             does not resolve; list the members instead"
+        ));
+    }
+    let mut current = BTreeSet::from([Utf8PathBuf::new()]);
+    for part in pattern.components().map(|c| c.as_str()) {
+        let mut next = BTreeSet::new();
+        for dir in &current {
+            if part == "**" {
+                descend(root, dir, 0, visited, &mut next)?;
+            } else if is_glob(part) {
+                for name in children(root, dir, visited)? {
+                    if wildcard(part, &name) {
+                        next.insert(dir.join(name));
+                    }
+                }
+            } else {
+                // A literal component is followed even through a link, so
+                // where it resolves is checked before anything under it is
+                // listed; one that does not exist matches nothing.
+                let path = dir.join(part);
+                if root.join(&path).symlink_metadata().is_ok()
+                    && inside(root, base, &path)?.is_dir()
+                {
+                    next.insert(path);
+                }
+            }
+        }
+        current = next;
+    }
+    Ok(current)
+}
+
+/// `dir` and every directory under it, to [`DEPTH_CAP`].
+fn descend(
+    root: &Utf8Path,
+    dir: &Utf8Path,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut BTreeSet<Utf8PathBuf>,
+) -> Result<(), String> {
+    out.insert(dir.to_owned());
+    if depth >= DEPTH_CAP {
+        return Ok(());
+    }
+    for name in children(root, dir, visited)? {
+        descend(root, &dir.join(name), depth + 1, visited, out)?;
+    }
+    Ok(())
+}
+
+/// The names of the directories in `root/dir`, sorted, symbolic links left
+/// out so a link cannot loop a walk, and `.git` and `target` left out so a
+/// `**` does not spend the visit cap on them.
+fn children(root: &Utf8Path, dir: &Utf8Path, visited: &mut usize) -> Result<Vec<String>, String> {
+    let full = root.join(dir);
+    let entries = full
+        .read_dir_utf8()
+        .map_err(|e| format!("cannot list {dir} for a workspace member glob: {e}"))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {dir}: {e}"))?;
+        *visited += 1;
+        if *visited > VISIT_CAP {
+            return Err(format!(
+                "the workspace member globs visit more than {VISIT_CAP} entries; list the \
+                 members instead"
+            ));
+        }
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && !matches!(entry.file_name(), "target" | ".git") {
+            names.push(entry.file_name().to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Whether `name` matches `pattern`, where `*` matches any run of
+/// characters and `?` any one.
+fn wildcard(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        match p.get(pi) {
+            Some('?') => {
+                pi += 1;
+                ni += 1;
+            }
+            Some('*') => {
+                star = Some((pi, ni));
+                pi += 1;
+            }
+            Some(c) if *c == n[ni] => {
+                pi += 1;
+                ni += 1;
+            }
+            _ => match star {
+                Some((sp, sn)) => {
+                    pi = sp + 1;
+                    ni = sn + 1;
+                    star = Some((sp, sn + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    fn excludes(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
+        let dir = tree(files);
+        exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap())
+    }
+
+    fn versioned(name: &str) -> String {
+        format!("[package]\nname = \"{name}\"\nrust-version = \"1.80\"\n")
+    }
+
+    fn unversioned(name: &str) -> String {
+        format!("[package]\nname = \"{name}\"\n")
+    }
+
+    #[test]
+    fn members_without_a_rust_version_are_excluded_by_name() {
+        let (a, b, c) = (versioned("a"), unversioned("b-ffi"), unversioned("c"));
+        let got = excludes(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\", \"tools/c\"]\n",
+            ),
+            ("crates/a/Cargo.toml", &a),
+            ("crates/b/Cargo.toml", &b),
+            ("tools/c/Cargo.toml", &c),
+        ]);
+        assert_eq!(got.unwrap(), ["--exclude", "b-ffi", "--exclude", "c"]);
+    }
+
+    #[test]
+    fn a_workspace_where_every_member_declares_one_excludes_nothing() {
+        let (a, b) = (versioned("a"), versioned("b"));
+        let got = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+            ("a/Cargo.toml", &a),
+            ("b/Cargo.toml", &b),
+        ]);
+        assert_eq!(got.unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_inherited_rust_version_counts_only_where_the_workspace_declares_one() {
+        let member = "[package]\nname = \"a\"\nrust-version.workspace = true\n";
+        let other = unversioned("b");
+        let got = excludes(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"a\", \"b\"]\n[workspace.package]\nrust-version = \"1.80\"\n",
+            ),
+            ("a/Cargo.toml", member),
+            ("b/Cargo.toml", &other),
+        ]);
+        assert_eq!(got.unwrap(), ["--exclude", "b"]);
+
+        let err = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+            ("a/Cargo.toml", member),
+        ])
+        .unwrap_err();
+        assert!(err.contains("a/Cargo.toml inherits rust-version"), "{err}");
+    }
+
+    #[test]
+    fn the_root_package_is_a_member() {
+        let root = format!(
+            "{}[workspace]\nmembers = [\".\", \"x\"]\n",
+            versioned("root")
+        );
+        let x = unversioned("x");
+        let got = excludes(&[("Cargo.toml", &root), ("x/Cargo.toml", &x)]);
+        assert_eq!(got.unwrap(), ["--exclude", "x"]);
+
+        let single = excludes(&[("Cargo.toml", &versioned("solo"))]);
+        assert_eq!(single.unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn no_member_with_a_rust_version_is_an_error_not_an_empty_check() {
+        let (a, b) = (unversioned("a"), unversioned("b"));
+        let err = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"*\"]\n"),
+            ("a/Cargo.toml", &a),
+            ("b/Cargo.toml", &b),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("no workspace member declares a rust-version"),
+            "{err}"
+        );
+        assert!(err.contains("2 member(s)"), "{err}");
+
+        let err = excludes(&[("Cargo.toml", &unversioned("solo"))]).unwrap_err();
+        assert!(err.contains("no workspace member declares"), "{err}");
+    }
+
+    #[test]
+    fn an_unreadable_or_unparsable_manifest_is_an_error_naming_it() {
+        let a = versioned("a");
+        let err = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n"),
+            ("a/Cargo.toml", &a),
+            ("b/Cargo.toml", "[package\nname = "),
+        ])
+        .unwrap_err();
+        assert!(err.starts_with("cannot parse b/Cargo.toml"), "{err}");
+
+        let err = excludes(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"a\", \"missing\"]\n",
+            ),
+            ("a/Cargo.toml", &a),
+        ])
+        .unwrap_err();
+        assert!(err.starts_with("cannot read missing/Cargo.toml"), "{err}");
+
+        let err = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+            ("a/Cargo.toml", "[package]\nrust-version = \"1.80\"\n"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("a/Cargo.toml has no package.name"), "{err}");
+
+        let err = excludes(&[("Cargo.toml", "[workspace]\nmembers = \"a\"\n")]).unwrap_err();
+        assert!(err.contains("workspace.members is not an array"), "{err}");
+    }
+
+    #[test]
+    fn a_manifest_over_the_cap_is_refused_unread() {
+        let big = format!(
+            "{}# {}\n",
+            versioned("a"),
+            "x".repeat(MANIFEST_CAP as usize)
+        );
+        let err = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+            ("a/Cargo.toml", &big),
+        ])
+        .unwrap_err();
+        assert!(err.contains("a/Cargo.toml is larger than"), "{err}");
+    }
+
+    #[test]
+    fn members_outside_the_root_are_refused() {
+        for members in ["\"../other\"", "\"/abs\"", "\"a/../../x\""] {
+            let root = format!("[workspace]\nmembers = [{members}]\n");
+            let err = excludes(&[("Cargo.toml", &root)]).unwrap_err();
+            assert!(
+                err.contains("leaves the workspace root") || err.contains("is not relative"),
+                "{members}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn globs_skip_excluded_and_manifestless_directories() {
+        let (a, b) = (versioned("a"), unversioned("b"));
+        let got = excludes(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/b\"]\n",
+            ),
+            ("crates/a/Cargo.toml", &a),
+            ("crates/b/Cargo.toml", &b),
+            ("crates/notes/README", "not a crate"),
+        ]);
+        assert_eq!(got.unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn recursive_and_partial_globs_resolve() {
+        let (a, b, c) = (versioned("a"), unversioned("b"), unversioned("c"));
+        let got = excludes(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"nested/**\", \"lib-?\"]\n",
+            ),
+            ("nested/deep/a/Cargo.toml", &a),
+            ("nested/b/Cargo.toml", &b),
+            ("lib-c/Cargo.toml", &c),
+        ]);
+        assert_eq!(got.unwrap(), ["--exclude", "b", "--exclude", "c"]);
+    }
+
+    #[test]
+    fn character_classes_are_refused_rather_than_guessed() {
+        let err =
+            excludes(&[("Cargo.toml", "[workspace]\nmembers = [\"crates/[ab]\"]\n")]).unwrap_err();
+        assert!(err.contains("character class"), "{err}");
+    }
+
+    #[test]
+    fn more_members_than_the_cap_is_an_error() {
+        let list = (0..=VISIT_CAP)
+            .map(|i| format!("\"m{i}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let root = format!("[workspace]\nmembers = [{list}]\n");
+        let err = excludes(&[("Cargo.toml", &root)]).unwrap_err();
+        assert!(
+            err.contains(&format!("more than {VISIT_CAP} members")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_glob_visiting_more_entries_than_the_cap_is_an_error() {
+        let dir = tree(&[("Cargo.toml", "[workspace]\nmembers = [\"big/*\"]\n")]);
+        let big = dir.path().join("big");
+        std::fs::create_dir(&big).unwrap();
+        for i in 0..=VISIT_CAP {
+            std::fs::write(big.join(i.to_string()), "").unwrap();
+        }
+        let err =
+            exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap()).unwrap_err();
+        assert!(
+            err.contains(&format!("visit more than {VISIT_CAP} entries")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_recursive_glob_stops_at_the_depth_cap() {
+        let at_cap = format!("nested/{}", vec!["d"; DEPTH_CAP].join("/"));
+        let past_cap = format!("{at_cap}/d");
+        let (a, edge, deep) = (versioned("a"), unversioned("edge"), unversioned("deep"));
+        let got = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"nested/**\"]\n"),
+            ("nested/a/Cargo.toml", &a),
+            (&format!("{at_cap}/Cargo.toml"), &edge),
+            (&format!("{past_cap}/Cargo.toml"), &deep),
+        ]);
+        assert_eq!(got.unwrap(), ["--exclude", "edge"]);
+    }
+
+    #[test]
+    fn a_recursive_glob_does_not_walk_git_or_target() {
+        let (a, t, g) = (versioned("a"), unversioned("t"), unversioned("g"));
+        let got = excludes(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"**\"]\n"),
+            ("a/Cargo.toml", &a),
+            ("target/t/Cargo.toml", &t),
+            (".git/g/Cargo.toml", &g),
+        ]);
+        assert_eq!(got.unwrap(), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_glob_does_not_walk_a_symlinked_directory() {
+        let (a, b) = (versioned("a"), unversioned("b"));
+        let dir = tree(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/a/Cargo.toml", &a),
+            ("elsewhere/b/Cargo.toml", &b),
+        ]);
+        std::os::unix::fs::symlink(
+            dir.path().join("elsewhere/b"),
+            dir.path().join("crates/link"),
+        )
+        .unwrap();
+        let got = exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap());
+        assert_eq!(got.unwrap(), Vec::<String>::new());
+    }
+
+    /// A workspace whose `link` is a symbolic link to `target`, and the
+    /// result of reading it.
+    #[cfg(unix)]
+    fn linked(
+        files: &[(&str, &str)],
+        link: &str,
+        target: &Utf8Path,
+    ) -> Result<Vec<String>, String> {
+        let dir = tree(files);
+        let at = dir.path().join(link);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, at).unwrap();
+        exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_resolve_outside_the_root_through_a_link_are_refused() {
+        let a = versioned("a");
+        let outside = tree(&[("x/Cargo.toml", &unversioned("x"))]);
+        let x = Utf8Path::from_path(outside.path()).unwrap().join("x");
+
+        // A literal member that is a link to a directory outside.
+        let err = linked(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"m\"]\n"),
+                ("a/Cargo.toml", &a),
+            ],
+            "m",
+            &x,
+        )
+        .unwrap_err();
+        assert!(err.contains("`m/Cargo.toml` resolves outside"), "{err}");
+
+        // A literal glob component that is a link: refused before it is listed.
+        let err = linked(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"link/*\"]\n"),
+                ("a/Cargo.toml", &a),
+            ],
+            "link",
+            &x,
+        )
+        .unwrap_err();
+        assert!(err.contains("`link` resolves outside"), "{err}");
+
+        // A member manifest that is itself a link to a file outside.
+        let err = linked(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"m\"]\n"),
+                ("a/Cargo.toml", &a),
+            ],
+            "m/Cargo.toml",
+            &x.join("Cargo.toml"),
+        )
+        .unwrap_err();
+        assert!(err.contains("`m/Cargo.toml` resolves outside"), "{err}");
+
+        // The same, found by a glob rather than listed.
+        let err = linked(
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+                ("crates/a/Cargo.toml", &a),
+            ],
+            "crates/m/Cargo.toml",
+            &x.join("Cargo.toml"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("`crates/m/Cargo.toml` resolves outside"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_stays_under_the_root_is_read() {
+        let (a, b) = (versioned("a"), unversioned("b"));
+        let dir = tree(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"alias\"]\n"),
+            ("a/Cargo.toml", &a),
+            ("real/b/Cargo.toml", &b),
+        ]);
+        std::os::unix::fs::symlink(dir.path().join("real/b"), dir.path().join("alias")).unwrap();
+        let got = exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap());
+        assert_eq!(got.unwrap(), ["--exclude", "b"]);
+    }
+
+    #[test]
+    fn wildcards_match_within_a_name() {
+        assert!(wildcard("*", "anything"));
+        assert!(wildcard("vibe-*", "vibe-check"));
+        assert!(wildcard("a*c", "abbbc"));
+        assert!(wildcard("?b", "ab"));
+        assert!(!wildcard("?b", "abb"));
+        assert!(!wildcard("vibe-*", "check"));
+        assert!(wildcard("*-ffi*", "geo-ffi"));
+    }
+}
