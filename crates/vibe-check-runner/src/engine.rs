@@ -451,12 +451,22 @@ impl Engine {
         self.prepared.head.as_ref().map(|h| h.sha.as_str())
     }
 
-    /// Files a check reads, repository-relative.
+    /// Files a check reads, repository-relative: what its cache key hashes.
     fn input_files(&self, def: &CheckDef) -> Vec<Utf8PathBuf> {
         self.prepared
             .tracked
             .iter()
             .filter(|p| def.inputs.matches(&def.scope, p))
+            .cloned()
+            .collect()
+    }
+
+    /// The inputs [`Arg::Files`] passes to the tool: those it works on, not
+    /// the configuration it finds itself (see [`Inputs::operand`]).
+    fn operands(def: &CheckDef, inputs: &[Utf8PathBuf]) -> Vec<Utf8PathBuf> {
+        inputs
+            .iter()
+            .filter(|p| def.inputs.operand(&def.scope, p))
             .cloned()
             .collect()
     }
@@ -926,8 +936,7 @@ impl Engine {
                 return;
             }
         };
-        let files: Vec<Utf8PathBuf> = self
-            .input_files(def)
+        let files: Vec<Utf8PathBuf> = Self::operands(def, &self.input_files(def))
             .into_iter()
             .filter(|f| at_base.contains(f))
             .collect();
@@ -1051,7 +1060,8 @@ impl Engine {
             result
         };
 
-        let files = self.input_files(def);
+        let inputs = self.input_files(def);
+        let files = Self::operands(def, &inputs);
         if def.steps.iter().any(|s| s.args.contains(&Arg::Files)) && files.is_empty() {
             return make(Outcome::Pass, "no matching files".to_owned());
         }
@@ -1060,7 +1070,9 @@ impl Engine {
             None
         } else {
             let (hashed, range) = match def.inputs {
-                Inputs::Files { .. } | Inputs::Repository => (self.hash_files(&files), None),
+                Inputs::Files { .. } | Inputs::Scope { .. } | Inputs::Repository => {
+                    (self.hash_files(&inputs), None)
+                }
                 Inputs::CommitRange => (
                     Vec::new(),
                     self.prepared

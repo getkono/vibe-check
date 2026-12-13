@@ -8,6 +8,33 @@
 //! check. Checks whose result
 //! depends on the outside world (advisory databases) have no key at all and
 //! always run.
+//!
+//! The input files are a superset of every file the tool can read. A key that
+//! misses one is a cache that fails open: a cached pass is served for a tree
+//! the tool would fail, as a stale `js.biome` pass hid an unformatted
+//! workflow file, which biome formats and a JS extension list left out.
+//! So each catalogue entry's [`Inputs`] is chosen by the tool's file set:
+//!
+//! - A tool given its files as arguments, or one that reads a fixed set of
+//!   extensions whatever the project configures, keys on those extensions
+//!   plus the configuration it finds by walking up ([`Inputs::Files`]):
+//!   shellcheck (`.shellcheckrc`), shfmt (`.editorconfig`), taplo (its
+//!   configuration is TOML), gofmt (none), and actionlint and zizmor, which
+//!   read YAML anywhere in the repository (local actions' `action.yml`).
+//!   Only the extension-matched files are passed as arguments; the
+//!   configuration is hashed, never handed to the tool as a file to check.
+//! - A tool whose file set the project configures keys on every file in its
+//!   scope, plus the configuration and ignore files above it
+//!   ([`Inputs::Scope`]): biome, ruff.
+//! - A tool that compiles, tests, installs, or follows paths out of its
+//!   scope keys on the repository ([`Inputs::Repository`]): cargo's checks
+//!   (`cargo fmt --all` formats local path dependencies wherever they sit),
+//!   golangci-lint, the type checkers and test runners, typos, freshness.
+//!
+//! Where the tool's reach is in doubt, the wider set wins: a needless miss
+//! costs a run, a needless hit costs a missed failure. A change to a
+//! catalogue entry's inputs changes its definition, which the key hashes, so
+//! widening one never serves a pass cached under the narrower set.
 
 use camino::Utf8PathBuf;
 
@@ -142,14 +169,63 @@ mod tests {
             assert_ne!(base, key_over(&clippy, &changed(outside)), "{outside}");
         }
 
+        // `cargo fmt --all` formats the scope's path dependencies, which may
+        // be anywhere.
         let fmt = def("rust.fmt", config);
         let base = key_over(&fmt, &tree);
-        assert_ne!(base, key_over(&fmt, &changed("rustfmt.toml")));
-        assert_eq!(
-            base,
-            key_over(&fmt, &changed("crates/b/src/lib.rs")),
-            "another scope's sources are not formatting inputs"
-        );
+        for outside in ["rustfmt.toml", "shared/src/lib.rs"] {
+            assert_ne!(base, key_over(&fmt, &changed(outside)), "{outside}");
+        }
+    }
+
+    /// The tree with `path` set to hash `hash`, added when absent.
+    fn with_file(
+        tree: &[(&'static str, &'static str)],
+        path: &'static str,
+        hash: &'static str,
+    ) -> Vec<(&'static str, &'static str)> {
+        let mut out: Vec<_> = tree.iter().copied().filter(|(p, _)| *p != path).collect();
+        out.push((path, hash));
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn each_widened_key_moves_with_a_non_code_file_its_tool_reads() {
+        let config = "version = 1\n\
+             [js]\n[[js.scope]]\npath = \"web\"\n\
+             [python]\n[[python.scope]]\npath = \"tools\"\n\
+             [repo]\nactions = [\"actionlint\", \"zizmor\"]\n\
+             shell = [\"shellcheck\", \"shfmt\"]\n";
+        let tree = [
+            ("web/src/index.ts", "1"),
+            ("tools/a.py", "1"),
+            ("bin/run.sh", "1"),
+            (".github/workflows/ci.yml", "1"),
+        ];
+        for (check, read) in [
+            // The trial's miss: biome formats YAML.
+            ("js.biome", "web/.github/workflows/ci.yml"),
+            ("js.biome", "web/docs/guide.md"),
+            ("js.biome", "biome.json"),
+            ("js.biome", ".editorconfig"),
+            ("python.format", "tools/notebook.ipynb"),
+            ("python.format", ".ruff.toml"),
+            ("python.lint", "tools/notebook.ipynb"),
+            ("python.lint", "pyproject.toml"),
+            ("repo.actionlint", "actions/setup/action.yml"),
+            ("repo.actionlint", ".shellcheckrc"),
+            ("repo.zizmor", "action.yml"),
+            ("repo.zizmor", ".github/dependabot.yml"),
+            ("repo.shellcheck", ".shellcheckrc"),
+            ("repo.shfmt", ".editorconfig"),
+        ] {
+            let def = def(check, config);
+            let before = key_over(&def, &with_file(&tree, read, "1"));
+            let after = key_over(&def, &with_file(&tree, read, "2"));
+            assert!(before.is_some(), "{check} is cacheable");
+            assert_ne!(before, after, "{check} reads {read}");
+        }
     }
 
     #[test]
