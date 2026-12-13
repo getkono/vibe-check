@@ -785,6 +785,13 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
         // the same shape do not fail the run, and a new one must not block
         // a run whose every error is pre-existing. pyright has no line
         // format, only its JSON document.
+        //
+        // ty's `terminal.error-on-warning` makes a warning fail the run, and
+        // a warning is not a finding here: a new one beside pre-existing
+        // errors would fail the run while the baseline saw nothing new and
+        // reported it PreExisting. `--config` outranks every configuration
+        // file, so the exit code means "an error" whatever the repo sets.
+        // mypy has no counterpart: its warnings are printed as errors.
         let typecheck: Option<(&[&str], OutputFormat)> = match py.typecheck {
             PythonTypecheck::None => None,
             PythonTypecheck::Mypy => Some((
@@ -795,7 +802,15 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
                 Some((&["run", "pyright", "--outputjson"], OutputFormat::Pyright))
             }
             PythonTypecheck::Ty => Some((
-                &["run", "ty", "check", "--output-format", "concise"],
+                &[
+                    "run",
+                    "ty",
+                    "check",
+                    "--output-format",
+                    "concise",
+                    "--config",
+                    "terminal.error-on-warning=false",
+                ],
                 OutputFormat::LocatedErrors,
             )),
         };
@@ -1371,7 +1386,8 @@ command = ["cargo", "run", "--", "schema"]
             output("ty"),
             (
                 OutputFormat::LocatedErrors,
-                "uv run ty check --output-format concise".to_owned()
+                "uv run ty check --output-format concise --config terminal.error-on-warning=false"
+                    .to_owned()
             )
         );
     }
