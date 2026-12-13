@@ -274,6 +274,13 @@ pub fn plan_human(planned: &[PlannedCheck]) -> String {
         for step in &p.def.steps {
             let _ = writeln!(out, "    $ {}", step.display());
         }
+        for step in &p.def.solution_steps {
+            let _ = writeln!(
+                out,
+                "    $ {}  (instead, for a solution-style project)",
+                step.display()
+            );
+        }
     }
     let _ = writeln!(out, "{} check(s) planned", planned.len());
     out
