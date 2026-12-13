@@ -956,7 +956,23 @@ impl Provisioner {
     /// at `scope`.
     #[must_use]
     pub fn via_mise(&self, scope: &Utf8Path, tool: Option<&str>) -> bool {
-        self.mise_spec(scope, tool).is_some()
+        self.via_mise_with(scope, tool, &[])
+    }
+
+    /// [`Self::via_mise`] for a program that also runs the programs of the
+    /// tools in `with`: whether any of them is provided through mise.
+    #[must_use]
+    pub fn via_mise_with(&self, scope: &Utf8Path, tool: Option<&str>, with: &[String]) -> bool {
+        !self.mise_specs(scope, tool, with).is_empty()
+    }
+
+    /// The tools `mise exec` is told to provide: `tool`'s, then each of
+    /// `with`'s, leaving out those that run directly.
+    fn mise_specs(&self, scope: &Utf8Path, tool: Option<&str>, with: &[String]) -> Vec<String> {
+        std::iter::once(tool)
+            .chain(with.iter().map(|w| Some(w.as_str())))
+            .filter_map(|t| self.mise_spec(scope, t))
+            .collect()
     }
 
     /// The command line for `program args` provided by `tool`, in a check
@@ -969,10 +985,28 @@ impl Provisioner {
         program: &str,
         args: &[String],
     ) -> (String, Vec<String>) {
-        let Some(spec) = self.mise_spec(scope, tool) else {
+        self.command_with(scope, tool, &[], program, args)
+    }
+
+    /// [`Self::command`] for a program that also runs the programs of the
+    /// tools in `with` (`cargo llvm-cov nextest` runs `cargo nextest`): one
+    /// `mise exec` provides them all, so each is on the program's `PATH`.
+    #[must_use]
+    pub fn command_with(
+        &self,
+        scope: &Utf8Path,
+        tool: Option<&str>,
+        with: &[String],
+        program: &str,
+        args: &[String],
+    ) -> (String, Vec<String>) {
+        let specs = self.mise_specs(scope, tool, with);
+        if specs.is_empty() {
             return (program.to_owned(), args.to_vec());
-        };
-        let mut wrapped = vec!["exec".to_owned(), spec, "--".to_owned(), program.to_owned()];
+        }
+        let mut wrapped = vec!["exec".to_owned()];
+        wrapped.extend(specs);
+        wrapped.extend(["--".to_owned(), program.to_owned()]);
         wrapped.extend(args.iter().cloned());
         ("mise".to_owned(), wrapped)
     }
@@ -996,8 +1030,24 @@ impl Provisioner {
         (program, args): (String, Vec<String>),
         dir: &Utf8Path,
     ) -> Result<ProcessPlan, String> {
+        self.plan_with(tree, scope, tool, &[], (program, args), dir)
+    }
+
+    /// [`Self::plan`] for a command line [`Self::command_with`] built.
+    ///
+    /// # Errors
+    /// As [`Self::plan`].
+    pub fn plan_with(
+        &self,
+        tree: &Utf8Path,
+        scope: &Utf8Path,
+        tool: Option<&str>,
+        with: &[String],
+        (program, args): (String, Vec<String>),
+        dir: &Utf8Path,
+    ) -> Result<ProcessPlan, String> {
         let mut plan = ProcessPlan::new(program, args, tree.join(dir));
-        if self.via_mise(scope, tool) {
+        if self.via_mise_with(scope, tool, with) {
             for (key, value) in MISE_ISOLATION {
                 plan.env.insert((*key).to_owned(), (*value).to_owned());
             }
@@ -1529,6 +1579,59 @@ mod tests {
         assert_eq!(program, "cargo");
         let (program, _) = p.command(root(), None, "make", &[]);
         assert_eq!(program, "make");
+    }
+
+    #[test]
+    fn a_step_with_companion_tools_gets_them_all_from_one_mise_exec() {
+        let p = provisioner(Provision::Mise, BTreeMap::new());
+        let llvm_cov = p.map().get("cargo-llvm-cov").unwrap();
+        let nextest = p.map().get("cargo-nextest").unwrap();
+        let with = ["cargo-nextest".to_owned()];
+        let (program, args) = p.command_with(
+            root(),
+            Some("cargo-llvm-cov"),
+            &with,
+            "cargo",
+            &["llvm-cov".into(), "nextest".into()],
+        );
+        assert_eq!(program, "mise");
+        let spec = |d: &ToolDef| {
+            format!(
+                "{}@{}",
+                d.mise.as_deref().unwrap(),
+                d.pin.as_deref().unwrap()
+            )
+        };
+        assert_eq!(
+            args,
+            [
+                "exec".to_owned(),
+                spec(llvm_cov),
+                spec(nextest),
+                "--".to_owned(),
+                "cargo".to_owned(),
+                "llvm-cov".to_owned(),
+                "nextest".to_owned(),
+            ]
+        );
+        assert!(p.via_mise_with(root(), Some("cargo"), &with));
+        let plan = p
+            .plan_with(
+                Utf8Path::new("/repo"),
+                root(),
+                Some("cargo"),
+                &with,
+                p.command_with(root(), Some("cargo"), &with, "cargo", &[]),
+                root(),
+            )
+            .unwrap();
+        assert_eq!(plan.env["MISE_LOCKFILE"], "false");
+
+        let on_path = provisioner(Provision::Path, BTreeMap::new());
+        let (program, _) =
+            on_path.command_with(root(), Some("cargo-llvm-cov"), &with, "cargo", &[]);
+        assert_eq!(program, "cargo");
+        assert!(!on_path.via_mise_with(root(), Some("cargo-llvm-cov"), &with));
     }
 
     #[test]
