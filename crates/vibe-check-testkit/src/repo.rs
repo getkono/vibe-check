@@ -182,9 +182,18 @@ impl TestRepo {
     /// # Panics
     /// Panics if the commit fails.
     pub fn commit(&mut self, message: &str) -> String {
+        self.git(&["add", "--all"]);
+        self.commit_staged(message)
+    }
+
+    /// Commit what is staged, and only that, returning the full commit hash.
+    /// Dated as [`TestRepo::commit`] dates.
+    ///
+    /// # Panics
+    /// Panics if the commit fails.
+    pub fn commit_staged(&mut self, message: &str) -> String {
         self.commit_count += 1;
         let stamp = format!("{} +0000", BASE_EPOCH_SECS + self.commit_count * 60);
-        self.git(&["add", "--all"]);
         self.git_with_env(
             &[
                 "commit",
@@ -200,6 +209,37 @@ impl TestRepo {
             ],
         );
         self.rev_parse("HEAD")
+    }
+
+    /// Add `source` as a submodule at `path`, cloned and checked out at its
+    /// `HEAD`, and staged. The clone is local: `protocol.file.allow` is
+    /// granted to this one command only.
+    ///
+    /// # Panics
+    /// Panics if git refuses.
+    pub fn add_submodule(&self, path: &str, source: &TestRepo) {
+        self.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            source.root().as_str(),
+            path,
+        ]);
+    }
+
+    /// Stage `commit` as the submodule commit recorded at `path`, without
+    /// touching its checkout; commit it with [`TestRepo::commit_staged`].
+    ///
+    /// # Panics
+    /// Panics if git refuses.
+    pub fn stage_gitlink(&self, path: &str, commit: &str) {
+        self.git(&[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{commit},{path}"),
+        ]);
     }
 
     /// Create a branch and switch to it.
