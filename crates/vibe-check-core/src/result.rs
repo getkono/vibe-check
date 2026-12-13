@@ -67,12 +67,33 @@ pub struct Finding {
     pub rule: Option<String>,
     /// What is wrong.
     pub message: String,
+    /// Why, when the tool said more than the message holds: a failed test's
+    /// panic message and location. Untrusted tool output, bounded by
+    /// [`Finding::with_detail`], and outside the [`fingerprint`], so the same
+    /// failure with a different panic text is still the same finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Whether the same finding exists on the merge base.
     #[serde(default)]
     pub pre_existing: bool,
 }
 
+/// Lines of a [`Finding::detail`] kept.
+pub const DETAIL_MAX_LINES: usize = 12;
+/// Bytes of a [`Finding::detail`] kept.
+pub const DETAIL_MAX_BYTES: usize = 1024;
+
 impl Finding {
+    /// This finding with `detail` attached, bounded to [`DETAIL_MAX_LINES`]
+    /// lines and [`DETAIL_MAX_BYTES`] bytes, with a final `…` where anything
+    /// was cut. Blank lines around it and trailing whitespace are dropped, and
+    /// a detail with nothing left is none.
+    #[must_use]
+    pub fn with_detail(mut self, detail: Option<&str>) -> Self {
+        self.detail = detail.and_then(bound_detail);
+        self
+    }
+
     /// A finding with its fingerprint computed for `check`.
     #[must_use]
     pub fn new(
@@ -89,9 +110,39 @@ impl Finding {
             line,
             rule,
             message,
+            detail: None,
             pre_existing: false,
         }
     }
+}
+
+/// `detail` cut to [`DETAIL_MAX_LINES`] lines and [`DETAIL_MAX_BYTES`] bytes
+/// on a character boundary, or `None` when nothing but whitespace is left.
+fn bound_detail(detail: &str) -> Option<String> {
+    let lines: Vec<&str> = detail.lines().map(str::trim_end).collect();
+    let start = lines.iter().position(|l| !l.is_empty())?;
+    let end = lines.iter().rposition(|l| !l.is_empty())? + 1;
+    let lines = &lines[start..end];
+    let mut out = String::new();
+    let mut cut = lines.len() > DETAIL_MAX_LINES;
+    for line in lines.iter().take(DETAIL_MAX_LINES) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.len() > DETAIL_MAX_BYTES {
+        let mut at = DETAIL_MAX_BYTES;
+        while !out.is_char_boundary(at) {
+            at -= 1;
+        }
+        out.truncate(at);
+        cut = true;
+    }
+    if cut {
+        out.push('…');
+    }
+    Some(out)
 }
 
 /// The identity of a finding: the check, the path, the rule and the message,
@@ -388,6 +439,42 @@ mod tests {
         assert_ne!(a.fingerprint, c.fingerprint);
         let other_check = Finding::new("y", Some("f.rs".into()), Some(1), None, "unused".into());
         assert_ne!(a.fingerprint, other_check.fingerprint);
+    }
+
+    #[test]
+    fn a_detail_is_bounded_and_outside_the_fingerprint() {
+        let plain = Finding::new("c", None, None, None, "`t` failed".into());
+        let detailed = plain
+            .clone()
+            .with_detail(Some("\n  \npanicked at src/a.rs:1:1:\nboom  \r\n\n"));
+        assert_eq!(
+            detailed.detail.as_deref(),
+            Some("panicked at src/a.rs:1:1:\nboom")
+        );
+        assert_eq!(plain.fingerprint, detailed.fingerprint);
+        assert_eq!(plain.clone().with_detail(Some(" \n\t\n")).detail, None);
+
+        let many: String = (0..50).map(|i| format!("line {i}\n")).collect();
+        let cut = plain.clone().with_detail(Some(&many)).detail.unwrap();
+        assert_eq!(cut.lines().count(), DETAIL_MAX_LINES);
+        assert!(cut.ends_with("line 11…"), "{cut}");
+
+        let wide = "é".repeat(DETAIL_MAX_BYTES);
+        let cut = plain.with_detail(Some(&wide)).detail.unwrap();
+        assert!(
+            cut.len() <= DETAIL_MAX_BYTES + '…'.len_utf8(),
+            "{}",
+            cut.len()
+        );
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn a_report_without_details_still_reads() {
+        let finding: Finding =
+            serde_json::from_str(r#"{"fingerprint":"f","message":"m"}"#).unwrap();
+        assert_eq!(finding.detail, None);
+        assert!(!serde_json::to_string(&finding).unwrap().contains("detail"));
     }
 
     #[test]
