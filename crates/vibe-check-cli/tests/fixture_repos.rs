@@ -301,6 +301,39 @@ fn an_unchanged_tree_is_served_from_the_cache_and_a_change_misses_it() {
     assert_eq!(outcome_of(&seventh, "repo.typos"), "cached");
 }
 
+/// `repo.freshness.gen` regenerates `generated.txt` from `source.in`; a
+/// `.in` file is invisible to the typos stub, the `.txt` it becomes is not.
+fn freshness_fixture() -> Fixture {
+    let config = format!("{TYPOS_ONLY}[[repo.freshness]]\nname = \"gen\"\ncommand = [\"gen\"]\n");
+    let mut f = Fixture::new(&config);
+    f.repo.write("source.in", "the\n");
+    f.repo.write("generated.txt", "the\n");
+    f.repo.commit("build: generated file");
+    f.stubs.add("gen", "cat source.in > generated.txt");
+    f
+}
+
+#[test]
+fn a_fresh_generated_file_passes() {
+    let f = freshness_fixture();
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+}
+
+#[test]
+fn a_stale_generated_file_blocks_and_no_other_check_reads_the_rewrite() {
+    let mut f = freshness_fixture();
+    f.repo.write("source.in", "teh\n");
+    f.repo.commit("build: change the source, not the output");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "fail");
+    // Regeneration writes `teh` into `generated.txt`. Freshness runs alone
+    // after every other check, so typos saw the committed file, not that.
+    assert_eq!(outcome_of(&out, "repo.typos"), "pass");
+}
+
 #[test]
 fn a_failure_is_never_cached() {
     let f = Fixture::new(TYPOS_ONLY);

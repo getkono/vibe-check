@@ -203,6 +203,12 @@ impl Inputs {
     }
 }
 
+/// The exclusive group of checks that rewrite tracked files (a freshness
+/// command). Sharing a lock among themselves is not enough, since every other
+/// check reads those files: the engine runs each of them alone, after
+/// everything else has finished.
+pub const WORKTREE_WRITER: &str = "worktree";
+
 /// A fully described check, ready to run.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct CheckDef {
@@ -229,6 +235,8 @@ pub struct CheckDef {
     /// configuration says otherwise.
     pub baseline_default: bool,
     /// Checks that share a resource (cargo's `target/`) run one at a time.
+    /// [`WORKTREE_WRITER`] is stronger: such a check runs alone, after every
+    /// other check.
     pub exclusive: Option<String>,
     /// Whether the check cannot run without a merge base.
     pub needs_base: bool,
@@ -863,7 +871,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             ],
             all_files(),
         );
-        def.exclusive = Some("worktree".to_owned());
+        def.exclusive = Some(WORKTREE_WRITER.to_owned());
     }
     defs.append(&mut b.defs);
 }

@@ -16,8 +16,9 @@
 //! 8. A blocking result with a live waiver → waived.
 //!
 //! Checks run concurrently up to `jobs`, except that checks sharing an
-//! exclusive resource (cargo's `target/`) run one at a time, and a check
-//! waits for its prerequisites. Results are sorted by id, so completion order
+//! exclusive resource (cargo's `target/`) run one at a time, a check that
+//! rewrites tracked files (a freshness command) runs alone after all the
+//! others, and a check waits for its prerequisites. Results are sorted by id, so completion order
 //! never reaches the report.
 
 use std::collections::BTreeMap;
@@ -27,7 +28,7 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::{OnceCell, Semaphore};
 use vibe_check_core::cache::{self, KeyInputs};
-use vibe_check_core::catalogue::{Arg, CheckDef, Inputs, PassWhen, Step};
+use vibe_check_core::catalogue::{Arg, CheckDef, Inputs, PassWhen, Step, WORKTREE_WRITER};
 use vibe_check_core::plan::PlannedCheck;
 use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
 
@@ -586,8 +587,19 @@ impl Engine {
 }
 
 /// Group planned checks into waves: each wave's prerequisites are in
-/// earlier waves.
+/// earlier waves, and each check that rewrites tracked files
+/// ([`WORKTREE_WRITER`]) is a wave of its own after all the others, so no
+/// other check reads a file while it is being regenerated.
 fn waves(planned: &[PlannedCheck]) -> Vec<Vec<usize>> {
+    let (writers, readers): (Vec<usize>, Vec<usize>) = (0..planned.len())
+        .partition(|&i| planned[i].def.exclusive.as_deref() == Some(WORKTREE_WRITER));
+    let mut out = reader_waves(planned, &readers);
+    out.extend(writers.into_iter().map(|i| vec![i]));
+    out
+}
+
+/// [`waves`] for the checks at `indices`, by prerequisite depth.
+fn reader_waves(planned: &[PlannedCheck], indices: &[usize]) -> Vec<Vec<usize>> {
     let ids: BTreeMap<String, usize> = planned
         .iter()
         .enumerate()
@@ -613,7 +625,8 @@ fn waves(planned: &[PlannedCheck]) -> Vec<Vec<usize>> {
         }
     }
     let mut out: Vec<Vec<usize>> = Vec::new();
-    for (i, d) in depth.into_iter().enumerate() {
+    for &i in indices {
+        let d = depth[i];
         if out.len() <= d {
             out.resize_with(d + 1, Vec::new);
         }
@@ -786,5 +799,38 @@ mod tests {
         assert!(wave_of("js.install") < wave_of("js.test"));
         assert!(wave_of("python.sync") < wave_of("python.test"));
         assert_eq!(wave_of("repo.typos"), 0);
+    }
+
+    #[test]
+    fn a_worktree_writer_runs_alone_after_everything_else() {
+        let config = Config::parse(
+            "version = 1\n[js]\n[repo]\n\
+             [[repo.freshness]]\nname = \"a\"\ncommand = [\"gen\"]\n\
+             [[repo.freshness]]\nname = \"b\"\ncommand = [\"gen\"]\n",
+        )
+        .unwrap();
+        let planned: Vec<PlannedCheck> = vibe_check_core::catalogue::build(&config)
+            .into_iter()
+            .map(|def| PlannedCheck {
+                def,
+                baseline: false,
+                touched: None,
+            })
+            .collect();
+        let waves: Vec<Vec<String>> = waves(&planned)
+            .into_iter()
+            .filter(|w| !w.is_empty())
+            .map(|w| w.iter().map(|&i| planned[i].def.instance_id()).collect())
+            .collect();
+        let n = waves.len();
+        assert!(n >= 3, "{waves:?}");
+        assert_eq!(waves[n - 2], ["repo.freshness.a"]);
+        assert_eq!(waves[n - 1], ["repo.freshness.b"]);
+        assert!(
+            waves[..n - 2]
+                .iter()
+                .flatten()
+                .all(|id| !id.starts_with("repo.freshness."))
+        );
     }
 }
