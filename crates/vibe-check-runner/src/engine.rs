@@ -77,7 +77,16 @@
 //! So `git status` is read, and each listed file hashed, before the Rust
 //! toolchains are provisioned and again after that and after each wave of
 //! checks; a tracked file whose state changed is an error,
-//! [`TREE_CHECK`], naming the file and what ran while it changed. The
+//! [`TREE_CHECK`], naming the file and what ran while it changed. Around a
+//! wave holding a repository's own command (`repo.command.*`), untracked
+//! files that are not ignored are listed too, before and after, and one
+//! that appeared or changed (a `clippy.toml` a concurrent check would read)
+//! is an error naming those commands. Only then: builtin tools leave
+//! output (`target/`, `__pycache__/`) a repository may not ignore, which
+//! is not a change to the commit under test, and only a repository's own
+//! command is an unknown writer. Untracked files are compared by their
+//! metadata, not hashed, so a large unignored build tree costs a listing.
+//! Either comparison sees only what lasts to the end of a wave. The
 //! guard only reads: it never restores or deletes anything. It stops
 //! before the checks that rewrite tracked files on purpose (freshness
 //! commands, whose own diff reports what they changed), and is off under
@@ -147,19 +156,67 @@ fn tree_state(root: &Utf8Path) -> Result<TreeState, String> {
         .collect())
 }
 
-/// Watches the tracked files across a run (module docs).
+/// Each untracked file that is not ignored, to its metadata: cheap to read
+/// for a large unignored build tree, and it changes whenever the file is
+/// written (module docs).
+fn untracked_state(root: &Utf8Path) -> Result<TreeState, String> {
+    let files = git::untracked_files(root).map_err(|e| e.to_string())?;
+    Ok(files
+        .into_iter()
+        .map(|path| {
+            let state = match std::fs::symlink_metadata(root.join(&path)) {
+                Ok(meta) => fingerprint(&meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_owned(),
+                Err(e) => format!("unreadable ({})", e.kind()),
+            };
+            (path, state)
+        })
+        .collect())
+}
+
+#[cfg(unix)]
+fn fingerprint(meta: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    // ctime too: a write that restores the mtime still moves it.
+    format!(
+        "{} {} {} {} {}.{} {}.{}",
+        meta.dev(),
+        meta.ino(),
+        meta.mode(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    )
+}
+
+#[cfg(not(unix))]
+fn fingerprint(meta: &std::fs::Metadata) -> String {
+    // No ctime here; the modification time is read as a debug string so the
+    // clock type never appears (it is compared, never interpreted).
+    format!("{} {:?}", meta.len(), meta.modified().ok())
+}
+
+/// Watches the tracked files across a run, and the untracked ones around
+/// a wave holding a repository's own command (module docs).
 struct TreeGuard {
     root: Utf8PathBuf,
-    /// The state last read, or why it could not be.
+    /// The state last read, or why it could not be (either listing).
     last: Result<TreeState, String>,
+    /// The untracked files before the wave being watched for them.
+    untracked: Option<TreeState>,
     /// Each changed file, to what ran while it changed.
     changed: BTreeMap<Utf8PathBuf, BTreeSet<String>>,
 }
 
 impl TreeGuard {
-    async fn read(root: &Utf8Path) -> Result<TreeState, String> {
+    async fn read(
+        root: &Utf8Path,
+        state: fn(&Utf8Path) -> Result<TreeState, String>,
+    ) -> Result<TreeState, String> {
         let root = root.to_owned();
-        tokio::task::spawn_blocking(move || tree_state(&root))
+        tokio::task::spawn_blocking(move || state(&root))
             .await
             .unwrap_or_else(|e| Err(format!("the read did not complete: {e}")))
     }
@@ -167,29 +224,54 @@ impl TreeGuard {
     async fn start(root: &Utf8Path) -> Self {
         Self {
             root: root.to_owned(),
-            last: Self::read(root).await,
+            last: Self::read(root, tree_state).await,
+            untracked: None,
             changed: BTreeMap::new(),
         }
     }
 
-    /// Read the state again, blaming any change since the last read on
-    /// `during`.
-    async fn observe(&mut self, during: &str) {
-        let Ok(before) = &self.last else {
+    /// List the untracked files, so the next [`observe`](Self::observe)
+    /// also blames those that appeared or changed.
+    async fn watch_untracked(&mut self) {
+        if self.last.is_err() {
             return;
-        };
-        let now = Self::read(&self.root).await;
-        if let Ok(after) = &now {
-            for path in before.keys().chain(after.keys()) {
-                if before.get(path) != after.get(path) {
-                    self.changed
-                        .entry(path.clone())
-                        .or_default()
-                        .insert(during.to_owned());
-                }
+        }
+        match Self::read(&self.root, untracked_state).await {
+            Ok(state) => self.untracked = Some(state),
+            Err(e) => self.last = Err(e),
+        }
+    }
+
+    fn blame(&mut self, before: &TreeState, after: &TreeState, during: &str) {
+        for path in before.keys().chain(after.keys()) {
+            if before.get(path) != after.get(path) {
+                self.changed
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(during.to_owned());
             }
         }
+    }
+
+    /// Read the state again, blaming any change to a tracked file since
+    /// the last read on `during`, and any change to the untracked files
+    /// since [`watch_untracked`](Self::watch_untracked) on `commands`.
+    async fn observe(&mut self, during: &str, commands: &str) {
+        let untracked = self.untracked.take();
+        let Ok(before) = self.last.clone() else {
+            return;
+        };
+        let now = Self::read(&self.root, tree_state).await;
+        if let Ok(after) = &now {
+            self.blame(&before, after, during);
+        }
         self.last = now;
+        if let (Some(before), Ok(_)) = (untracked, &self.last) {
+            match Self::read(&self.root, untracked_state).await {
+                Ok(after) => self.blame(&before, &after, commands),
+                Err(e) => self.last = Err(e),
+            }
+        }
     }
 
     /// Whether every read succeeded and no tracked file changed.
@@ -206,8 +288,8 @@ impl TreeGuard {
                 TREE_CHECK,
                 Outcome::Error,
                 format!(
-                    "could not read the state of the tracked files, so whether a check \
-                     changed one is unknown: {e}"
+                    "could not read the state of the working tree, so whether a check \
+                     changed a file is unknown: {e}"
                 ),
             )
         } else if self.changed.is_empty() {
@@ -219,8 +301,8 @@ impl TreeGuard {
                 TREE_CHECK,
                 Outcome::Error,
                 format!(
-                    "the run changed tracked files, so the tree is no longer the commit \
-                     under test: {}",
+                    "the run changed tracked files or left untracked ones, so the tree \
+                     is no longer the commit under test: {}",
                     files.join(", ")
                 ),
             )
@@ -1547,7 +1629,7 @@ pub async fn run(
         provision_rust_toolchains(&prepared, &provisioner, exec.as_ref(), options.timeout).await;
     notices.extend(provisioning);
     if let Some(guard) = &mut guard {
-        guard.observe("provisioning the Rust toolchains").await;
+        guard.observe("provisioning the Rust toolchains", "").await;
     }
     let pass = prepared
         .config
@@ -1596,8 +1678,20 @@ pub async fn run(
                 .iter()
                 .map(|&i| engine.prepared.planned[i].def.instance_id())
                 .collect();
-            Some(format!("running {}", ids.join(", ")))
+            let commands: Vec<&str> = ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| id.starts_with("repo.command."))
+                .collect();
+            Some((
+                format!("running {}", ids.join(", ")),
+                format!("running {}", commands.join(", ")),
+                !commands.is_empty(),
+            ))
         };
+        if let (Some(guard), Some((_, _, true))) = (&mut guard, &watched) {
+            guard.watch_untracked().await;
+        }
         let mut set = tokio::task::JoinSet::new();
         let prior = Arc::new(outcomes.clone());
         for index in wave {
@@ -1640,8 +1734,8 @@ pub async fn run(
                 Err(e) => notices.push(format!("a check task failed to complete: {e}")),
             }
         }
-        if let (Some(guard), Some(during)) = (&mut guard, &watched) {
-            guard.observe(during).await;
+        if let (Some(guard), Some((during, commands, _))) = (&mut guard, &watched) {
+            guard.observe(during, commands).await;
         }
     }
     engine.cleanup().await;

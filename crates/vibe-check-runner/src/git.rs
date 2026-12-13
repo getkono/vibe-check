@@ -297,16 +297,22 @@ fn run_git(root: &Utf8Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
 /// # Errors
 /// [`GitError`] when git fails or a path is not UTF-8.
 pub fn tracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
-    let out = run_git(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )?;
+    ls_files(root, &["--cached", "--others", "--exclude-standard"])
+}
+
+/// Untracked files that are not ignored, sorted. Read-only, like
+/// [`tracked_changes`].
+///
+/// # Errors
+/// [`GitError`] when git fails or a path is not UTF-8.
+pub fn untracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
+    ls_files(root, &["--others", "--exclude-standard"])
+}
+
+fn ls_files(root: &Utf8Path, which: &[&str]) -> Result<Vec<Utf8PathBuf>, GitError> {
+    let mut args = vec!["--no-optional-locks", "ls-files", "-z"];
+    args.extend_from_slice(which);
+    let out = run_git(root, &args)?;
     let mut files = Vec::new();
     for raw in out.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         let path = std::str::from_utf8(raw)
@@ -769,6 +775,21 @@ mod tests {
                 ("R ".to_owned(), "src/renamed.rs".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn untracked_files_leave_out_tracked_and_ignored_ones() {
+        let (repo, _) = diverged();
+        repo.write("src/lib.rs", "pub fn edited() {}\n");
+        repo.write("new/clippy.toml", "x");
+        repo.write("ignored/.gitignore", "*\n");
+        repo.write("ignored/out.txt", "x");
+        let files: Vec<String> = untracked_files(repo.root())
+            .unwrap()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert_eq!(files, ["new/clippy.toml"]);
     }
 
     #[test]
