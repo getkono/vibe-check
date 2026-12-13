@@ -627,23 +627,19 @@ mod tests {
 
     #[test]
     fn touched_reflects_the_changed_paths() {
-        let config = Config::parse("version = 1\n[rust]\n").unwrap();
+        let config = Config::parse("version = 1\n[go]\n").unwrap();
         let changed = BTreeSet::from([Utf8PathBuf::from("README.md")]);
         let planned = plan(PlanRequest {
             config: &config,
-            detected: &detected(&["Cargo.toml"]),
+            detected: &detected(&["go.mod"]),
             changed: Some(&changed),
-            select: &["rust.fmt".to_owned(), "rust.clippy".to_owned()],
+            select: &["go.fmt".to_owned(), "go.lint".to_owned()],
         })
         .unwrap();
         let touched = |id: &str| planned.iter().find(|p| p.def.check == id).unwrap().touched;
+        assert_eq!(touched("go.fmt"), Some(false), "a README is not Go source");
         assert_eq!(
-            touched("rust.fmt"),
-            Some(false),
-            "a README is not Rust source"
-        );
-        assert_eq!(
-            touched("rust.clippy"),
+            touched("go.lint"),
             Some(true),
             "a compile check reads every tracked file"
         );
@@ -651,15 +647,18 @@ mod tests {
 
     #[test]
     fn a_scoped_check_is_touched_by_the_inputs_it_reads_outside_its_scope() {
-        let config =
-            Config::parse("version = 1\n[rust]\n[[rust.scope]]\npath = \"crates/a\"\n").unwrap();
+        let config = Config::parse(
+            "version = 1\n[rust]\n[[rust.scope]]\npath = \"crates/a\"\n\
+             [python]\n[[python.scope]]\npath = \"crates/a\"\n",
+        )
+        .unwrap();
         let touched = |path: &str, id: &str| {
             let changed = BTreeSet::from([Utf8PathBuf::from(path)]);
             plan(PlanRequest {
                 config: &config,
-                detected: &detected(&["crates/a/Cargo.toml"]),
+                detected: &detected(&["crates/a/Cargo.toml", "crates/a/pyproject.toml"]),
                 changed: Some(&changed),
-                select: &["rust.fmt".to_owned(), "rust.clippy".to_owned()],
+                select: &["rust.fmt".to_owned(), "python.lint".to_owned()],
             })
             .unwrap()
             .into_iter()
@@ -667,14 +666,18 @@ mod tests {
             .unwrap()
             .touched
         };
-        for outside in ["Cargo.lock", ".cargo/config.toml", "shared/src/lib.rs"] {
-            assert_eq!(touched(outside, "rust.clippy"), Some(true), "{outside}");
+        // `cargo fmt --all` formats path dependencies wherever they sit.
+        for outside in ["rustfmt.toml", "shared/src/lib.rs", "shared/Cargo.toml"] {
+            assert_eq!(touched(outside, "rust.fmt"), Some(true), "{outside}");
         }
-        assert_eq!(touched("rustfmt.toml", "rust.fmt"), Some(true));
+        for above in ["pyproject.toml", "ruff.toml", "crates/.gitignore"] {
+            assert_eq!(touched(above, "python.lint"), Some(true), "{above}");
+        }
+        assert_eq!(touched("crates/a/notes.md", "python.lint"), Some(true));
         assert_eq!(
-            touched("shared/src/lib.rs", "rust.fmt"),
-            Some(false),
-            "formatting reads only the scope's own sources"
+            touched("config/ruff-base.toml", "python.lint"),
+            Some(true),
+            "ruff's `extend` can name any path"
         );
     }
 }
