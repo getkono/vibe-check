@@ -19,6 +19,12 @@ to `"bun"`. The key holds one value for every scope, so when scopes disagree
 `init` writes the most common choice and says so in its output and in a comment
 above the key.
 
+`init` writes `js.test = "script"` only when every JS scope's `package.json`
+has a `test` script; the placeholder `npm init` writes
+(`echo "Error: no test specified" && exit 1`) counts as none. Otherwise it
+writes `"none"`, names the scopes without one in its output and in a comment
+above the key, and leaves it to you to add the script and switch it back.
+
 ```toml
 version = 1
 
