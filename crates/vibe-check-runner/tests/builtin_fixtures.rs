@@ -101,12 +101,12 @@ fn render(findings: &[Finding]) -> String {
 }
 
 /// Every output format each builtin check reads, across its variants.
-/// Freshness checks are the repository's own commands, so they have no fixed
-/// output.
+/// Freshness checks and repository commands are the repository's own
+/// commands, so they have no fixed output.
 fn checks() -> BTreeMap<String, BTreeSet<OutputFormat>> {
     let mut out: BTreeMap<String, BTreeSet<OutputFormat>> = BTreeMap::new();
     for def in catalogue::every_variant() {
-        if !def.check.starts_with("repo.freshness.") {
+        if !def.check.starts_with("repo.freshness.") && !def.check.starts_with("repo.command.") {
             out.entry(def.check).or_default().insert(def.output);
         }
     }

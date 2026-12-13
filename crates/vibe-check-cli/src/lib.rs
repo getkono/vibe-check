@@ -311,10 +311,9 @@ fn render_checks_md(defs: &[catalogue::CheckDef], out: &mut String) {
         baseline: bool,
     }
     let mut rows: BTreeMap<&str, Row> = BTreeMap::new();
-    for def in defs
-        .iter()
-        .filter(|d| !d.check.starts_with("repo.freshness."))
-    {
+    for def in defs.iter().filter(|d| {
+        !d.check.starts_with("repo.freshness.") && !d.check.starts_with("repo.command.")
+    }) {
         let row = rows.entry(&def.check).or_default();
         def.ecosystem.as_str().clone_into(&mut row.ecosystem);
         if !row.summaries.contains(&def.summary) {
@@ -330,7 +329,8 @@ fn render_checks_md(defs: &[catalogue::CheckDef], out: &mut String) {
          `exit-code` means the exit status alone decides. `Baseline` marks checks \
          whose findings already on the merge base do not block unless configured \
          otherwise. `repo.freshness.<name>` runs a command the repository \
-         configures, then `git diff --exit-code`.\n\n\
+         configures, then `git diff --exit-code`. `repo.command.<name>` runs a \
+         read-only command the repository configures and passes on exit 0.\n\n\
          | Check | Ecosystem | What it does | Tools | Findings | Baseline |\n\
          |---|---|---|---|---|---|\n",
     );
