@@ -120,4 +120,16 @@ $declared_names
 EOF
 fi
 
+# 8. The dependency cache is saved only when dist/save-decision.sh said so
+#    (#171). A condition that read the exit code alone saved a near-empty
+#    cache from a run whose every check errored.
+deps_save_if="$(awk '
+  /^    - name: Save the dependency cache$/ { f = 1; next }
+  f && /^    - / { exit }
+  f && /^      if:/ { sub(/^      if: */, ""); print; exit }
+' action.yml)"
+if [ "$deps_save_if" != "always() && steps.save.outputs.deps == 'true'" ]; then
+  fail "action.yml's dependency cache save is not gated on dist/save-decision.sh (if: ${deps_save_if})."
+fi
+
 exit "$status"

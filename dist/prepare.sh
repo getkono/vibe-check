@@ -68,6 +68,16 @@ if [ "$(printf '%s' "$deps" | jq 'length')" -gt 0 ]; then
   out_lines deps-paths "$(printf '%s' "$deps" | jq -r --arg dir "$dir" '
     .[].paths[]
     | if $dir == "." or test("^(/|~|[A-Za-z]:)") then . else "\($dir)/\(.)" end')"
-  out "deps-key=${prefix}${digest}"
-  out_lines deps-restore-keys "$prefix"
+  # Saved under a run-scoped key and restored newest-first by the inputs'
+  # `-run` prefix, so a warm entry saved later replaces a cold one in every
+  # restore after it; the key never matches exactly, so `cache-hit` is never
+  # true. dist/save-decision.sh decides whether a run saves, and why that
+  # bounds the entries to about one per set of inputs (#171). The bare
+  # `$prefix` is the fallback across inputs, and the only key under which an
+  # entry from before this scheme is still restored.
+  warm="${prefix}${digest}-run"
+  out "deps-key=${warm}${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
+  out "deps-warm-prefix=${warm}"
+  out_lines deps-restore-keys "${warm}
+${prefix}"
 fi

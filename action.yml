@@ -112,11 +112,26 @@ runs:
         INPUT_ARGS: ${{ inputs.args }}
       run: bash "$GITHUB_ACTION_PATH/dist/run.sh"
 
-    # Saved whether or not a check blocked: the passes in a failing run are
-    # exactly what the next run should not repeat. Never when the binary did
-    # not run at all, since then nothing was produced.
+    # Saved whether or not a check blocked, since a failing check still built
+    # what the next run should not repeat; but never from a run whose checks
+    # errored or never ran, which built nothing, and never when the restore
+    # already matched these inputs. The rules, and why, are in the script;
+    # `errored` and `executed` are written by the binary itself.
+    - name: Decide whether to save the dependency cache
+      id: save
+      if: always()
+      shell: bash
+      env:
+        DEPS_PATHS: ${{ steps.prepare.outputs.deps-paths }}
+        WARM_PREFIX: ${{ steps.prepare.outputs.deps-warm-prefix }}
+        MATCHED_KEY: ${{ steps.deps.outputs.cache-matched-key }}
+        EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+        ERRORED: ${{ steps.run.outputs.errored }}
+        EXECUTED: ${{ steps.run.outputs.executed }}
+      run: bash "$GITHUB_ACTION_PATH/dist/save-decision.sh"
+
     - name: Save the dependency cache
-      if: always() && steps.run.outputs.exit-code != '' && steps.prepare.outputs.deps-paths != '' && steps.deps.outputs.cache-hit != 'true'
+      if: always() && steps.save.outputs.deps == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.prepare.outputs.deps-paths }}

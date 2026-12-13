@@ -77,7 +77,14 @@ run = [
   "actionlint",
   "shellcheck --shell=bash dist/*.sh",
   { task = "lint-action-surface" },
+  { task = "test-action" },
 ]
+
+[tasks.test-action]
+description = "Test the action's shell decisions"
+# Hermetic table tests for the logic action.yml delegates to dist/: which runs
+# save the dependency cache (#171).
+run = "bash dist/test-save-decision.sh"
 
 [tasks.lint-action-surface]
 description = "Assert the action's frozen input surface and release-chain self-consistency"
