@@ -382,6 +382,99 @@ pub struct CheckDef {
     /// form when empty, so adding it moved no other check's cache key.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub solution_steps: Vec<Step>,
+    /// The project's own install of the check's tool, run instead of the tool
+    /// map's where the scope's package declares it. `None` for a check whose
+    /// tool always comes from the tool map. Left out of the serialized form
+    /// when `None`, so adding it moved no other check's cache key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_tool: Option<ProjectTool>,
+}
+
+/// A check tool the project can pin itself, by declaring the package that
+/// provides it as a dependency of the scope's package: the repository's pin
+/// wins, and for a JS tool its lockfile is that pin. Where the scope's
+/// `package.json` declares [`ProjectTool::package`] in `dependencies`,
+/// `devDependencies` or `optionalDependencies`, the runner runs
+/// [`ProjectTool::steps`] (and [`ProjectTool::fix`]) instead of the check's
+/// own.
+///
+/// They run the installed `node_modules/.bin/<bin>` the runner resolved,
+/// by its path, never through the package manager's exec: `bun x
+/// --no-install` and `pnpm exec` fall back to whatever of the same name is
+/// on `PATH`, `pnpm exec` installs first where `node_modules` does not match
+/// the manifest, and `npm exec` asks the registry. A declared package the
+/// install did not provide is an error, never a fall back to the tool map:
+/// that would run a version the project did not pin.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct ProjectTool {
+    /// The tool-map id the project's install stands in for (`biome`).
+    pub tool: String,
+    /// The npm package that provides it (`@biomejs/biome`).
+    pub package: String,
+    /// The name of its entry in `node_modules/.bin`.
+    pub bin: String,
+    /// The tool-map id each step runs under: the scope's package manager,
+    /// whose toolchain the entry's interpreter comes from.
+    pub manager: String,
+    /// The program and arguments the entry runs under, ahead of its path:
+    /// `bun --no-install` for bun, whose entries are scripts for `node` and
+    /// which a repository may pin without node. Empty where the entry runs
+    /// itself (npm's link to a `#!/usr/bin/env node` script, or pnpm's shell
+    /// wrapper), with `node` from the toolchain on `PATH`.
+    pub runtime: Vec<String>,
+    /// The arguments that print its version.
+    pub version: Vec<String>,
+    /// The arguments that run instead of the check's steps.
+    pub args: Vec<String>,
+    /// The arguments that `--fix` runs instead of the check's fix steps.
+    pub fix: Vec<String>,
+}
+
+impl ProjectTool {
+    /// The entry's path as shown where none is resolved yet.
+    #[must_use]
+    pub fn shown_bin(&self) -> String {
+        format!("node_modules/.bin/{}", self.bin)
+    }
+
+    /// The step that runs the entry at `bin` with `args`.
+    #[must_use]
+    pub fn step(&self, bin: &str, args: &[String]) -> Step {
+        let (program, lead) = match self.runtime.split_first() {
+            Some((program, rest)) => (program.clone(), [rest, &[bin.to_owned()]].concat()),
+            None => (bin.to_owned(), Vec::new()),
+        };
+        Step {
+            tool: Some(self.manager.clone()),
+            program,
+            args: lead
+                .into_iter()
+                .chain(args.iter().cloned())
+                .map(Arg::Lit)
+                .collect(),
+            env: BTreeMap::new(),
+            with: Vec::new(),
+        }
+    }
+
+    /// The step that prints the version of the entry at `bin`.
+    #[must_use]
+    pub fn version_step(&self, bin: &str) -> Step {
+        self.step(bin, &self.version)
+    }
+
+    /// What runs instead of the check's steps, with the entry at `bin`.
+    #[must_use]
+    pub fn steps(&self, bin: &str) -> Vec<Step> {
+        vec![self.step(bin, &self.args)]
+    }
+
+    /// What `--fix` runs instead of the check's fix steps, with the entry at
+    /// `bin`.
+    #[must_use]
+    pub fn fix_steps(&self, bin: &str) -> Vec<Step> {
+        vec![self.step(bin, &self.fix)]
+    }
 }
 
 impl CheckDef {
@@ -409,6 +502,7 @@ impl CheckDef {
             .chain(&self.fix)
             .chain(&self.solution_steps)
             .flat_map(Step::tools)
+            .chain(self.project_tool.iter().map(|p| p.manager.as_str()))
             .collect();
         tools.sort_unstable();
         tools.dedup();
@@ -456,6 +550,7 @@ impl Builder {
             requires: Vec::new(),
             project_files: Vec::new(),
             solution_steps: Vec::new(),
+            project_tool: None,
         });
         let last = self.defs.len() - 1;
         &mut self.defs[last]
@@ -816,18 +911,36 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
         );
         def.exclusive = Some(format!("js-install:{}", def.scope));
         if settings.check == JsCheck::Biome {
+            const CI: &[&str] = &["ci", "--reporter=github", "--colors=off", "."];
+            const FIX: &[&str] = &["check", "--write", "."];
+            let owned = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+            let runtime: &[&str] = match settings.package_manager {
+                PackageManager::Bun => &["bun", "--no-install"],
+                PackageManager::Pnpm | PackageManager::Npm => &[],
+            };
             let def = b.add(
                 "js.biome",
                 "biome format and lint",
-                vec![Step::new(
-                    "biome",
-                    "biome",
-                    &["ci", "--reporter=github", "--colors=off", "."],
-                )],
+                vec![Step::new("biome", "biome", CI)],
                 js_inputs(),
             );
             def.output = OutputFormat::Biome;
-            def.fix = vec![Step::new("biome", "biome", &["check", "--write", "."])];
+            def.fix = vec![Step::new("biome", "biome", FIX)];
+            // A project that declares biome runs the version its lockfile
+            // pins, from its own install, so the install comes first. It is
+            // required either way: whether the package is declared is read
+            // at run time, after the plan is made.
+            def.project_tool = Some(ProjectTool {
+                tool: "biome".to_owned(),
+                package: "@biomejs/biome".to_owned(),
+                bin: "biome".to_owned(),
+                manager: pm.to_owned(),
+                runtime: owned(runtime),
+                version: owned(&["--version"]),
+                args: owned(CI),
+                fix: owned(FIX),
+            });
+            def.requires = vec![install_id.clone()];
         }
         if settings.typecheck == JsTypecheck::Tsc {
             let def = b.add(
@@ -1434,6 +1547,78 @@ command = ["cargo", "run", "--", "schema"]
             ["pnpm exec tsc -b {project-file} --noEmit --pretty false"]
         );
         assert_eq!(def.tools(), ["pnpm"]);
+    }
+
+    #[test]
+    fn a_declared_biome_runs_through_the_scopes_own_package_manager() {
+        let config = Config::parse(
+            "version = 1\n[js]\npackage-manager = \"bun\"\n\
+             [[js.scope]]\npath = \"app\"\n\
+             [[js.scope]]\npath = \"web\"\npackage-manager = \"npm\"\n",
+        )
+        .unwrap();
+        let defs = build(&config);
+        let biome = |scope: &str| {
+            defs.iter()
+                .find(|d| d.check == "js.biome" && d.scope == scope)
+                .unwrap()
+        };
+        let root = biome("app");
+        assert_eq!(
+            root.steps[0].display(),
+            "biome ci --reporter=github --colors=off ."
+        );
+        assert_eq!(root.requires, ["js.install@app"]);
+        let project = root.project_tool.as_ref().unwrap();
+        assert_eq!(
+            (project.tool.as_str(), project.package.as_str()),
+            ("biome", "@biomejs/biome")
+        );
+        // The resolved entry runs by its path, under bun's runtime with
+        // auto-install off, never through a package manager's exec.
+        let bin = "/repo/app/node_modules/.bin/biome";
+        assert_eq!(project.shown_bin(), "node_modules/.bin/biome");
+        assert_eq!(
+            project.version_step(bin).display(),
+            format!("bun --no-install {bin} --version")
+        );
+        assert_eq!(project.version_step(bin).tool.as_deref(), Some("bun"));
+        let shown = |steps: &[Step]| steps.iter().map(Step::display).collect::<Vec<_>>();
+        assert_eq!(
+            shown(&project.steps(bin)),
+            [format!(
+                "bun --no-install {bin} ci --reporter=github --colors=off ."
+            )]
+        );
+        assert_eq!(
+            shown(&project.fix_steps(bin)),
+            [format!("bun --no-install {bin} check --write .")]
+        );
+        assert_eq!(root.tools(), ["biome", "bun"]);
+        let web = biome("web");
+        assert_eq!(web.requires, ["js.install@web"]);
+        let npm = web.project_tool.as_ref().unwrap().version_step(bin);
+        assert_eq!(npm.display(), format!("{bin} --version"));
+        assert_eq!(npm.tool.as_deref(), Some("npm"));
+        assert_eq!(web.tools(), ["biome", "npm"]);
+        let config = Config::parse("version = 1\n[js]\npackage-manager = \"pnpm\"\n").unwrap();
+        let defs = build(&config);
+        let pnpm = defs.iter().find(|d| d.check == "js.biome").unwrap();
+        let step = pnpm.project_tool.as_ref().unwrap().steps(bin);
+        assert_eq!(
+            step[0].display(),
+            format!("{bin} ci --reporter=github --colors=off .")
+        );
+        assert_eq!(step[0].tool.as_deref(), Some("pnpm"));
+        // Every other check's tool comes from the tool map alone.
+        for def in every_variant() {
+            assert_eq!(
+                def.project_tool.is_some(),
+                def.check == "js.biome",
+                "{}",
+                def.check
+            );
+        }
     }
 
     #[test]

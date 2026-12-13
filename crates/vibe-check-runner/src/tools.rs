@@ -602,6 +602,118 @@ pub fn read_pin_file(root: &Utf8Path, path: &Utf8Path) -> Result<Option<String>,
         .map_err(|e| format!("{path}: cannot be read, so the pin it holds is unknown: {e}"))
 }
 
+/// The dependency tables of a `package.json` whose packages a frozen install
+/// puts in the scope's `node_modules`. `peerDependencies` is not one: whether
+/// a peer is installed depends on the package manager and its settings.
+pub const INSTALLED_DEPENDENCY_TABLES: &[&str] =
+    &["dependencies", "devDependencies", "optionalDependencies"];
+
+/// The repository-relative path of the `package.json` in `scope` (`.` for
+/// the root).
+#[must_use]
+pub fn package_json(scope: &Utf8Path) -> Utf8PathBuf {
+    if scope == "." {
+        Utf8PathBuf::from("package.json")
+    } else {
+        scope.join("package.json")
+    }
+}
+
+/// Whether the `package.json` in the repository-relative directory `scope`
+/// declares `package` in one of [`INSTALLED_DEPENDENCY_TABLES`], read
+/// through `files`: such a package is the project's pin of the tool it
+/// provides ([`vibe_check_core::catalogue::ProjectTool`]). `false` where the
+/// scope has no `package.json`.
+///
+/// # Errors
+/// A message naming the file, where it cannot be read ([`PinFiles::read`]),
+/// is not JSON, is not an object, or has a dependency table that is not an
+/// object: whether the project pins the tool is then unknown, and the check
+/// does not run another version in its place.
+pub fn declares_package(
+    files: &dyn PinFiles,
+    scope: &Utf8Path,
+    package: &str,
+) -> Result<bool, String> {
+    let path = package_json(scope);
+    let Some(text) = files.read(&path)? else {
+        return Ok(false);
+    };
+    let unknown = |why: &str| {
+        format!("{path}: {why}, so whether it declares {package} (and pins its version) is unknown")
+    };
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| unknown(&format!("not valid JSON ({e})")))?;
+    let manifest = json
+        .as_object()
+        .ok_or_else(|| unknown("not a JSON object"))?;
+    for table in INSTALLED_DEPENDENCY_TABLES {
+        match manifest.get(*table) {
+            None => {}
+            Some(serde_json::Value::Object(deps)) => {
+                if deps.contains_key(package) {
+                    return Ok(true);
+                }
+            }
+            Some(_) => return Err(unknown(&format!("its {table} is not an object"))),
+        }
+    }
+    Ok(false)
+}
+
+/// The project's installed `node_modules/.bin/<bin>` for the
+/// repository-relative directory `scope`, with every symbolic link
+/// resolved: the scope's own, else the nearest in a directory above it up to
+/// the repository root, where a workspace install hoists it. `Ok(None)`
+/// where none is there.
+///
+/// It is run by this path, never looked up on `PATH`, so nothing but the
+/// project's install can stand in for it.
+///
+/// # Errors
+/// A message naming the entry, where it cannot be resolved, resolves
+/// outside a `node_modules` directory under the repository root (a link in
+/// the untrusted checkout may point anywhere on the host), or is not a file.
+pub fn installed_bin(
+    root: &Utf8Path,
+    scope: &Utf8Path,
+    bin: &str,
+) -> Result<Option<Utf8PathBuf>, String> {
+    let base = canonical_root(root)?;
+    let mut dir = Some(if scope == "." {
+        Utf8Path::new("")
+    } else {
+        scope
+    });
+    while let Some(here) = dir {
+        let entry = here.join("node_modules").join(".bin").join(bin);
+        let unknown = |e: &dyn std::fmt::Display| format!("{entry}: cannot be resolved: {e}");
+        let real = match root.join(&entry).canonicalize_utf8() {
+            Ok(real) => real,
+            Err(e) if is_absent(&e) => {
+                dir = here.parent();
+                continue;
+            }
+            Err(e) => return Err(unknown(&e)),
+        };
+        let inside = real
+            .strip_prefix(&base)
+            .is_ok_and(|rel| rel.components().any(|c| c.as_str() == "node_modules"));
+        if !inside {
+            return Err(format!(
+                "{entry}: resolves outside the repository's node_modules through a symbolic \
+                 link, to {real}; vibe-check runs only the project's own install"
+            ));
+        }
+        return match real.metadata() {
+            Ok(meta) if meta.is_file() => Ok(Some(real)),
+            Ok(_) => Err(format!("{entry}: not a file")),
+            Err(e) => Err(unknown(&e)),
+        };
+    }
+    Ok(None)
+}
+
 /// List a repository directory for [`resolve_fallback`]: empty where it
 /// does not exist or is not a directory, an error naming it where it, or an
 /// entry in it, cannot be read, resolves outside the repository root through
@@ -1740,6 +1852,41 @@ mod tests {
         assert!(hint.contains("`mise use pnpm@12.29.0`"), "{hint}");
     }
 
+    #[test]
+    fn a_package_the_scope_installs_is_declared_and_an_unreadable_manifest_is_an_error() {
+        let declares = |text: Option<&str>| {
+            let entries: Vec<(&str, &str)> =
+                text.map(|t| ("web/package.json", t)).into_iter().collect();
+            declares_package(&files(&entries), Utf8Path::new("web"), "@biomejs/biome")
+        };
+        for table in INSTALLED_DEPENDENCY_TABLES {
+            let text = format!("{{\"{table}\": {{\"@biomejs/biome\": \"2.3.11\"}}}}");
+            assert_eq!(declares(Some(&text)), Ok(true), "{table}");
+        }
+        for text in [
+            "{}",
+            r#"{"devDependencies": {"typescript": "5.9.3"}}"#,
+            r#"{"peerDependencies": {"@biomejs/biome": "2"}}"#,
+            r#"{"name": "@biomejs/biome"}"#,
+        ] {
+            assert_eq!(declares(Some(text)), Ok(false), "{text}");
+        }
+        assert_eq!(declares(None), Ok(false));
+        for (text, why) in [
+            ("{", "not valid JSON"),
+            ("[]", "not a JSON object"),
+            (
+                r#"{"devDependencies": []}"#,
+                "its devDependencies is not an object",
+            ),
+        ] {
+            let e = declares(Some(text)).unwrap_err();
+            assert!(e.starts_with("web/package.json: "), "{e}");
+            assert!(e.contains(why), "{e}");
+            assert!(e.contains("whether it declares @biomejs/biome"), "{e}");
+        }
+    }
+
     /// An in-memory repository: each file by its path.
     struct MemFiles(BTreeMap<Utf8PathBuf, String>);
 
@@ -2605,5 +2752,75 @@ mod tests {
         assert_eq!(which("tool", Some(&path)), Some(root.join("tool")));
         assert_eq!(which("data", Some(&path)), None);
         assert_eq!(which("tool", None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_bin_is_the_scopes_or_a_hoisted_one_and_never_outside_node_modules() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path())
+            .unwrap()
+            .canonicalize_utf8()
+            .unwrap();
+        let mkdir = |p: &str| std::fs::create_dir_all(root.join(p)).unwrap();
+        let resolve = |scope: &str| installed_bin(&root, Utf8Path::new(scope), "biome");
+        mkdir("web/app");
+        assert_eq!(resolve("web/app"), Ok(None));
+        assert_eq!(resolve("."), Ok(None));
+
+        // npm and bun link it to the package's script; the hoisted one at
+        // the root serves a scope that has none of its own.
+        mkdir("node_modules/@biomejs/biome/bin");
+        mkdir("node_modules/.bin");
+        let script = root.join("node_modules/@biomejs/biome/bin/biome");
+        std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+        symlink(
+            "../@biomejs/biome/bin/biome",
+            root.join("node_modules/.bin/biome"),
+        )
+        .unwrap();
+        assert_eq!(resolve("."), Ok(Some(script.clone())));
+        assert_eq!(resolve("web/app"), Ok(Some(script)));
+
+        // The scope's own wins over the hoisted one (pnpm writes a wrapper).
+        mkdir("web/node_modules/.bin");
+        std::fs::write(root.join("web/node_modules/.bin/biome"), "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve("web/app"),
+            Ok(Some(root.join("web/node_modules/.bin/biome")))
+        );
+
+        // A link out of node_modules, in the repository or out of it, is an
+        // error, not a fall back to another one.
+        std::fs::write(root.join("web/biome"), "#!/bin/sh\n").unwrap();
+        mkdir("web/app/node_modules/.bin");
+        symlink(
+            "../../../biome",
+            root.join("web/app/node_modules/.bin/biome"),
+        )
+        .unwrap();
+        let e = resolve("web/app").unwrap_err();
+        assert!(
+            e.starts_with(
+                "web/app/node_modules/.bin/biome: resolves outside the repository's node_modules"
+            ),
+            "{e}"
+        );
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("biome"), "#!/bin/sh\n").unwrap();
+        std::fs::remove_file(root.join("web/app/node_modules/.bin/biome")).unwrap();
+        symlink(
+            outside.path().join("biome"),
+            root.join("web/app/node_modules/.bin/biome"),
+        )
+        .unwrap();
+        assert!(resolve("web/app").unwrap_err().contains("resolves outside"));
+        std::fs::remove_file(root.join("web/app/node_modules/.bin/biome")).unwrap();
+        mkdir("web/app/node_modules/.bin/biome");
+        assert_eq!(
+            resolve("web/app"),
+            Err("web/app/node_modules/.bin/biome: not a file".to_owned())
+        );
     }
 }

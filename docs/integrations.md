@@ -13,7 +13,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 |---|---|---|---|---|
 | [actionlint](https://github.com/rhysd/actionlint) | check | `aqua:rhysd/actionlint` | 1.7.12 | `repo.actionlint` |
 | [biome](https://biomejs.dev) | check | `aqua:biomejs/biome` | 2.6.10 | `js.biome` |
-| [bun](https://bun.sh) | fallback toolchain | `core:bun` | 1.4.5, unless the repository pins it | `js.install`, `js.test`, `js.typecheck` |
+| [bun](https://bun.sh) | fallback toolchain | `core:bun` | 1.4.5, unless the repository pins it | `js.biome`, `js.install`, `js.test`, `js.typecheck` |
 | [cargo](https://rustup.rs) | toolchain | native installer | repository pin | `rust.clippy`, `rust.docs`, `rust.fmt`, `rust.test` |
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | check | `aqua:EmbarkStudios/cargo-deny` | 0.22.3 | `rust.advisories`, `rust.deny` |
 | [cargo-hack](https://github.com/taiki-e/cargo-hack) | check | `github:taiki-e/cargo-hack` | 0.6.48 | `rust.msrv`, `rust.powerset` |
@@ -28,8 +28,8 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | [go](https://go.dev) | toolchain | native installer | repository pin | `go.fmt`, `go.test` |
 | [golangci-lint](https://golangci-lint.run) | check | `aqua:golangci/golangci-lint` | 2.16.0 | `go.lint` |
 | [govulncheck](https://go.dev/doc/security/vuln) | check | `go:golang.org/x/vuln/cmd/govulncheck` | 1.11.0 | `go.vuln` |
-| [npm](https://docs.npmjs.com/cli) | toolchain | native installer | repository pin | `js.install`, `js.test`, `js.typecheck` |
-| [pnpm](https://pnpm.io) | fallback toolchain | `aqua:pnpm/pnpm` | 12.29.0, unless the repository pins it | `js.install`, `js.test`, `js.typecheck` |
+| [npm](https://docs.npmjs.com/cli) | toolchain | native installer | repository pin | `js.biome`, `js.install`, `js.test`, `js.typecheck` |
+| [pnpm](https://pnpm.io) | fallback toolchain | `aqua:pnpm/pnpm` | 12.29.0, unless the repository pins it | `js.biome`, `js.install`, `js.test`, `js.typecheck` |
 | [ruff](https://docs.astral.sh/ruff) | check | `aqua:astral-sh/ruff` | 0.17.7 | `python.format`, `python.lint` |
 | [shellcheck](https://www.shellcheck.net) | check | `aqua:koalaman/shellcheck` | 0.12.0 | `repo.shellcheck` |
 | [shfmt](https://github.com/mvdan/sh) | check | `aqua:mvdan/sh` | 3.15.0 | `repo.shfmt` |
@@ -48,7 +48,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | `go.lint` | go | golangci-lint | `golangci-lint` | `golangci-lint` |  |
 | `go.test` | go | go test | `go` | `go-test` |  |
 | `go.vuln` | go | govulncheck, called vulnerabilities only | `govulncheck` | `govulncheck` | yes |
-| `js.biome` | js | biome format and lint | `biome` | `biome` |  |
+| `js.biome` | js | biome format and lint | `biome`, `bun`, `npm`, `pnpm` | `biome` |  |
 | `js.install` | js | frozen-lockfile install | `bun`, `npm`, `pnpm` | `exit-code` |  |
 | `js.test` | js | the package's test script | `bun`, `npm`, `pnpm` | `exit-code` |  |
 | `js.typecheck` | js | tsc --noEmit | `bun`, `npm`, `pnpm` | `tsc` |  |

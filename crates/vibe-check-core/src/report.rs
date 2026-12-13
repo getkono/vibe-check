@@ -281,6 +281,16 @@ pub fn plan_human(planned: &[PlannedCheck]) -> String {
                 step.display()
             );
         }
+        if let Some(project) = &p.def.project_tool {
+            for step in project.steps(&project.shown_bin()) {
+                let _ = writeln!(
+                    out,
+                    "    $ {}  (instead, where package.json declares {})",
+                    step.display(),
+                    project.package
+                );
+            }
+        }
     }
     let _ = writeln!(out, "{} check(s) planned", planned.len());
     out
