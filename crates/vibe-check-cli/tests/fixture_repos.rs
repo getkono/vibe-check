@@ -151,6 +151,49 @@ fn a_missing_tool_blocks_rather_than_passing() {
     );
 }
 
+/// `run --format github` with `GITHUB_OUTPUT` set, returning the outputs it
+/// appended: what the action's cache-save decision reads (#171).
+fn github_outputs(f: &Fixture, args: &[&str]) -> (Output, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Utf8Path::from_path(dir.path()).unwrap().join("output");
+    let mut all = vec!["--format", "github"];
+    all.extend_from_slice(args);
+    let out = f.run_with(&all, &[("GITHUB_OUTPUT", path.as_str())]);
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    (out, written)
+}
+
+#[test]
+fn the_github_format_writes_the_errored_and_executed_counts_to_github_output() {
+    let f = Fixture::new(TYPOS_ONLY);
+    let (clean, written) = github_outputs(&f, &["--no-cache"]);
+    assert_eq!(code(&clean), 0, "{}{}", stdout(&clean), stderr(&clean));
+    assert_eq!(written, "errored=0\nexecuted=1\n");
+
+    // Every check errored, as in the trial that saved an empty cache.
+    std::fs::remove_file(f.stubs.dir().join("typos")).unwrap();
+    let (errored, written) = github_outputs(&f, &["--no-cache"]);
+    assert_eq!(
+        code(&errored),
+        1,
+        "{}{}",
+        stdout(&errored),
+        stderr(&errored)
+    );
+    assert_eq!(written, "errored=1\nexecuted=0\n");
+}
+
+#[test]
+fn a_run_served_from_the_result_cache_executed_nothing() {
+    let f = Fixture::new(TYPOS_ONLY);
+    let (first, written) = github_outputs(&f, &[]);
+    assert_eq!(code(&first), 0, "{}{}", stdout(&first), stderr(&first));
+    assert_eq!(written, "errored=0\nexecuted=1\n");
+    let (second, written) = github_outputs(&f, &[]);
+    assert_eq!(code(&second), 0, "{}{}", stdout(&second), stderr(&second));
+    assert_eq!(written, "errored=0\nexecuted=0\n");
+}
+
 #[test]
 fn an_unconfigured_ecosystem_is_a_usage_error_pointing_at_init() {
     let mut f = Fixture::new(TYPOS_ONLY);

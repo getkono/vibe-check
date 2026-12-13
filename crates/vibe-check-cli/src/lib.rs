@@ -216,9 +216,40 @@ async fn run_checks(
                     eprintln!("warning: could not write the job summary to {path}: {e}");
                 }
             }
+            if let Some(path) = env.get("GITHUB_OUTPUT").filter(|p| !p.is_empty()) {
+                use std::io::Write;
+                let written = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut f| f.write_all(step_outputs(&report).as_bytes()));
+                if let Err(e) = written {
+                    eprintln!("warning: could not write the step outputs to {path}: {e}");
+                }
+            }
         }
     }
     Ok(report.exit_code())
+}
+
+/// The step outputs the action's cache-save decision reads
+/// (`dist/save-decision.sh`), counted from the report rather than inferred
+/// from the exit code, which cannot tell a failing check from one that never
+/// ran (#171).
+///
+/// `errored` counts results in ERROR: a check that could not run built
+/// nothing worth caching. `executed` counts the checks that ran a tool in this
+/// run (pass, fail, pre-existing), so a run served wholly from the result
+/// cache, which built nothing either, is not mistaken for a warm one. A
+/// missing line, because the write failed or the binary never got this far,
+/// reads as "do not save" on the other side: it fails closed.
+fn step_outputs(report: &vibe_check_core::result::Report) -> String {
+    use vibe_check_core::result::Outcome;
+    let count =
+        |pred: fn(Outcome) -> bool| report.results.iter().filter(|r| pred(r.outcome)).count();
+    let errored = count(|o| o == Outcome::Error);
+    let executed = count(|o| matches!(o, Outcome::Pass | Outcome::Fail | Outcome::PreExisting));
+    format!("errored={errored}\nexecuted={executed}\n")
 }
 
 fn prepare_for(
