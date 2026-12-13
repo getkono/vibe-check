@@ -135,8 +135,9 @@ workspace's `exclude`, or give each workspace its own `rust.scope`.
 Every Rust check except `rust.fmt` runs cargo with `--locked` (`rust.semver`
 runs `cargo fetch --locked` first, as cargo-semver-checks takes no such flag),
 so a check never rewrites `Cargo.lock`. A lockfile that does not match the
-manifests fails the check, and so does a missing one: commit `Cargo.lock`, for
-a library too.
+manifests fails the check, and so does a missing one: run
+`cargo update --workspace` (`cargo generate-lockfile` where there is none) and
+commit `Cargo.lock`, for a library too. The failing check's summary says so.
 
 ## `[js]`
 
@@ -352,6 +353,11 @@ checkout already holds. A recorded commit it does not hold is never fetched:
 the baseline is unavailable instead. So is a submodule path your checkout
 reaches through a symbolic link, or whose `.git` does not lead into your
 checkout's own git directory: git is never run there.
+
+A Rust check runs on a merge base that commits no `Cargo.lock` without
+`--locked`, so the pull request that first commits the lockfile still has a
+baseline: cargo resolves one in the throwaway merge-base checkout. Your
+checkout always runs with `--locked`.
 
 `rust.advisories`, `go.vuln` and `repo.dependable` are baselined by default,
 because a new advisory against an old dependency is not the pull request's

@@ -935,6 +935,8 @@ fn a_stale_lockfile_fails_the_cargo_check_and_is_left_as_committed() {
     let log = result["log"].as_str().unwrap();
     assert!(log.contains("Cargo.lock"), "{log}");
     assert!(log.contains("--locked"), "{log}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("cargo update --workspace"), "{summary}");
     let lockfile = std::fs::read_to_string(f.repo.root().join("Cargo.lock")).unwrap();
     assert_eq!(lockfile, STALE_LOCK);
 }
@@ -948,6 +950,8 @@ fn a_missing_lockfile_fails_the_cargo_check_and_none_is_written() {
     assert_eq!(result["outcome"], "fail", "{result}");
     let log = result["log"].as_str().unwrap();
     assert!(log.contains("Cargo.lock"), "{log}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("commit Cargo.lock"), "{summary}");
     assert!(!f.repo.root().join("Cargo.lock").exists());
 }
 

@@ -512,6 +512,30 @@ impl CheckDef {
             || selector == self.ecosystem.as_str()
     }
 
+    /// This check with cargo's `--locked` taken out of every step, for a
+    /// merge-base run whose tree commits no `Cargo.lock`.
+    ///
+    /// The pull request that first commits the lockfile would otherwise
+    /// find its merge base failing every Rust check with no finding, so a
+    /// baseline (on by default for `rust.advisories`) could never be
+    /// established and a finding already on the merge base would block.
+    /// The merge-base tree is a throwaway checkout, so the lockfile cargo
+    /// writes there touches nothing tracked; the head still runs locked.
+    #[must_use]
+    pub fn unlocked(&self) -> Self {
+        let locked = Arg::Lit("--locked".to_owned());
+        let mut def = self.clone();
+        for step in def
+            .steps
+            .iter_mut()
+            .chain(&mut def.fix)
+            .chain(&mut def.solution_steps)
+        {
+            step.args.retain(|a| *a != locked);
+        }
+        def
+    }
+
     /// The tool-map ids this check needs.
     #[must_use]
     pub fn tools(&self) -> Vec<&str> {
@@ -1811,6 +1835,39 @@ command = ["cargo", "run", "--", "schema"]
                         def.check
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unlocked_check_differs_only_by_its_locked_flags() {
+        for def in every_rust_check("nextest") {
+            let unlocked = def.unlocked();
+            for step in unlocked
+                .steps
+                .iter()
+                .chain(&unlocked.fix)
+                .chain(&unlocked.solution_steps)
+            {
+                assert!(
+                    !step.display().contains("--locked"),
+                    "{}: {}",
+                    def.check,
+                    step.display()
+                );
+            }
+            let mut relocked = unlocked.clone();
+            relocked.steps.clone_from(&def.steps);
+            relocked.fix.clone_from(&def.fix);
+            relocked.solution_steps.clone_from(&def.solution_steps);
+            assert_eq!(relocked, def, "{}: only the steps change", def.check);
+            for (a, b) in def.steps.iter().zip(&unlocked.steps) {
+                let kept: Vec<&Arg> = a
+                    .args
+                    .iter()
+                    .filter(|x| **x != Arg::Lit("--locked".to_owned()))
+                    .collect();
+                assert_eq!(kept, b.args.iter().collect::<Vec<_>>(), "{}", def.check);
             }
         }
     }
