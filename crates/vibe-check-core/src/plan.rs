@@ -7,6 +7,12 @@
 //! For the same reason a marker outside every configured `[[<eco>.scope]]` is
 //! an error: a monorepo that scopes `svc-a` and gains `svc-b/go.mod` would
 //! otherwise have `svc-b` go unchecked while the `[go]` section looks complete.
+//!
+//! Go is stricter still: every `go.mod` directory must be a scope itself, not
+//! merely lie inside one. `go test ./...`, `golangci-lint run` and
+//! `govulncheck ./...` stop at any directory holding its own `go.mod`, so a
+//! module nested in a scope (`svc-a/tools/go.mod` under `svc-a`, or `svc/go.mod`
+//! under the root) is reached by none of them.
 
 use std::collections::BTreeSet;
 
@@ -14,7 +20,7 @@ use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde::Serialize;
 
 use crate::catalogue::{self, CheckDef};
-use crate::config::Config;
+use crate::config::{Config, Scope};
 use crate::ecosystem::{Detected, Ecosystem, marker_path};
 
 /// What planning reads.
@@ -79,6 +85,23 @@ pub enum PlanError {
         /// The configured scope paths, comma-separated.
         scopes: String,
     },
+    /// A Go module lies inside a `[[go.scope]]` without being one, so the
+    /// scope's `./...` stops at its `go.mod` and no check reads it.
+    #[error(
+        "found `{evidence}` inside [[go.scope]] `{scope}` in {file}, but it is its own Go \
+         module, which `./...` from `{scope}` does not reach. Add a [[go.scope]] with \
+         path = \"{dir}\", {ignore_paths}or add \"go\" to `ignore`",
+        file = crate::config::FILE_NAME,
+        ignore_paths = ignore_paths_fix(dir)
+    )]
+    NestedGoModule {
+        /// The nested module's `go.mod`.
+        evidence: Utf8PathBuf,
+        /// The directory holding it.
+        dir: Utf8PathBuf,
+        /// The scope it lies inside (`.` for the root).
+        scope: Utf8PathBuf,
+    },
     /// A `--check`, `--skip`, waiver or baseline key names nothing.
     #[error(
         "{origin} names `{target}`, which is not a check this configuration can run; \
@@ -102,6 +125,55 @@ fn ignore_paths_fix(dir: &Utf8Path) -> String {
     } else {
         format!("list `{dir}` in `ignore-paths`, ")
     }
+}
+
+/// A path's components without `.`, so `./svc`, `svc` and `.` (empty) compare
+/// as directories rather than as strings.
+fn components(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
+    path.components()
+        .filter(|c| !matches!(c, Utf8Component::CurDir))
+        .collect()
+}
+
+/// Reject a detected `go.mod` directory that is not itself a `[[go.scope]]`.
+///
+/// Containment, which [`Config::covers`] decides and is right for Cargo and JS
+/// workspaces, is not enough for Go: every Go check runs `./...` (or walks the
+/// module) from the scope directory, and the Go tools stop at a nested
+/// `go.mod`. A directory outside every scope is reported as
+/// [`PlanError::OutsideScope`] before this runs, so each directory here lies
+/// inside at least one scope.
+fn nested_go_module(config: &Config, detected: &Detected) -> Result<(), PlanError> {
+    let Some(dirs) = detected.roots.get(&Ecosystem::Go) else {
+        return Ok(());
+    };
+    let root = [Scope {
+        path: Utf8PathBuf::from("."),
+    }];
+    let scopes = match config.scopes(Ecosystem::Go) {
+        Some([]) | None => &root[..],
+        Some(listed) => listed,
+    };
+    for dir in dirs {
+        let parts = components(dir);
+        if scopes.iter().any(|s| components(&s.path) == parts) {
+            continue;
+        }
+        // The innermost scope holding it is the one whose `./...` stops short.
+        let Some(scope) = scopes
+            .iter()
+            .filter(|s| parts.starts_with(&components(&s.path)))
+            .max_by_key(|s| components(&s.path).len())
+        else {
+            continue;
+        };
+        return Err(PlanError::NestedGoModule {
+            evidence: marker_path(Ecosystem::Go, dir).unwrap_or_else(|| dir.clone()),
+            dir: dir.clone(),
+            scope: scope.path.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Whether `target` names something: an ecosystem, a catalogue id, or an
@@ -142,7 +214,8 @@ pub fn check_target(
 ///
 /// # Errors
 /// [`PlanError`] for an unconfigured ecosystem, a detected directory outside
-/// every configured scope, or a name that matches nothing.
+/// every configured scope, a Go module that is not itself a scope, or a name
+/// that matches nothing.
 pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
     let config = request.config;
     for ecosystem in Ecosystem::LANGUAGES {
@@ -178,6 +251,9 @@ pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
                 dir: dir.clone(),
                 scopes,
             });
+        }
+        if ecosystem == Ecosystem::Go {
+            nested_go_module(config, request.detected)?;
         }
     }
 
@@ -317,7 +393,7 @@ mod tests {
         .unwrap();
         let planned = plan(PlanRequest {
             config: &scoped,
-            detected: &detected(&["svc-a/go.mod", "svc-b/go.mod", "svc-a/tools/go.mod"]),
+            detected: &detected(&["svc-a/go.mod", "svc-b/go.mod"]),
             changed: None,
             select: &["go".to_owned()],
         })
@@ -334,6 +410,93 @@ mod tests {
             })
             .is_ok(),
             "a section with no scope covers the whole tree"
+        );
+    }
+
+    #[test]
+    fn a_go_module_nested_in_a_scope_is_an_error_naming_the_fix() {
+        let go = |config: &str, files: &[&str]| {
+            plan(PlanRequest {
+                config: &Config::parse(config).unwrap(),
+                detected: &detected(files),
+                changed: None,
+                select: &[],
+            })
+        };
+        let err = go(
+            "version = 1\n[go]\n[[go.scope]]\npath = \"svc-a\"\n",
+            &["svc-a/go.mod", "svc-a/tools/go.mod"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PlanError::NestedGoModule {
+                evidence: Utf8PathBuf::from("svc-a/tools/go.mod"),
+                dir: Utf8PathBuf::from("svc-a/tools"),
+                scope: Utf8PathBuf::from("svc-a"),
+            }
+        );
+        let message = err.to_string();
+        assert!(message.contains("path = \"svc-a/tools\""), "{message}");
+        assert!(message.contains("ignore-paths"), "{message}");
+
+        assert_eq!(
+            go("version = 1\n[go]\n", &["go.mod", "svc/go.mod"]),
+            Err(PlanError::NestedGoModule {
+                evidence: Utf8PathBuf::from("svc/go.mod"),
+                dir: Utf8PathBuf::from("svc"),
+                scope: Utf8PathBuf::from("."),
+            }),
+            "a section with no scope is the root, whose `./...` stops at `svc/go.mod`"
+        );
+        assert!(
+            matches!(
+                go("version = 1\n[go]\n", &["svc/go.mod"]),
+                Err(PlanError::NestedGoModule { .. })
+            ),
+            "a module below an unscoped root is unreached even with no root module"
+        );
+
+        let nested = go(
+            "version = 1\n[go]\n[[go.scope]]\npath = \".\"\n[[go.scope]]\npath = \"a\"\n",
+            &["go.mod", "a/go.mod", "a/b/go.mod"],
+        );
+        assert!(
+            matches!(&nested, Err(PlanError::NestedGoModule { scope, .. }) if scope == "a"),
+            "the innermost holding scope is named: {nested:?}"
+        );
+
+        let planned = go(
+            "version = 1\n[go]\n[[go.scope]]\npath = \".\"\n[[go.scope]]\npath = \"svc\"\n",
+            &["go.mod", "svc/go.mod"],
+        )
+        .unwrap();
+        assert!(ids(&planned).contains(&"go.test@svc".to_owned()));
+        assert!(ids(&planned).contains(&"go.test".to_owned()));
+        assert!(
+            go(
+                "version = 1\n[go]\n[[go.scope]]\npath = \"./svc\"\n",
+                &["svc/go.mod"]
+            )
+            .is_ok(),
+            "scopes compare as directories, not strings"
+        );
+
+        assert!(
+            go(
+                "version = 1\n[rust]\n",
+                &["Cargo.toml", "crates/a/Cargo.toml"]
+            )
+            .is_ok(),
+            "containment still suffices outside Go"
+        );
+        assert!(
+            go(
+                "version = 1\nignore = [\"go\"]\n[go]\n",
+                &["go.mod", "svc/go.mod"]
+            )
+            .is_ok(),
+            "an ignored Go is not checked for nesting"
         );
     }
 
