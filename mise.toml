@@ -96,10 +96,6 @@ description = "Run all Rust tests"
 # tasks stop passing `--all-features` in the same commit.
 run = "cargo test --workspace --all-targets --all-features"
 
-[tasks.snapshot-accept]
-description = "Accept pending insta snapshots"
-run = "cargo insta accept --workspace"
-
 [tasks.check]
 description = "Run all read-only quality checks"
 # `lint-deny` sits with the other static checks rather than after `test`,

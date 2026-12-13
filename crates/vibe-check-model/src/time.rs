@@ -11,7 +11,7 @@
 //! shape a time-dependent decision's input may take, and there is no way to
 //! build one out of the current moment.
 //!
-//! `clippy.toml` bans `Timestamp::now` and `Zoned::now` alongside their `std`
+//! `clippy.toml` bans `Timestamp::now` and `ZonedDateTime::now` alongside their `std`
 //! equivalents, and `vibe-check-host`'s `clock` module holds the workspace's
 //! single sanctioned exception, for display fields that are on the digest's
 //! exclusion list. This module is the other half of that argument: the lint
@@ -98,7 +98,7 @@ impl DecisionTime {
     /// waiver's expiry by a day. See the type's doc comment.
     #[must_use]
     pub fn utc_date(self) -> Date {
-        self.0.to_zoned(TimeZone::UTC).date()
+        self.0.to_zoned_datetime(TimeZone::UTC).date()
     }
 }
 
@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(decision.utc_date(), date(2026, 3, 4));
         assert_ne!(
             decision.utc_date(),
-            at.to_zoned(far_east).date(),
+            at.to_zoned_datetime(far_east).date(),
             "the fixture must actually straddle a day boundary, or this test \
              proves nothing about the zone the accessor uses"
         );

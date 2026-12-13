@@ -223,11 +223,12 @@ same clock without ever spelling the word, and a guard that only knows `now`
 goes green while one of them sits in the file.
 
 The banned methods are `SystemTime::now`, `Instant::now`, `jiff::Timestamp::now`,
-`jiff::Zoned::now`, `jiff::tz::TimeZone::system`, `jiff::tz::TimeZone::try_system`,
+`jiff::ZonedDateTime::now`, `jiff::tz::TimeZone::system`,
+`jiff::tz::TimeZone::try_system`, `jiff::tz::TimeZone::try_system_with_tz_env`,
 and `fs::read_dir`. The jiff entries are the ones that bite: this workspace reads
 time through jiff, so banning only the `std` pair left the lint decorative in
-exactly the crate that reads a clock. The two `TimeZone` entries are there
-because a zone read is half a clock read — `committer_date.to_zoned(TimeZone::system()).date()`
+exactly the crate that reads a clock. The three `TimeZone` entries are there
+because a zone read is half a clock read — `committer_date.to_zoned_datetime(TimeZone::system()).date()`
 gives two runners in different zones two different dates for one commit, and one
 commit with two dates is one pull request with two verdicts.
 
