@@ -3,7 +3,8 @@
 //!
 //! Reads go through `karet-vcs`, whose `range_changes` forces rename
 //! detection on regardless of `diff.renames`, so a developer's git config
-//! cannot change which checks a change touches. `gix::Repository` is not
+//! cannot change which checks a change touches; where it cannot list a change,
+//! `git diff-tree -M` lists it instead. `gix::Repository` is not
 //! `Sync`, so these are blocking functions that open the repository per call;
 //! the engine calls them before it fans out, or from a blocking task.
 //!
@@ -96,6 +97,13 @@ pub fn merge_base(root: &Utf8Path, base: &str, head: &str) -> Result<String, Git
 /// Paths `head` changed since it diverged from `base`, both sides of a
 /// rename included.
 ///
+/// When `range_changes` fails, git lists the change instead: a pull request
+/// that turns a submodule into a file or symlink at the same path makes
+/// `range_changes` read the commit the gitlink records, which lives in the
+/// submodule's repository and not in this one, so it fails where git, which
+/// never reads a gitlink's commit, does not. Only when both fail is the
+/// listing an error, and the error names both.
+///
 /// # Errors
 /// [`GitError`] on an unresolvable revision or a non-UTF-8 path.
 pub fn changed_paths(
@@ -103,14 +111,94 @@ pub fn changed_paths(
     base: &str,
     head: &str,
 ) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
-    let changes = open(root)?
-        .range_changes(base, head, true)
-        .map_err(|e| GitError::Git(format!("reading changes {base}...{head}: {e}")))?;
+    let changes = match open(root)?.range_changes(base, head, true) {
+        Ok(changes) => changes,
+        Err(e) => {
+            return listed_by_git(root, base, head).map_err(|fallback| {
+                GitError::Git(format!(
+                    "reading changes {base}...{head}: {e}; listing them with git: {fallback}"
+                ))
+            });
+        }
+    };
     let mut paths = BTreeSet::new();
     for change in changes {
         paths.insert(to_utf8(change.path)?);
         if let Some(old) = change.old_path {
             paths.insert(to_utf8(old)?);
+        }
+    }
+    Ok(paths)
+}
+
+/// [`changed_paths`] as `git diff-tree` lists it, between the merge base and
+/// the head, both resolved to hashes first so neither reaches git as an
+/// option.
+///
+/// `-M` forces rename detection as `range_changes` does, whatever
+/// `diff.renames` says; `--no-ext-diff` and `--no-textconv` keep any diff
+/// driver the repository configures from running, and [`offline_git`] keeps
+/// git offline and hookless.
+fn listed_by_git(
+    root: &Utf8Path,
+    base: &str,
+    head: &str,
+) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+    let head = resolve(root, head)?;
+    let base = merge_base(root, base, &head)?;
+    let out = offline_git(
+        root,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "-M",
+            "--name-status",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base,
+            &head,
+        ],
+    )?;
+    parse_name_status(&out)
+}
+
+/// Parse `git diff-tree -z --name-status`: each entry is a status field and
+/// its path, or for a rename or copy (`R`/`C` and a score) its two paths.
+/// An entry git does not document, or a path that is not UTF-8, is an error.
+fn parse_name_status(out: &[u8]) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+    let undocumented = |field: &[u8]| {
+        GitError::Git(format!(
+            "git diff-tree printed an entry it does not document: {}",
+            String::from_utf8_lossy(field)
+        ))
+    };
+    let path = |raw: &[u8]| {
+        if raw.is_empty() {
+            return Err(undocumented(raw));
+        }
+        std::str::from_utf8(raw)
+            .map(Utf8PathBuf::from)
+            .map_err(|_| GitError::NonUtf8Path(String::from_utf8_lossy(raw).into_owned()))
+    };
+    let Some(body) = out.strip_suffix(b"\0") else {
+        return if out.is_empty() {
+            Ok(BTreeSet::new())
+        } else {
+            Err(undocumented(out))
+        };
+    };
+    let mut paths = BTreeSet::new();
+    let mut fields = body.split(|b| *b == 0);
+    while let Some(status) = fields.next() {
+        let count = match status {
+            [b'R' | b'C', score @ ..] if score.iter().all(u8::is_ascii_digit) => 2,
+            [b'A' | b'D' | b'M' | b'T' | b'U' | b'X'] => 1,
+            _ => return Err(undocumented(status)),
+        };
+        for _ in 0..count {
+            let raw = fields.next().ok_or_else(|| undocumented(status))?;
+            paths.insert(path(raw)?);
         }
     }
     Ok(paths)
@@ -816,5 +904,92 @@ mod tests {
         assert!(!at.exists());
         let listed = repo.git(&["worktree", "list", "--porcelain"]);
         assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    }
+
+    /// A pull request that turns the submodule `vendor/lib` into `kind` at
+    /// the same path, renaming `src/original.rs` alongside it.
+    fn submodule_becomes(kind: &str) -> (TestRepo, TestRepo, String) {
+        let (mut repo, lib, _) = with_submodule();
+        repo.write(
+            "src/original.rs",
+            "pub fn stable_content_for_detection() {}\n",
+        );
+        let base = repo.commit("chore: add a file to rename");
+        repo.git(&["rm", "--quiet", "--cached", "vendor/lib"]);
+        std::fs::remove_dir_all(repo.root().join("vendor/lib")).unwrap();
+        match kind {
+            #[cfg(unix)]
+            "symlink" => {
+                std::os::unix::fs::symlink("../src", repo.root().join("vendor/lib")).unwrap()
+            }
+            _ => repo.write("vendor/lib", "now a file\n"),
+        }
+        repo.git(&["mv", "src/original.rs", "src/renamed.rs"]);
+        repo.commit("feat: replace the submodule");
+        (repo, lib, base)
+    }
+
+    #[test]
+    fn a_submodule_that_becomes_a_blob_is_listed_without_reading_its_commit() {
+        let mut kinds = vec!["file"];
+        if cfg!(unix) {
+            kinds.push("symlink");
+        }
+        for kind in kinds {
+            let (repo, _lib, base) = submodule_becomes(kind);
+            let paths: Vec<String> = changed_paths(repo.root(), &base, "HEAD")
+                .unwrap_or_else(|e| panic!("{kind}: {e}"))
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert_eq!(
+                paths,
+                ["src/original.rs", "src/renamed.rs", "vendor/lib"],
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_lists_the_same_change_set_as_karet() {
+        let (mut repo, _) = diverged();
+        repo.checkout("master");
+        repo.write("unrelated.rs", "x");
+        repo.commit("chore: unrelated");
+        assert_eq!(
+            listed_by_git(repo.root(), "master", "feature").unwrap(),
+            changed_paths(repo.root(), "master", "feature").unwrap()
+        );
+        let (repo, base) = diverged();
+        assert!(listed_by_git(repo.root(), &base, "--output=x").is_err());
+    }
+
+    #[test]
+    fn the_name_status_listing_rejects_what_git_does_not_document() {
+        let listed: Vec<String> = parse_name_status(b"R087\0a\0b\0T\0c\0M\0d\0")
+            .unwrap()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(listed, ["a", "b", "c", "d"]);
+        assert!(parse_name_status(b"").unwrap().is_empty());
+        for bad in [
+            &b"M\0a"[..],
+            b"R100\0a\0",
+            b"Q\0a\0",
+            b"MM\0a\0",
+            b"Rx\0a\0b\0",
+            b"M\0\0",
+        ] {
+            assert!(
+                matches!(parse_name_status(bad), Err(GitError::Git(_))),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert!(matches!(
+            parse_name_status(b"M\0\xff\0"),
+            Err(GitError::NonUtf8Path(_))
+        ));
     }
 }
