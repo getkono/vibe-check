@@ -272,8 +272,8 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
 
 /// Check out `rev` detached at `dir`, which must not exist yet, with every
 /// submodule `root` has checked out populated at the commit `rev` records
-/// for it (see [`add_submodule_worktrees`]). On a failure nothing is left
-/// behind.
+/// for it, offline and from the objects `root` already holds. On a failure
+/// nothing is left behind.
 ///
 /// # Errors
 /// [`GitError`] when git refuses, or a submodule cannot be checked out at

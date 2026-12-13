@@ -270,6 +270,11 @@ many of its findings it matched. A baseline that could not be established
 without a finding read from its output) is an `error`, with every finding
 counted as new.
 
+The merge-base checkout has the submodules your checkout has initialised,
+at the commits the merge base records, taken offline from the objects your
+checkout already holds. A recorded commit it does not hold is never fetched:
+the baseline is unavailable instead.
+
 `rust.advisories`, `go.vuln` and `repo.dependable` are baselined by default,
 because a new advisory against an old dependency is not the pull request's
 fault. Everything else is not. Override per check id or instance id:

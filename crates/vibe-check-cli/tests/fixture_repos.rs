@@ -396,6 +396,85 @@ fn a_baseline_matches_findings_a_tool_reports_by_absolute_path() {
     assert_eq!(paths, [("new.txt", false), ("old.txt", true)]);
 }
 
+/// A repository whose typos stand-in needs `vendor/lib`, a submodule, as a
+/// build needs a path dependency: without it the stub fails with no finding
+/// read. The submodule carries a typo, so a finding exists on both sides.
+/// Returns the fixture, on branch `feature`, and the submodule's source.
+fn submodule_fixture() -> (Fixture, TestRepo) {
+    let config = format!("{TYPOS_ONLY}[baseline]\n\"repo.typos\" = true\n");
+    let mut f = Fixture::new(&config);
+    f.stubs.add(
+        "typos",
+        &TYPOS_STUB.replacen(
+            '\n',
+            "\n[ -f vendor/lib/lib.txt ] || { echo 'vendor/lib: no such path dependency' >&2; exit 3; }\n",
+            1,
+        ),
+    );
+    let mut lib = TestRepo::init();
+    lib.write("lib.txt", "teh\n");
+    lib.commit("chore: a library with an old typo");
+    f.repo.add_submodule("vendor/lib", &lib);
+    f.repo.commit("chore: vendor lib");
+    (f, lib)
+}
+
+#[test]
+fn a_baseline_runs_on_the_merge_base_with_the_heads_submodules() {
+    let (mut f, _lib) = submodule_fixture();
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "unrelated\n");
+    f.repo.commit("docs: unrelated");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.typos"), "pre-existing");
+
+    f.repo.write("new.txt", "teh\n");
+    f.repo.commit("docs: a new typo");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.typos");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    let mut paths: Vec<(&str, bool)> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap(),
+                f["pre_existing"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [("new.txt", false), ("vendor/lib/lib.txt", true)],
+        "{result}"
+    );
+}
+
+#[test]
+fn a_submodule_commit_the_head_does_not_hold_makes_the_baseline_unavailable() {
+    let (mut f, mut lib) = submodule_fixture();
+    lib.write("lib.txt", "teh, again\n");
+    let unfetched = lib.commit("chore: never fetched");
+    f.repo.stage_gitlink("vendor/lib", &unfetched);
+    f.repo
+        .commit_staged("chore: record a commit this clone never fetched");
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "unrelated\n");
+    // Records the submodule's checked-out commit again, which this clone has.
+    f.repo.commit("docs: unrelated");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.typos");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("baseline unavailable"), "{summary}");
+    assert!(summary.contains(&unfetched), "{summary}");
+}
+
 /// Only `repo.zizmor` runs, over one workflow file.
 const ZIZMOR_ONLY: &str = "version = 1
 [repo]
