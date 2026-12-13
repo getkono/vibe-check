@@ -243,6 +243,11 @@ pub struct CheckResult {
     /// The waiver that turned a block into `waived`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiver: Option<AppliedWaiver>,
+    /// For a [`Outcome::Waived`] result, the blocking outcome the waiver
+    /// covered (`fail` or `error`). A waiver hides the block, not what
+    /// happened: a waived ERROR still ran nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waived_outcome: Option<Outcome>,
     /// Wall-clock duration in milliseconds. Display only.
     #[serde(default)]
     pub duration_ms: u64,
@@ -260,6 +265,7 @@ impl CheckResult {
             findings: Vec::new(),
             log: String::new(),
             waiver: None,
+            waived_outcome: None,
             duration_ms: 0,
         }
     }
