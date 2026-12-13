@@ -18,7 +18,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | check | `aqua:EmbarkStudios/cargo-deny` | 0.22.3 | `rust.advisories`, `rust.deny` |
 | [cargo-hack](https://github.com/taiki-e/cargo-hack) | check | `github:taiki-e/cargo-hack` | 0.6.48 | `rust.msrv`, `rust.powerset` |
 | [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) | check | `github:taiki-e/cargo-llvm-cov` | 0.9.4 | `rust.coverage` |
-| [cargo-nextest](https://nexte.st) | check | `aqua:nextest-rs/nextest/cargo-nextest` | 0.9.152 | `rust.test` |
+| [cargo-nextest](https://nexte.st) | check | `aqua:nextest-rs/nextest/cargo-nextest` | 0.9.152 | `rust.coverage`, `rust.test` |
 | [cargo-nightly](https://rust-lang.github.io/rustup/concepts/channels.html) | toolchain | native installer | floats with rustup's current nightly | `rust.fmt` |
 | [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) | check | `github:obi1kenobi/cargo-semver-checks` | 0.52.0 | `rust.semver` |
 | [cargo-shear](https://github.com/Boshen/cargo-shear) | check | `github:Boshen/cargo-shear` | 1.14.1 | `rust.unused-deps` |
@@ -67,7 +67,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | `repo.zizmor` | repo | zizmor workflow security audit | `zizmor` | `sarif` |  |
 | `rust.advisories` | rust | cargo-deny security advisories | `cargo-deny` | `cargo-deny` | yes |
 | `rust.clippy` | rust | clippy with warnings denied | `cargo` | `cargo-json` |  |
-| `rust.coverage` | rust | line coverage threshold | `cargo-llvm-cov` | `exit-code` |  |
+| `rust.coverage` | rust | line coverage threshold | `cargo-llvm-cov`, `cargo-nextest` | `exit-code` |  |
 | `rust.deny` | rust | cargo-deny bans, licenses and sources | `cargo-deny` | `cargo-deny` |  |
 | `rust.docs` | rust | rustdoc with warnings denied | `cargo` | `cargo-json` |  |
 | `rust.fmt` | rust | rustfmt formatting | `cargo`, `cargo-nightly` | `rustfmt` |  |

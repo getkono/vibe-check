@@ -510,12 +510,20 @@ impl Engine {
             };
             let tool = step.tool.as_deref();
             let scope = def.scope.as_path();
-            if let Some(e) = self.provisioner.pin_error(scope, tool) {
+            if let Some(e) = step
+                .tools()
+                .find_map(|t| self.provisioner.pin_error(scope, Some(t)))
+            {
                 return StepsOutcome::error(e.to_owned(), String::new());
             }
-            let command = self.provisioner.command(scope, tool, &step.program, &args);
-            let via_mise = self.provisioner.via_mise(scope, tool);
-            let mut plan = match self.provisioner.plan(tree, scope, tool, command, scope) {
+            let command =
+                self.provisioner
+                    .command_with(scope, tool, &step.with, &step.program, &args);
+            let via_mise = self.provisioner.via_mise_with(scope, tool, &step.with);
+            let mut plan = match self
+                .provisioner
+                .plan_with(tree, scope, tool, &step.with, command, scope)
+            {
                 Ok(plan) => plan,
                 Err(e) => return StepsOutcome::error(e, String::new()),
             };
@@ -784,7 +792,7 @@ impl Engine {
         let steps_tools: Vec<&str> = if self.options.fix {
             def.tools()
         } else {
-            let mut t: Vec<&str> = def.steps.iter().filter_map(|s| s.tool.as_deref()).collect();
+            let mut t: Vec<&str> = def.steps.iter().flat_map(Step::tools).collect();
             t.sort_unstable();
             t.dedup();
             t

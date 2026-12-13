@@ -74,6 +74,13 @@ pub struct Step {
     pub args: Vec<Arg>,
     /// Extra environment for this step.
     pub env: BTreeMap<String, String>,
+    /// Further tool-map entries `program` runs in turn, provided beside
+    /// `tool`: `cargo llvm-cov nextest` runs `cargo nextest`, so the
+    /// cargo-nextest that `rust.test` would use has to be on its `PATH` too.
+    /// Left out of the serialized form when empty, so adding it moved no
+    /// other check's cache key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
 }
 
 impl Step {
@@ -83,7 +90,13 @@ impl Step {
             program: program.to_owned(),
             args: args.iter().map(|a| Arg::Lit((*a).to_owned())).collect(),
             env: BTreeMap::new(),
+            with: Vec::new(),
         }
+    }
+
+    fn with(mut self, tool: &str) -> Self {
+        self.with.push(tool.to_owned());
+        self
     }
 
     fn arg(mut self, arg: Arg) -> Self {
@@ -100,6 +113,14 @@ impl Step {
     fn env(mut self, key: &str, value: &str) -> Self {
         self.env.insert(key.to_owned(), value.to_owned());
         self
+    }
+
+    /// The tool-map ids this step needs: `tool`, then `with`.
+    pub fn tools(&self) -> impl Iterator<Item = &str> {
+        self.tool
+            .as_deref()
+            .into_iter()
+            .chain(self.with.iter().map(String::as_str))
     }
 
     /// The step as a command line, for display.
@@ -387,7 +408,7 @@ impl CheckDef {
             .iter()
             .chain(&self.fix)
             .chain(&self.solution_steps)
-            .filter_map(|s| s.tool.as_deref())
+            .flat_map(Step::tools)
             .collect();
         tools.sort_unstable();
         tools.dedup();
@@ -679,6 +700,14 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.exclusive = Some("cargo".to_owned());
         }
         if rust.powerset {
+            // No `--no-dev-deps`, for the reason `rust.msrv` has none:
+            // cargo-hack implements it by rewriting `Cargo.toml` for the
+            // length of the run, while checks outside the cargo lock read
+            // that file. It buys little here: with no target flag only
+            // libraries and binaries are built, and under feature resolver 2 (the
+            // default from edition 2021) a dev-dependency activates no
+            // feature in a build that does not need it, so a feature a
+            // combination forgot to enable is not supplied by one.
             let def = b.add(
                 "rust.powerset",
                 "every feature combination builds",
@@ -699,12 +728,29 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.exclusive = Some("cargo".to_owned());
         }
         if let Some(percent) = rust.coverage {
+            // Coverage runs the tests the way `rust.test` does: a suite that
+            // relies on nextest's process per test or its setup scripts
+            // fails under libtest's single process, so measuring it with
+            // `cargo test` reports failures `rust.test` never sees.
+            // `--no-tests=pass` matches `rust.test` too. Doctests are not
+            // measured under either runner, as `cargo llvm-cov` leaves them
+            // out unless asked.
+            let step = match rust.test {
+                RustTest::Nextest => Step::new(
+                    "cargo-llvm-cov",
+                    "cargo",
+                    &["llvm-cov", "nextest", "--workspace", "--no-tests=pass"],
+                )
+                .with("cargo-nextest"),
+                RustTest::Cargo | RustTest::None => {
+                    Step::new("cargo-llvm-cov", "cargo", &["llvm-cov", "--workspace"])
+                }
+            };
             let def = b.add(
                 "rust.coverage",
                 "line coverage threshold",
                 vec![
-                    Step::new("cargo-llvm-cov", "cargo", &["llvm-cov", "--workspace"])
-                        .lits(features)
+                    step.lits(features)
                         .lits(&["--fail-under-lines", &percent.to_string()]),
                 ],
                 all_files(),
@@ -1150,6 +1196,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                     program: program.clone(),
                     args: command.map(|a| Arg::Lit(a.clone())).collect(),
                     env: BTreeMap::new(),
+                    with: Vec::new(),
                 },
                 Step::new("git", "git", &["diff", "--exit-code", "--stat"]),
             ],
@@ -1736,5 +1783,63 @@ command = ["cargo", "run", "--", "schema"]
         );
 
         assert_eq!(fmt_def("false"), None);
+    }
+
+    fn rust_def(check: &str, rust: &str) -> CheckDef {
+        build(&Config::parse(&format!("version = 1\n[rust]\n{rust}")).unwrap())
+            .into_iter()
+            .find(|d| d.check == check)
+            .unwrap_or_else(|| panic!("{check} is planned"))
+    }
+
+    #[test]
+    fn coverage_runs_the_tests_with_the_configured_test_runner() {
+        let def = rust_def("rust.coverage", "coverage = 80\n");
+        assert_eq!(
+            def.steps[0].display(),
+            "cargo llvm-cov nextest --workspace --no-tests=pass --all-features \
+             --fail-under-lines 80"
+        );
+        assert_eq!(def.steps[0].with, ["cargo-nextest"]);
+        assert_eq!(def.tools(), ["cargo-llvm-cov", "cargo-nextest"]);
+
+        for test in ["cargo", "none"] {
+            let def = rust_def(
+                "rust.coverage",
+                &format!("test = \"{test}\"\ncoverage = 80\nfeatures = \"default\"\n"),
+            );
+            assert_eq!(
+                def.steps[0].display(),
+                "cargo llvm-cov --workspace --fail-under-lines 80",
+                "{test}"
+            );
+            assert_eq!(def.tools(), ["cargo-llvm-cov"], "{test}");
+        }
+    }
+
+    #[test]
+    fn coverage_uses_the_feature_set_the_tests_use() {
+        for (features, flag) in [("all", Some("--all-features")), ("default", None)] {
+            for test in ["nextest", "cargo"] {
+                let rust = format!("test = \"{test}\"\nfeatures = \"{features}\"\ncoverage = 80\n");
+                let flags = |check: &str| -> bool {
+                    rust_def(check, &rust).steps[0]
+                        .display()
+                        .split(' ')
+                        .any(|a| Some(a) == flag)
+                };
+                assert_eq!(flags("rust.test"), flag.is_some(), "{test} {features}");
+                assert_eq!(flags("rust.coverage"), flag.is_some(), "{test} {features}");
+            }
+        }
+    }
+
+    #[test]
+    fn powerset_resolves_dev_dependencies_and_builds_no_test_targets() {
+        let line = rust_def("rust.powerset", "powerset = true\n").steps[0].display();
+        assert_eq!(
+            line,
+            "cargo hack check --feature-powerset --workspace --message-format=json"
+        );
     }
 }

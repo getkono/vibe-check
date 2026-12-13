@@ -113,8 +113,8 @@ Every key is optional once the section exists.
 | `rust.advisories` | bool | `true` | `rust.advisories`: `cargo deny --workspace check advisories`. Baselined by default. |
 | `rust.msrv` | bool | `false` | `rust.msrv`: `cargo hack check --rust-version` builds each member's library and binaries, with `rust.features`, at the `rust-version` it declares. Tests, benches and examples are not built. A member that declares no `rust-version` (directly or as `rust-version.workspace = true`) is skipped; a scope where no member declares one, or whose member manifests cannot be read, is an error. |
 | `rust.semver` | bool | `false` | `rust.semver`: `cargo semver-checks` against the merge base. |
-| `rust.powerset` | bool | `false` | `rust.powerset`: every feature combination builds (`cargo hack`). |
-| `rust.coverage` | integer 0–100 | unset | `rust.coverage`: fail below this line coverage percentage (`cargo llvm-cov`). Unset means no coverage check. |
+| `rust.powerset` | bool | `false` | `rust.powerset`: every feature combination builds (`cargo hack check --feature-powerset`), libraries and binaries only. Dev-dependencies stay in resolution (no `--no-dev-deps`, which rewrites `Cargo.toml` while the check runs); under feature resolver 2, the default from edition 2021, they enable no feature in these builds. |
+| `rust.coverage` | integer 0–100 | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`. Unset means no coverage check. |
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
 
