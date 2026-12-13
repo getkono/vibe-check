@@ -221,9 +221,10 @@ pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
                 .copied()
                 .unwrap_or(def.baseline_default);
             let touched = match (&def.inputs, request.changed) {
-                (catalogue::Inputs::Files { .. }, Some(changed)) => {
-                    Some(changed.iter().any(|p| def.inputs.matches(&def.scope, p)))
-                }
+                (
+                    catalogue::Inputs::Files { .. } | catalogue::Inputs::Repository,
+                    Some(changed),
+                ) => Some(changed.iter().any(|p| def.inputs.matches(&def.scope, p))),
                 (catalogue::Inputs::CommitRange, Some(_)) => Some(true),
                 _ => None,
             };
