@@ -1,0 +1,506 @@
+//! Running processes.
+//!
+//! A [`ProcessPlan`] is data: program, arguments (never a shell string), a
+//! working directory, an environment allowlist and a timeout. The engine
+//! builds plans from catalogue entries and hands them to an [`Exec`]; nothing
+//! else runs anything, which is what lets tests substitute a fake.
+//!
+//! # Untrusted output
+//!
+//! A tool runs over pull-request code and its output is read back, so output
+//! is captured through a bounded reader: past [`OUTPUT_CAP`] bytes per stream
+//! the rest is drained and dropped, and the result says it was truncated.
+//!
+//! # Environment
+//!
+//! Children see an allowlist, not the parent's whole environment: a denylist
+//! means every new secret in CI is a leak until someone remembers it.
+
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use camino::Utf8PathBuf;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::clock::Stopwatch;
+
+/// Bytes kept from each of stdout and stderr.
+pub const OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+/// Variables passed through from the parent, when set.
+pub const INHERITED: &[&str] = &[
+    "APPDATA",
+    "BUN_INSTALL",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "CI",
+    "COMSPEC",
+    "GITHUB_ACTIONS",
+    "GOCACHE",
+    "GOFLAGS",
+    "GOMODCACHE",
+    "GOPATH",
+    "GOPRIVATE",
+    "GOPROXY",
+    "GOTOOLCHAIN",
+    "HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "LOCALAPPDATA",
+    "LOGNAME",
+    "NO_PROXY",
+    "NPM_CONFIG_CACHE",
+    "PATH",
+    "PATHEXT",
+    "PNPM_HOME",
+    "RUSTFLAGS",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "SYSTEMROOT",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USER",
+    "USERPROFILE",
+    "UV_CACHE_DIR",
+    "UV_PYTHON",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+/// Prefixes of variables passed through: mise's own configuration.
+pub const INHERITED_PREFIXES: &[&str] = &["MISE_"];
+
+/// Inherited variables that cannot change a check's result, and so stay out
+/// of the result-cache key: where caches, temporary files and the user's
+/// session live, how the network is reached, and `PATH`, whose effect is
+/// already in the key as the probed version of every tool the check runs.
+/// Every other inherited variable (`RUSTFLAGS`, `GOFLAGS`,
+/// `CARGO_TARGET_DIR`, `MISE_*`, ...) is part of the key, so a variable added
+/// to [`INHERITED`] is keyed until someone argues it belongs here.
+pub const NOT_KEYED: &[&str] = &[
+    "COMSPEC",
+    "GOCACHE",
+    "GOMODCACHE",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "LOGNAME",
+    "NO_PROXY",
+    "NPM_CONFIG_CACHE",
+    "PATH",
+    "PATHEXT",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "SYSTEMROOT",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USER",
+    "UV_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+/// The inherited variables a cached result depends on, sorted: what
+/// [`child_env`] passes through from `parent`, less [`NOT_KEYED`].
+#[must_use]
+pub fn keyed_env(parent: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+    child_env(parent, &BTreeMap::new())
+        .into_iter()
+        .filter(|(k, _)| !NOT_KEYED.contains(&k.as_str()))
+        .collect()
+}
+
+/// A described, not-yet-performed subprocess.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProcessPlan {
+    /// Program to run.
+    pub program: String,
+    /// Arguments, already split.
+    pub args: Vec<String>,
+    /// Absolute working directory.
+    pub cwd: Utf8PathBuf,
+    /// Variables set explicitly, after the allowlist.
+    pub env: BTreeMap<String, String>,
+    /// Wall-clock limit.
+    pub timeout: Duration,
+}
+
+impl ProcessPlan {
+    /// A plan with a stable locale and timezone and a one-hour limit.
+    #[must_use]
+    pub fn new(program: impl Into<String>, args: Vec<String>, cwd: Utf8PathBuf) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            cwd,
+            env: BTreeMap::from([
+                ("LC_ALL".to_owned(), "C".to_owned()),
+                ("TZ".to_owned(), "UTC".to_owned()),
+                ("NO_COLOR".to_owned(), "1".to_owned()),
+                ("CARGO_TERM_COLOR".to_owned(), "never".to_owned()),
+            ]),
+            timeout: Duration::from_secs(3600),
+        }
+    }
+
+    /// The command line, for display.
+    #[must_use]
+    pub fn display(&self) -> String {
+        std::iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// What a finished process produced.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct ProcessOutput {
+    /// Exit code, or `None` when killed by a signal or the timeout.
+    pub exit_code: Option<i32>,
+    /// Captured standard output, at most [`OUTPUT_CAP`] bytes.
+    pub stdout: Vec<u8>,
+    /// Captured standard error, at most [`OUTPUT_CAP`] bytes.
+    pub stderr: Vec<u8>,
+    /// Whether either stream was cut at the cap.
+    pub truncated: bool,
+    /// Whether the timeout fired.
+    pub timed_out: bool,
+    /// Milliseconds taken. Display only.
+    pub duration_ms: u64,
+}
+
+impl ProcessOutput {
+    /// Exit zero, not killed.
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        !self.timed_out && self.exit_code == Some(0)
+    }
+}
+
+/// Why a process could not be run at all.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExecError {
+    /// The program is not installed.
+    #[error("`{program}` was not found: {detail}")]
+    NotFound {
+        /// What we tried to run.
+        program: String,
+        /// The underlying reason.
+        detail: String,
+    },
+    /// Spawning or waiting failed.
+    #[error("could not run `{program}`: {detail}")]
+    Spawn {
+        /// What we tried to run.
+        program: String,
+        /// The underlying reason.
+        detail: String,
+    },
+}
+
+/// Runs processes.
+#[async_trait]
+pub trait Exec: Send + Sync {
+    /// Run a plan to completion, or until its timeout.
+    async fn run(&self, plan: &ProcessPlan) -> Result<ProcessOutput, ExecError>;
+}
+
+/// The real thing: `tokio::process` with a cleared environment.
+#[derive(Clone, Debug, Default)]
+pub struct SystemExec;
+
+async fn read_capped<R: AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = OUTPUT_CAP.saturating_sub(kept.len());
+                if n > room {
+                    truncated = true;
+                }
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+/// How long the output readers may run on once the process group is gone: a
+/// descendant that left the group (`setsid`) can still hold a pipe open.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// SIGKILL every process in the group `group` leads. An already-empty group
+/// is not an error.
+fn kill_group(group: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = group
+        .and_then(|g| i32::try_from(g).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = group;
+}
+
+/// A reader's capture, waiting at most [`DRAIN_GRACE`]. A reader that is
+/// still blocked after that is abandoned, and what it would have read counts
+/// as truncated.
+async fn drain(task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+    let abort = task.abort_handle();
+    match tokio::time::timeout(DRAIN_GRACE, task).await {
+        Ok(joined) => joined.unwrap_or_default(),
+        Err(_) => {
+            abort.abort();
+            (Vec::new(), true)
+        }
+    }
+}
+
+/// The environment a child sees: the allowlist from `parent`, then `set`.
+#[must_use]
+pub fn child_env(
+    parent: impl IntoIterator<Item = (String, String)>,
+    set: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = parent
+        .into_iter()
+        .filter(|(k, _)| {
+            INHERITED.contains(&k.as_str()) || INHERITED_PREFIXES.iter().any(|p| k.starts_with(p))
+        })
+        .collect();
+    env.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
+    env
+}
+
+#[async_trait]
+impl Exec for SystemExec {
+    async fn run(&self, plan: &ProcessPlan) -> Result<ProcessOutput, ExecError> {
+        let stopwatch = Stopwatch::start();
+        let mut command = tokio::process::Command::new(&plan.program);
+        command
+            .args(&plan.args)
+            .current_dir(plan.cwd.as_std_path())
+            .env_clear()
+            .envs(child_env(std::env::vars(), &plan.env))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ExecError::NotFound {
+                    program: plan.program.clone(),
+                    detail: "not on PATH".to_owned(),
+                }
+            } else {
+                ExecError::Spawn {
+                    program: plan.program.clone(),
+                    detail: e.to_string(),
+                }
+            }
+        })?;
+        // `process_group(0)` made the child the leader of a new group, so its
+        // pid is the group id.
+        let group = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let out_task = tokio::spawn(async move {
+            match stdout {
+                Some(s) => read_capped(s).await,
+                None => (Vec::new(), false),
+            }
+        });
+        let err_task = tokio::spawn(async move {
+            match stderr {
+                Some(s) => read_capped(s).await,
+                None => (Vec::new(), false),
+            }
+        });
+        let (exit_code, timed_out) = match tokio::time::timeout(plan.timeout, child.wait()).await {
+            Ok(Ok(status)) => (status.code(), false),
+            Ok(Err(e)) => {
+                return Err(ExecError::Spawn {
+                    program: plan.program.clone(),
+                    detail: e.to_string(),
+                });
+            }
+            Err(_) => {
+                kill_group(group);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                (None, true)
+            }
+        };
+        // The check is over once its direct child is: whatever it left behind
+        // in its group (a backgrounded helper, a test binary orphaned by the
+        // timeout) is killed, so nothing holds the output pipes open.
+        kill_group(group);
+        let (stdout, out_cut) = drain(out_task).await;
+        let (stderr, err_cut) = drain(err_task).await;
+        Ok(ProcessOutput {
+            exit_code,
+            stdout,
+            stderr,
+            truncated: out_cut || err_cut,
+            timed_out,
+            duration_ms: stopwatch.elapsed_ms(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_child_sees_the_allowlist_and_nothing_else() {
+        let parent = [
+            ("PATH".to_owned(), "/bin".to_owned()),
+            ("GITHUB_TOKEN".to_owned(), "secret".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "secret".to_owned()),
+            ("MISE_DATA_DIR".to_owned(), "/m".to_owned()),
+        ];
+        let env = child_env(parent, &BTreeMap::from([("TZ".into(), "UTC".into())]));
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["MISE_DATA_DIR", "PATH", "TZ"]
+        );
+    }
+
+    #[test]
+    fn build_flags_are_keyed_and_cache_locations_are_not() {
+        let parent = [
+            ("PATH".to_owned(), "/bin".to_owned()),
+            ("RUSTFLAGS".to_owned(), "-Dwarnings".to_owned()),
+            ("GOFLAGS".to_owned(), "-tags=x".to_owned()),
+            ("CARGO_TARGET_DIR".to_owned(), "/t".to_owned()),
+            ("UV_CACHE_DIR".to_owned(), "/c".to_owned()),
+            ("GITHUB_TOKEN".to_owned(), "secret".to_owned()),
+        ];
+        let keyed = keyed_env(parent);
+        assert_eq!(
+            keyed.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["CARGO_TARGET_DIR", "GOFLAGS", "RUSTFLAGS"]
+        );
+        assert!(NOT_KEYED.iter().all(|k| INHERITED.contains(k)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_captured_and_exit_codes_reported() {
+        let plan = ProcessPlan::new(
+            "sh",
+            vec!["-c".into(), "echo out; echo err >&2; exit 3".into()],
+            Utf8PathBuf::from("/"),
+        );
+        let out = SystemExec.run(&plan).await.unwrap();
+        assert_eq!(out.exit_code, Some(3));
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr, b"err\n");
+        assert!(!out.succeeded());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_beyond_the_cap_is_dropped_and_flagged() {
+        let plan = ProcessPlan::new(
+            "sh",
+            vec![
+                "-c".into(),
+                format!("head -c {} /dev/zero", OUTPUT_CAP + 10),
+            ],
+            Utf8PathBuf::from("/"),
+        );
+        let out = SystemExec.run(&plan).await.unwrap();
+        assert!(out.succeeded());
+        assert!(out.truncated);
+        assert_eq!(out.stdout.len(), OUTPUT_CAP);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_kills_and_is_not_a_success() {
+        let mut plan = ProcessPlan::new(
+            "sh",
+            vec!["-c".into(), "exec sleep 30".into()],
+            Utf8PathBuf::from("/"),
+        );
+        plan.timeout = Duration::from_millis(200);
+        let out = SystemExec.run(&plan).await.unwrap();
+        assert!(out.timed_out);
+        assert!(!out.succeeded());
+    }
+
+    /// Without `exec`, `sleep` is a grandchild holding the output pipes, as a
+    /// test binary under cargo or go is. Killing only the direct child left
+    /// the readers blocked until it exited on its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_kills_grandchildren_too() {
+        let mut plan = ProcessPlan::new(
+            "sh",
+            vec!["-c".into(), "sleep 30; echo unreachable".into()],
+            Utf8PathBuf::from("/"),
+        );
+        plan.timeout = Duration::from_millis(200);
+        let out = tokio::time::timeout(Duration::from_secs(10), SystemExec.run(&plan))
+            .await
+            .expect("returned well before the grandchild would have exited")
+            .unwrap();
+        assert!(out.timed_out);
+        assert!(!out.succeeded());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_process_left_behind_does_not_hold_the_run_open() {
+        let plan = ProcessPlan::new(
+            "sh",
+            vec!["-c".into(), "sleep 30 & echo done".into()],
+            Utf8PathBuf::from("/"),
+        );
+        let out = tokio::time::timeout(Duration::from_secs(10), SystemExec.run(&plan))
+            .await
+            .expect("returned once the direct child exited")
+            .unwrap();
+        assert!(out.succeeded());
+        assert_eq!(out.stdout, b"done\n");
+    }
+
+    #[tokio::test]
+    async fn a_missing_program_is_not_found() {
+        let plan = ProcessPlan::new(
+            "vibe-check-no-such-program",
+            Vec::new(),
+            Utf8PathBuf::from("."),
+        );
+        assert!(matches!(
+            SystemExec.run(&plan).await,
+            Err(ExecError::NotFound { .. })
+        ));
+    }
+}

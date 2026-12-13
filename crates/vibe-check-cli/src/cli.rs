@@ -1,234 +1,272 @@
-//! Command-line surface.
+//! The command line.
 //!
-//! The same binary is the GitHub Action and the local tool, so "it runs locally
-//! with one command" holds by construction rather than by anyone remembering to
-//! keep two paths in step.
-//!
-//! Global options are deliberately few. Every knob added here becomes an
-//! `action.yml` input, and an input list that grows means every new option needs
-//! an Action release — so configuration belongs in the policy file, which is
-//! versioned, reviewable, and read from the merge base.
+//! `vibe-check` with no subcommand is `vibe-check run`; see
+//! [`with_default_command`].
 
-use clap::{Parser, Subcommand, ValueEnum};
-use vibe_check_model::LeafId;
+use std::ffi::OsString;
 
-/// How to render output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum Format {
-    /// Human-readable, for a terminal.
+use camino::Utf8PathBuf;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// How `run` prints its report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum RunFormat {
+    /// Text for a terminal.
+    #[default]
     Human,
-    /// `vibe-check.json`, for machines.
+    /// The report as JSON.
+    Json,
+    /// GitHub workflow commands (annotations) plus text; also writes the job
+    /// summary to `$GITHUB_STEP_SUMMARY` when it is set.
+    Github,
+}
+
+/// How `plan` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum PlanFormat {
+    /// Text for a terminal.
+    #[default]
+    Human,
+    /// The plan as JSON.
+    Json,
+    /// A GitHub Actions matrix, one entry per check.
+    GithubMatrix,
+}
+
+/// How `tools` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum ToolsFormat {
+    /// Text for a terminal.
+    #[default]
+    Human,
+    /// A Markdown table, for `docs/integrations.md`.
+    Md,
+    /// The tool map as JSON.
     Json,
 }
 
-/// Where planned work runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum SchedulerKind {
-    /// Choose from the environment: a job matrix under GitHub Actions,
-    /// otherwise local.
+/// Where tools come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum ToolsMode {
+    /// mise when it is on PATH, otherwise PATH.
+    #[default]
     Auto,
-    /// Run everything in this process, however long it takes.
-    ///
-    /// The escape hatch for anyone who would rather use one large runner than a
-    /// fan-out of small ones.
-    Local,
+    /// Through `mise exec`, at pinned versions.
+    Mise,
+    /// Whatever is on PATH.
+    Path,
 }
 
-/// Decides which evidence a pull request needs, sources it from the CI you
-/// already run, and adjudicates a verdict.
+/// Options shared by commands that read the repository.
+#[derive(Args, Debug, Clone, Default)]
+pub struct RepoArgs {
+    /// Repository to check; defaults to the one containing the current
+    /// directory.
+    #[arg(short = 'C', long = "repo", global = true)]
+    pub repo: Option<Utf8PathBuf>,
+}
+
+/// `run` options.
+#[derive(Args, Debug, Clone, Default)]
+pub struct RunArgs {
+    /// Run only these checks (an id such as `rust.clippy`, an instance such as
+    /// `js.test@web`, or an ecosystem such as `rust`). Repeatable.
+    #[arg(long = "check", value_name = "ID")]
+    pub check: Vec<String>,
+    /// Apply fixes first, for checks whose tool can fix.
+    #[arg(long)]
+    pub fix: bool,
+    /// Skip these checks. Local only: rejected when `CI` is set.
+    #[arg(long = "skip", value_name = "ID")]
+    pub skip: Vec<String>,
+    /// Compare against this revision (default: `origin/$GITHUB_BASE_REF`,
+    /// else the repository's main branch).
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t)]
+    pub format: RunFormat,
+    /// Where tools come from.
+    #[arg(long, value_enum, default_value_t, env = "VIBE_CHECK_TOOLS")]
+    pub tools: ToolsMode,
+    /// Result cache directory.
+    #[arg(long, value_name = "DIR", env = "VIBE_CHECK_CACHE_DIR")]
+    pub cache_dir: Option<Utf8PathBuf>,
+    /// Do not read or write the result cache.
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Checks run at once (default: half the CPUs).
+    #[arg(long, short = 'j')]
+    pub jobs: Option<usize>,
+}
+
+/// The `ci` subcommands.
+#[derive(Subcommand, Debug, Clone)]
+pub enum CiCommand {
+    /// Print the directories a CI should cache, with keys, as JSON.
+    CacheSpec {
+        /// Result cache directory, as for `run`.
+        #[arg(long, value_name = "DIR", env = "VIBE_CHECK_CACHE_DIR")]
+        cache_dir: Option<Utf8PathBuf>,
+    },
+}
+
+/// A subcommand.
+#[derive(Subcommand, Debug, Clone)]
+pub enum Command {
+    /// Run the planned checks (the default).
+    Run(RunArgs),
+    /// Detect ecosystems and write an explicit `vibe-check.toml`.
+    Init {
+        /// Also write `.github/workflows/vibe-check.yml`.
+        #[arg(long)]
+        workflow: bool,
+        /// Overwrite existing files.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show what would run, and why.
+    Plan {
+        /// Plan only these checks.
+        #[arg(long = "check", value_name = "ID")]
+        check: Vec<String>,
+        /// Compare against this revision.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t)]
+        format: PlanFormat,
+    },
+    /// List every tool vibe-check integrates, with its pinned version.
+    Tools {
+        /// Output format.
+        #[arg(long, value_enum, default_value_t)]
+        format: ToolsFormat,
+    },
+    /// CI integration helpers.
+    #[command(subcommand)]
+    Ci(CiCommand),
+    /// Print the JSON Schema of `vibe-check.toml`.
+    Schema,
+}
+
+/// `vibe-check`: an opinionated polyglot check runner.
 #[derive(Parser, Debug)]
 #[command(name = "vibe-check", version, about, long_about = None)]
 pub struct Cli {
-    /// Revision to compare against.
-    ///
-    /// Resolved as: this flag, then `VIBE_CHECK_BASE`, then the CI event
-    /// payload, then `origin/HEAD`, then the upstream branch, then `master` or
-    /// `main`. Whatever it resolves to, the comparison is always against the
-    /// **merge base** with the head — never the base branch tip, which drifts as
-    /// the base branch moves.
-    #[arg(long, global = true, env = "VIBE_CHECK_BASE")]
-    pub base: Option<String>,
-
-    /// Path to the policy document.
-    #[arg(long, global = true, default_value = ".vibe-check/policy.toml")]
-    pub config: String,
-
-    /// Output format.
-    #[arg(long, global = true, value_enum, default_value_t = Format::Human)]
-    pub format: Format,
-
-    /// Where planned work runs.
-    #[arg(long, global = true, value_enum, default_value_t = SchedulerKind::Auto)]
-    pub scheduler: SchedulerKind,
-
-    /// What to do.
+    /// Repository selection.
+    #[command(flatten)]
+    pub repo: RepoArgs,
+    /// The subcommand. [`with_default_command`] inserts `run` when none is
+    /// given.
     #[command(subcommand)]
     pub command: Command,
 }
 
-/// The subcommands.
-#[derive(Subcommand, Debug)]
-pub enum Command {
-    /// Classify a diff into risk flags, without deciding anything.
-    ///
-    /// Pure, fast, and read-only. Useful on its own — knowing a change touches
-    /// `unsafe` in a particular crate is worth something before any policy
-    /// exists to act on it.
-    Classify,
+/// Subcommand names, and the arguments that are answered without one.
+const SUBCOMMANDS: &[&str] = &[
+    "run",
+    "init",
+    "plan",
+    "tools",
+    "ci",
+    "schema",
+    "help",
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+];
 
-    /// Show which capabilities this change requires and how each would be
-    /// answered.
-    ///
-    /// A dry run. Because capabilities only ever *describe* work rather than
-    /// perform it, this costs nothing beyond classification.
-    Plan,
-
-    /// Answer one capability.
-    ///
-    /// Invoked per job when work has been fanned out across a matrix.
-    Run {
-        /// Which leaf of the plan to run.
-        ///
-        /// Lowercase letters, digits, `.`, `_`, and `-`, starting with a letter
-        /// or a digit, and at most 64 characters long. Checked here rather than
-        /// downstream, so a malformed identifier is reported with the offending
-        /// character rather than surfacing three steps later as an artifact
-        /// nobody uploaded.
-        //
-        // This doc comment is `--help` text, so the reason for the closure goes
-        // here instead: `LeafId::new_checked` is generic over `impl AsRef<str>`,
-        // so as a function item it binds one lifetime, and clap needs a parser
-        // that works for any.
-        #[arg(long, value_parser = |raw: &str| LeafId::new_checked(raw))]
-        id: LeafId,
-    },
-
-    /// Combine evidence into a verdict and write the bundle.
-    Adjudicate,
-
-    /// Re-adjudicate a recorded bundle.
-    ///
-    /// Answers "why did CI say human?" without pushing a commit. Also the
-    /// regression test for the adjudicator: a change that alters a historical
-    /// verdict has to be deliberate.
-    Replay {
-        /// Path to a previously written bundle.
-        bundle: String,
-    },
-
-    /// Probe the repository and write a draft policy.
-    ///
-    /// Adoption-first: reports what can be answered by CI that already exists,
-    /// what would have to be run, and what is being declared not applicable and
-    /// why. Prints the changes it wants to make rather than making them.
-    Init,
-
-    /// Record a defect against the merge that introduced it.
-    ///
-    /// Turns tier boundaries from a guess into something measured.
-    Escape {
-        /// The merge commit.
-        merge_sha: String,
-        /// Which risk category the defect belongs to.
-        #[arg(long)]
-        category: String,
-    },
-
-    /// Print a JSON Schema.
-    Schema {
-        /// Which document: `bundle` or `evidence`.
-        document: String,
-    },
-}
-
-impl Command {
-    /// A stable name for logs and metrics.
-    #[must_use]
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Classify => "classify",
-            Self::Plan => "plan",
-            Self::Run { .. } => "run",
-            Self::Adjudicate => "adjudicate",
-            Self::Replay { .. } => "replay",
-            Self::Init => "init",
-            Self::Escape { .. } => "escape",
-            Self::Schema { .. } => "schema",
+/// Insert `run` where the subcommand would be, when there is none, so
+/// `vibe-check --check rust` means `vibe-check run --check rust`.
+///
+/// Arguments stay [`OsString`]s: a non-UTF-8 argument is clap's to reject
+/// with a usage error, not ours to panic on.
+#[must_use]
+pub fn with_default_command(args: Vec<OsString>) -> Vec<OsString> {
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        match arg.to_str() {
+            Some("-C" | "--repo") => index += 2,
+            Some(a) if a.starts_with("--repo=") || (a.starts_with("-C") && a.len() > 2) => {
+                index += 1;
+            }
+            _ => break,
         }
     }
+    let has_subcommand = args
+        .get(index)
+        .and_then(|a| a.to_str())
+        .is_some_and(|a| SUBCOMMANDS.contains(&a));
+    let mut out = args;
+    if !has_subcommand {
+        let at = index.min(out.len());
+        out.insert(at, OsString::from("run"));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
-    #[test]
-    fn the_command_definition_is_valid() {
-        // clap validates argument definitions at runtime, so without this an
-        // inconsistency would only surface when a user hit that subcommand.
-        Cli::command().debug_assert();
+    fn parse(args: &[&str]) -> Command {
+        let args = args.iter().map(OsString::from).collect();
+        Cli::try_parse_from(with_default_command(args))
+            .unwrap()
+            .command
     }
 
     #[test]
-    fn defaults_match_the_documented_behaviour() {
-        let cli = Cli::try_parse_from(["vibe-check", "classify"]).expect("parses");
-        assert_eq!(cli.format, Format::Human);
-        assert_eq!(cli.scheduler, SchedulerKind::Auto);
-        assert_eq!(cli.config, ".vibe-check/policy.toml");
-        assert!(cli.base.is_none());
+    fn no_subcommand_is_run() {
+        let Command::Run(run) = parse(&["vibe-check", "--check", "rust", "--format", "json"])
+        else {
+            panic!("not run");
+        };
+        assert_eq!(run.check, ["rust"]);
+        assert_eq!(run.format, RunFormat::Json);
+        assert!(matches!(parse(&["vibe-check"]), Command::Run(_)));
+        assert!(matches!(
+            parse(&["vibe-check", "-C", "/tmp"]),
+            Command::Run(_)
+        ));
+        assert!(matches!(parse(&["vibe-check", "-C", "/tmp", "--fix"]), Command::Run(r) if r.fix));
     }
 
     #[test]
-    fn global_options_are_accepted_after_the_subcommand() {
-        // `vibe-check classify --base master` is what people actually type;
-        // requiring the flag before the subcommand would be a papercut on every
-        // single invocation.
-        let cli =
-            Cli::try_parse_from(["vibe-check", "classify", "--base", "master"]).expect("parses");
-        assert_eq!(cli.base.as_deref(), Some("master"));
-    }
-
-    #[test]
-    fn scheduler_can_be_forced_local() {
-        let cli =
-            Cli::try_parse_from(["vibe-check", "plan", "--scheduler", "local"]).expect("parses");
-        assert_eq!(cli.scheduler, SchedulerKind::Local);
-    }
-
-    #[test]
-    fn run_requires_a_leaf_identifier() {
-        // Running "whatever" is not a meaningful request: each leaf is one
-        // capability against one scope.
-        assert!(Cli::try_parse_from(["vibe-check", "run"]).is_err());
-        let cli =
-            Cli::try_parse_from(["vibe-check", "run", "--id", "miri-core-0"]).expect("parses");
-        assert!(matches!(cli.command, Command::Run { id } if id.as_str() == "miri-core-0"));
-    }
-
-    #[test]
-    fn a_malformed_leaf_identifier_is_rejected_at_the_boundary() {
-        // The id is interpolated into an artifact name and a shell command, so
-        // the last useful place to reject one is before the process does any
-        // work with it.
-        for bad in ["../../etc/passwd", "Miri-Core", "a b", "$(id)"] {
+    fn every_documented_command_parses() {
+        for args in [
+            vec![
+                "vibe-check",
+                "run",
+                "--fix",
+                "--skip",
+                "repo.typos",
+                "--base",
+                "main",
+            ],
+            vec!["vibe-check", "init", "--workflow"],
+            vec!["vibe-check", "plan", "--format", "github-matrix"],
+            vec!["vibe-check", "tools", "--format", "md"],
+            vec!["vibe-check", "ci", "cache-spec"],
+            vec!["vibe-check", "schema"],
+            vec!["vibe-check", "-C", "/tmp", "plan"],
+            vec!["vibe-check", "--repo=/tmp", "schema"],
+        ] {
+            let owned = args.iter().map(OsString::from).collect();
             assert!(
-                Cli::try_parse_from(["vibe-check", "run", "--id", bad]).is_err(),
-                "{bad:?} must not parse as a leaf id"
+                Cli::try_parse_from(with_default_command(owned)).is_ok(),
+                "{args:?}"
             );
         }
     }
 
     #[test]
-    fn escape_requires_a_category() {
-        // A defect with no category cannot be attributed to a risk flag, and an
-        // unattributed defect tells the tier statistics nothing.
-        assert!(Cli::try_parse_from(["vibe-check", "escape", "9f3c"]).is_err());
-    }
-
-    #[test]
-    fn command_names_are_stable() {
-        let cli = Cli::try_parse_from(["vibe-check", "adjudicate"]).expect("parses");
-        assert_eq!(cli.command.name(), "adjudicate");
+    fn help_and_version_are_not_turned_into_run() {
+        for flag in ["--help", "-V", "help"] {
+            let args = vec![OsString::from("vibe-check"), OsString::from(flag)];
+            assert_eq!(with_default_command(args.clone()), args);
+        }
     }
 }

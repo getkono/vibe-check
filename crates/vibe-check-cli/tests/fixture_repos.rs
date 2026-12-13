@@ -1,0 +1,474 @@
+//! The binary, end to end, against fixture repositories.
+//!
+//! Hermetic: the child's environment is cleared, `PATH` holds stub tools and
+//! the system directories that provide `sh` and `git`, `HOME` and the cache
+//! are temporary, and `--tools path` keeps mise out of it. Each test is one
+//! rule from the design: pass and fail, fail-closed on a missing tool or an
+//! unconfigured ecosystem, waivers and their expiry, the commit trailer,
+//! `--skip` refused in CI, the baseline, the result cache, and weakening.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::process::{Command, Output};
+
+use camino::Utf8Path;
+use vibe_check_testkit::{TestRepo, ToolStubs};
+
+/// Only `repo.typos` runs, so each test controls exactly one check.
+const TYPOS_ONLY: &str = "version = 1
+[repo]
+commits = \"none\"
+actions = []
+shell = []
+toml = \"none\"
+typos = true
+deps = \"none\"
+";
+
+/// A typos stand-in: reports every `*.txt` containing `teh`, in the
+/// `path:line:col: message` form `typos --format brief` uses.
+const TYPOS_STUB: &str = r#"if [ "$1" = "--version" ]; then echo "typos-stub 1.0"; exit 0; fi
+found=$(grep -rl --include='*.txt' teh . | sed 's|^\./||' | sort)
+if [ -z "$found" ]; then exit 0; fi
+for f in $found; do echo "$f:1:1: \`teh\` should be \`the\`"; done
+exit 2"#;
+
+struct Fixture {
+    repo: TestRepo,
+    stubs: ToolStubs,
+    home: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new(config: &str) -> Self {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", config);
+        repo.write("a.txt", "the\n");
+        repo.commit("chore: base");
+        let stubs = ToolStubs::new();
+        stubs.add("typos", TYPOS_STUB);
+        Self {
+            repo,
+            stubs,
+            home: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    /// `vibe-check run ARGS --tools path` with the hermetic environment,
+    /// plus `extra`.
+    fn run_with(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let home = Utf8Path::from_path(self.home.path()).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vibe-check"));
+        command
+            .env_clear()
+            .env("PATH", self.stubs.path())
+            .env("HOME", home.as_str())
+            .env("XDG_CACHE_HOME", home.join("cache").as_str())
+            .current_dir(self.repo.root())
+            .arg("run")
+            .args(args)
+            .args(["--tools", "path"])
+            .envs(extra.iter().copied());
+        command.output().unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[])
+    }
+
+    fn run_ci(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[("CI", "true")])
+    }
+
+    fn sub(&self, args: &[&str]) -> Output {
+        let home = Utf8Path::from_path(self.home.path()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_vibe-check"))
+            .env_clear()
+            .env("PATH", self.stubs.path())
+            .env("HOME", home.as_str())
+            .current_dir(self.repo.root())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().expect("exited normally")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn outcome_of(output: &Output, id: &str) -> String {
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}{}", stdout(output), stderr(output)));
+    report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} in {report}"))["outcome"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn a_clean_tree_passes_and_a_finding_blocks() {
+    let mut f = Fixture::new(TYPOS_ONLY);
+    let clean = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code(&clean), 0, "{}{}", stdout(&clean), stderr(&clean));
+    assert!(stdout(&clean).contains("PASS"), "{}", stdout(&clean));
+
+    f.repo.write("b.txt", "teh\n");
+    f.repo.commit("docs: typo");
+    let dirty = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code(&dirty), 1, "{}{}", stdout(&dirty), stderr(&dirty));
+    assert!(
+        stdout(&dirty).contains("b.txt:1: `teh` should be `the`"),
+        "{}",
+        stdout(&dirty)
+    );
+}
+
+#[test]
+fn a_missing_tool_blocks_rather_than_passing() {
+    let f = Fixture::new(TYPOS_ONLY);
+    std::fs::remove_file(f.stubs.dir().join("typos")).unwrap();
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.typos"), "error");
+    assert!(
+        stdout(&out).contains("mise use aqua:crate-ci/typos"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn an_unconfigured_ecosystem_is_a_usage_error_pointing_at_init() {
+    let mut f = Fixture::new(TYPOS_ONLY);
+    f.repo.write("Cargo.toml", "[package]\nname = \"x\"\n");
+    f.repo.commit("feat: rust");
+    let out = f.run(&["--no-cache"]);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("vibe-check init"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("[rust]"), "{}", stderr(&out));
+}
+
+#[test]
+fn an_unknown_config_key_is_a_usage_error() {
+    let f = Fixture::new(&format!("{TYPOS_ONLY}tyops = true\n"));
+    let out = f.run(&[]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(stderr(&out).contains("tyops"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_live_waiver_waives_and_an_expired_one_blocks_again() {
+    // Fixture commits are dated 2020-01-01 (UTC), whatever today is.
+    let live = format!(
+        "{TYPOS_ONLY}[[waive]]\ncheck = \"repo.typos\"\nreason = \"vendored text\"\nuntil = 2020-01-01\n"
+    );
+    let mut f = Fixture::new(&live);
+    f.repo.write("b.txt", "teh\n");
+    f.repo.commit("docs: typo");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.typos"), "waived");
+    assert!(stdout(&out).contains("vendored text"));
+
+    let expired = live.replace("2020-01-01", "2019-12-31");
+    let mut f = Fixture::new(&expired);
+    f.repo.write("b.txt", "teh\n");
+    f.repo.commit("docs: typo");
+    let out = f.run(&["--no-cache"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        stdout(&out).contains("expired on 2019-12-31"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_trailer_on_the_head_commit_waives_that_check() {
+    let mut f = Fixture::new(TYPOS_ONLY);
+    f.repo.write("b.txt", "teh\n");
+    f.repo
+        .commit("docs: quote a typo\n\nVibe-Check-Waive: repo.typos (quoting a typo on purpose)");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.typos"), "waived");
+    assert!(stdout(&out).contains("quoting a typo on purpose"));
+
+    // The next commit does not carry it.
+    f.repo.write("c.txt", "fine\n");
+    f.repo.commit("docs: more");
+    let out = f.run(&["--no-cache"]);
+    assert_eq!(code(&out), 1, "{}", stdout(&out));
+}
+
+#[test]
+fn skip_works_locally_and_is_refused_in_ci() {
+    let mut f = Fixture::new(TYPOS_ONLY);
+    f.repo.write("b.txt", "teh\n");
+    f.repo.commit("docs: typo");
+    let local = f.run(&["--no-cache", "--skip", "repo.typos", "--format", "json"]);
+    assert_eq!(code(&local), 0, "{}{}", stdout(&local), stderr(&local));
+    assert_eq!(outcome_of(&local, "repo.typos"), "skipped");
+    assert!(stdout(&local).contains("--skip"));
+
+    let ci = f.run_ci(&["--no-cache", "--skip", "repo.typos"]);
+    assert_eq!(code(&ci), 2, "{}{}", stdout(&ci), stderr(&ci));
+    assert!(
+        stderr(&ci).contains("rejected when CI is set"),
+        "{}",
+        stderr(&ci)
+    );
+}
+
+#[test]
+fn findings_already_on_the_merge_base_are_pre_existing() {
+    let config = format!("{TYPOS_ONLY}[baseline]\n\"repo.typos\" = true\n");
+    let mut f = Fixture::new(&config);
+    f.repo.write("old.txt", "teh\n");
+    f.repo.commit("docs: an old typo on master");
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "unrelated\n");
+    f.repo.commit("docs: unrelated");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.typos"), "pre-existing");
+
+    f.repo.write("new.txt", "teh\n");
+    f.repo.commit("docs: a new typo");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.typos"), "fail");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["results"][0]["findings"].as_array().unwrap();
+    let new: Vec<&str> = findings
+        .iter()
+        .filter(|f| f["pre_existing"] == false)
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(new, ["new.txt"]);
+}
+
+#[test]
+fn an_unchanged_tree_is_served_from_the_cache_and_a_change_misses_it() {
+    let f = Fixture::new(TYPOS_ONLY);
+    let first = f.run(&["--format", "json"]);
+    assert_eq!(
+        outcome_of(&first, "repo.typos"),
+        "pass",
+        "{}",
+        stderr(&first)
+    );
+    let second = f.run(&["--format", "json"]);
+    assert_eq!(outcome_of(&second, "repo.typos"), "cached");
+
+    f.repo.write("a.txt", "still fine\n");
+    let third = f.run(&["--format", "json"]);
+    assert_eq!(outcome_of(&third, "repo.typos"), "pass");
+
+    // A different tool version is a different key.
+    f.stubs.add(
+        "typos",
+        &TYPOS_STUB.replace("typos-stub 1.0", "typos-stub 2.0"),
+    );
+    let fourth = f.run(&["--format", "json"]);
+    assert_eq!(outcome_of(&fourth, "repo.typos"), "pass");
+
+    // So is a different build flag the tool inherits, while a different
+    // temporary directory is not.
+    let flagged = [("RUSTFLAGS", "-Dwarnings")];
+    let fifth = f.run_with(&["--format", "json"], &flagged);
+    assert_eq!(outcome_of(&fifth, "repo.typos"), "pass");
+    let sixth = f.run_with(&["--format", "json"], &flagged);
+    assert_eq!(outcome_of(&sixth, "repo.typos"), "cached");
+    let seventh = f.run_with(
+        &["--format", "json"],
+        &[("RUSTFLAGS", "-Dwarnings"), ("TMPDIR", "/tmp")],
+    );
+    assert_eq!(outcome_of(&seventh, "repo.typos"), "cached");
+}
+
+/// `repo.freshness.gen` regenerates `generated.txt` from `source.in`; a
+/// `.in` file is invisible to the typos stub, the `.txt` it becomes is not.
+fn freshness_fixture() -> Fixture {
+    let config = format!("{TYPOS_ONLY}[[repo.freshness]]\nname = \"gen\"\ncommand = [\"gen\"]\n");
+    let mut f = Fixture::new(&config);
+    f.repo.write("source.in", "the\n");
+    f.repo.write("generated.txt", "the\n");
+    f.repo.commit("build: generated file");
+    f.stubs.add("gen", "cat source.in > generated.txt");
+    f
+}
+
+#[test]
+fn a_fresh_generated_file_passes() {
+    let f = freshness_fixture();
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+}
+
+#[test]
+fn a_stale_generated_file_blocks_and_no_other_check_reads_the_rewrite() {
+    let mut f = freshness_fixture();
+    f.repo.write("source.in", "teh\n");
+    f.repo.commit("build: change the source, not the output");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "fail");
+    // Regeneration writes `teh` into `generated.txt`. Freshness runs alone
+    // after every other check, so typos saw the committed file, not that.
+    assert_eq!(outcome_of(&out, "repo.typos"), "pass");
+}
+
+#[test]
+fn a_failure_is_never_cached() {
+    let f = Fixture::new(TYPOS_ONLY);
+    f.repo.write("b.txt", "teh\n");
+    for _ in 0..2 {
+        let out = f.run(&["--format", "json"]);
+        assert_eq!(outcome_of(&out, "repo.typos"), "fail");
+    }
+}
+
+#[test]
+fn weakening_the_config_against_the_merge_base_is_surfaced() {
+    let mut f = Fixture::new(TYPOS_ONLY);
+    f.repo.branch("feature");
+    f.repo.write(
+        "vibe-check.toml",
+        format!(
+            "{TYPOS_ONLY}[[waive]]\ncheck = \"repo.typos\"\nreason = \"later\"\nuntil = 2030-01-01\n"
+        ),
+    );
+    f.repo.commit("chore: waive typos");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "github"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("waiver-added"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("::warning title=vibe-check configuration weakened::"));
+}
+
+#[test]
+fn a_check_needing_a_base_errors_in_ci_and_skips_locally_without_one() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    let local = f.run(&["--no-cache", "--format", "json", "--check", "repo.commits"]);
+    assert_eq!(code(&local), 0, "{}", stderr(&local));
+    assert_eq!(outcome_of(&local, "repo.commits"), "skipped");
+    let ci = f.run_ci(&["--no-cache", "--format", "json", "--check", "repo.commits"]);
+    assert_eq!(code(&ci), 1, "{}", stderr(&ci));
+    assert_eq!(outcome_of(&ci, "repo.commits"), "error");
+}
+
+#[test]
+fn the_commit_range_reaches_the_tool() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let mut f = Fixture::new(&config);
+    let base = f.repo.rev_parse("HEAD");
+    f.stubs.add(
+        "convco",
+        "if [ \"$1\" = \"--version\" ]; then echo convco-stub; exit 0; fi\necho \"$@\" >&2; exit 1",
+    );
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "x\n");
+    let head = f.repo.commit("not conventional");
+    let out = f.run(&["--base", "master", "--no-cache", "--check", "repo.commits"]);
+    assert_eq!(code(&out), 1);
+    assert!(
+        stdout(&out).contains(&format!("check {base}..{head}")),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_panic_exits_one() {
+    let f = Fixture::new(TYPOS_ONLY);
+    let home = Utf8Path::from_path(f.home.path()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vibe-check"))
+        .env_clear()
+        .env("PATH", f.stubs.path())
+        .env("HOME", home.as_str())
+        .env("VIBE_CHECK_PANIC", "1")
+        .current_dir(f.repo.root())
+        .arg("plan")
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("nothing was checked"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn init_writes_a_config_that_plans_and_refuses_to_overwrite() {
+    let mut repo = TestRepo::init();
+    repo.write("Cargo.toml", "[package]\nname = \"x\"\n");
+    repo.write("web/package.json", "{}");
+    repo.commit("chore: init");
+    let f = Fixture {
+        repo,
+        stubs: ToolStubs::new(),
+        home: tempfile::tempdir().unwrap(),
+    };
+    let out = f.sub(&["init", "--workflow"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        f.repo
+            .root()
+            .join(".github/workflows/vibe-check.yml")
+            .exists()
+    );
+    let again = f.sub(&["init"]);
+    assert_eq!(code(&again), 2, "{}", stderr(&again));
+
+    let plan = f.sub(&["plan", "--format", "github-matrix"]);
+    assert_eq!(code(&plan), 0, "{}", stderr(&plan));
+    let matrix: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    let checks: Vec<&str> = matrix["include"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["check"].as_str().unwrap())
+        .collect();
+    assert!(checks.contains(&"rust.clippy"), "{checks:?}");
+    assert!(checks.contains(&"js.test@web"), "{checks:?}");
+    assert!(
+        !checks.contains(&"js.install@web"),
+        "prerequisites run inside their dependents' jobs"
+    );
+}
+
+#[test]
+fn schema_tools_and_cache_spec_print_json() {
+    let f = Fixture::new(TYPOS_ONLY);
+    for args in [
+        vec!["schema"],
+        vec!["tools", "--format", "json"],
+        vec!["ci", "cache-spec"],
+    ] {
+        let out = f.sub(&args);
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok(),
+            "{args:?}: {}",
+            stdout(&out)
+        );
+    }
+}

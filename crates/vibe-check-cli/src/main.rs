@@ -7,6 +7,7 @@
 use clap::Parser;
 use color_eyre::config::HookBuilder;
 use eyre::Result;
+use vibe_check::cli::with_default_command;
 use vibe_check::{Cli, panic};
 
 #[tokio::main]
@@ -34,5 +35,6 @@ async fn main() -> Result<()> {
     // Every outcome, including a panic, comes back as an exit code from the
     // documented table. Argument parsing stays outside: clap exits `2` on a bad
     // command line itself, which is the one code this binary does not choose.
-    std::process::exit(i32::from(panic::run_guarded(Cli::parse()).await));
+    let args = with_default_command(std::env::args_os().collect());
+    std::process::exit(i32::from(panic::run_guarded(Cli::parse_from(args)).await));
 }
