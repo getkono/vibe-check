@@ -202,7 +202,9 @@ fn a_pin_no_check_needs_touches_no_rust_check() {
             .any(|l| l.starts_with("mise exec aqua:EmbarkStudios/cargo-deny -- cargo deny")),
         "the repository's cargo-deny pin is used, under its own key: {log:#?}"
     );
-    let ceiling = f.repo.root().parent().unwrap();
+    // The run resolves the repository root, as the tools it runs see it.
+    let root = f.repo.root().canonicalize_utf8().unwrap();
+    let ceiling = root.parent().unwrap();
     for line in &log {
         assert!(
             !line.starts_with("mise exec --"),

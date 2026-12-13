@@ -286,6 +286,10 @@ impl CheckResult {
     ///
     /// A failure with no findings cannot be compared either, so it keeps
     /// blocking: "we could not tell what is new" is not "nothing is new".
+    ///
+    /// Whatever the verdict, the summary says the baseline ran and how many
+    /// findings it matched, so a run where nothing matched is told apart
+    /// from one where no baseline ran at all.
     pub fn apply_baseline(
         &mut self,
         base_counts: &BTreeMap<String, usize>,
@@ -301,10 +305,24 @@ impl CheckResult {
                 _ => false,
             };
         }
-        if self.outcome != Outcome::Fail
-            || self.findings.is_empty()
-            || !self.findings.iter().all(|f| f.pre_existing)
-        {
+        if self.outcome != Outcome::Fail {
+            return;
+        }
+        if self.findings.is_empty() {
+            self.summary = format!(
+                "{}; baseline ran, but the failure names no finding to compare, so it \
+                 still blocks",
+                self.summary
+            );
+            return;
+        }
+        let matched = self.findings.iter().filter(|f| f.pre_existing).count();
+        if matched < self.findings.len() {
+            self.summary = format!(
+                "{}; baseline ran: {matched} of {} finding(s) already on the merge base",
+                self.summary,
+                self.findings.len()
+            );
             return;
         }
         match incomparable {
@@ -322,6 +340,20 @@ impl CheckResult {
                 );
             }
         }
+    }
+
+    /// Record that the baseline for this failure could not be established:
+    /// the merge-base checkout could not be made, or its run errored or
+    /// produced nothing comparable. No finding is pre-existing, and the
+    /// result becomes [`Outcome::Error`], because the check could not do
+    /// what it was configured to do. It blocks either way; the outcome says
+    /// why.
+    pub fn baseline_unavailable(&mut self, why: &str) {
+        for finding in &mut self.findings {
+            finding.pre_existing = false;
+        }
+        self.outcome = Outcome::Error;
+        self.summary = format!("{}; baseline unavailable: {why}", self.summary);
     }
 }
 
@@ -626,5 +658,55 @@ mod tests {
         let mut result = failing(Vec::new());
         result.apply_baseline(&BTreeMap::new(), None);
         assert_eq!(result.outcome, Outcome::Fail);
+        assert!(
+            result.summary.contains("baseline ran"),
+            "{}",
+            result.summary
+        );
+    }
+
+    #[test]
+    fn a_baseline_that_ran_says_how_many_findings_it_matched() {
+        let old = Finding::new("c", Some("a".into()), None, None, "old".into());
+        let new = Finding::new("c", Some("a".into()), None, None, "new".into());
+        let base = fingerprint_counts(std::slice::from_ref(&old));
+
+        let mut mixed = failing(vec![old, new.clone()]);
+        mixed.apply_baseline(&base, None);
+        assert!(
+            mixed
+                .summary
+                .ends_with("baseline ran: 1 of 2 finding(s) already on the merge base"),
+            "{}",
+            mixed.summary
+        );
+
+        let mut none = failing(vec![new]);
+        none.apply_baseline(&base, None);
+        assert_eq!(none.outcome, Outcome::Fail);
+        assert!(
+            none.summary
+                .ends_with("baseline ran: 0 of 1 finding(s) already on the merge base"),
+            "{}",
+            none.summary
+        );
+    }
+
+    #[test]
+    fn an_unavailable_baseline_is_an_error_with_every_finding_new() {
+        let mut found = Finding::new("c", Some("a".into()), None, None, "x".into());
+        found.pre_existing = true;
+        let mut result = failing(vec![found]);
+        result.baseline_unavailable("the merge base run errored");
+        assert_eq!(result.outcome, Outcome::Error);
+        assert!(result.outcome.is_blocking());
+        assert!(!result.findings[0].pre_existing);
+        assert!(
+            result
+                .summary
+                .ends_with("; baseline unavailable: the merge base run errored"),
+            "{}",
+            result.summary
+        );
     }
 }
