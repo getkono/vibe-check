@@ -516,7 +516,7 @@ mod tests {
         assert_eq!(ignored_configuration(OutputFormat::Rustfmt, b""), None);
         let unknown = ignored_configuration(
             OutputFormat::Rustfmt,
-            b"Warning: Unknown configuration option `max_widht`\n",
+            b"Warning: Unknown configuration option `frobnicate_width`\n",
         )
         .unwrap();
         assert!(!unknown.contains("nightly"), "{unknown}");

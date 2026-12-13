@@ -528,7 +528,7 @@ mod tests {
                       features are only available in nightly channel.\u{1b}[0m\n\
                       Warning: can't set `imports_granularity = Crate`, unstable features are \
                       only available in nightly channel.\n\
-                      Warning: Unknown configuration option `max_widht`\n\
+                      Warning: Unknown configuration option `frobnicate_width`\n\
                       \n\
                       Diff in /repo/src/lib.rs:1:\n";
         assert_eq!(
@@ -536,7 +536,7 @@ mod tests {
             [
                 "`imports_granularity = Crate` (nightly-only)",
                 "`group_imports = StdExternalCrate` (nightly-only)",
-                "`max_widht` (unknown to this rustfmt)",
+                "`frobnicate_width` (unknown to this rustfmt)",
             ]
         );
         assert_eq!(
