@@ -50,6 +50,12 @@ until = 2027-01-15
   a pull request can change its own checks. Every check disabled, waiver added,
   baseline widened or ecosystem ignored relative to the merge base is listed in
   the report.
+- **Checks see a fixed environment.** A check runs with an allowlist of the
+  caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
+  `GNUPGHOME`, `GPG_TTY`) is never passed, since a check runs pull-request
+  code, and git commit and tag signing is turned off through `GIT_CONFIG_*`,
+  so tests that run `git commit` pass locally under a global
+  `commit.gpgsign = true`.
 
 ## Check ids
 

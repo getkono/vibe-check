@@ -15,6 +15,21 @@
 //!
 //! Children see an allowlist, not the parent's whole environment: a denylist
 //! means every new secret in CI is a leak until someone remembers it.
+//!
+//! # Git signing
+//!
+//! A test suite that runs `git commit` reads the developer's global git
+//! config, and with `commit.gpgsign=true` git needs a signing agent. The
+//! agent's socket (`SSH_AUTH_SOCK`, `GNUPGHOME`, `GPG_TTY`) is deliberately not
+//! inherited: a check runs pull-request code, and a forwarded agent lets that
+//! code sign or authenticate as the developer. Instead every plan sets
+//! [`GIT_SIGNING_OFF`] through git's `GIT_CONFIG_COUNT` channel, which
+//! outranks every config file, so `commit.gpgsign` and `tag.gpgsign` are off
+//! and a local run agrees with CI and with plain `cargo test`. An explicit
+//! `git commit -S` or `git tag -s` still asks for the agent and still fails.
+//! A program that sets its own `GIT_CONFIG_*` for a git it spawns replaces
+//! these for that child. The values are fixed, so they stay out of the
+//! result-cache key, which hashes only what is inherited.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -116,6 +131,16 @@ pub const NOT_KEYED: &[&str] = &[
     "no_proxy",
 ];
 
+/// Git configuration every plan sets, turning commit and tag signing off so a
+/// check never needs the signing agent it is not given.
+pub const GIT_SIGNING_OFF: &[(&str, &str)] = &[
+    ("GIT_CONFIG_COUNT", "2"),
+    ("GIT_CONFIG_KEY_0", "commit.gpgsign"),
+    ("GIT_CONFIG_VALUE_0", "false"),
+    ("GIT_CONFIG_KEY_1", "tag.gpgsign"),
+    ("GIT_CONFIG_VALUE_1", "false"),
+];
+
 /// The inherited variables a cached result depends on, sorted: what
 /// [`child_env`] passes through from `parent`, less [`NOT_KEYED`].
 #[must_use]
@@ -142,19 +167,26 @@ pub struct ProcessPlan {
 }
 
 impl ProcessPlan {
-    /// A plan with a stable locale and timezone and a one-hour limit.
+    /// A plan with a stable locale and timezone, git signing off
+    /// ([`GIT_SIGNING_OFF`]) and a one-hour limit.
     #[must_use]
     pub fn new(program: impl Into<String>, args: Vec<String>, cwd: Utf8PathBuf) -> Self {
+        let mut env = BTreeMap::from([
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("TZ".to_owned(), "UTC".to_owned()),
+            ("NO_COLOR".to_owned(), "1".to_owned()),
+            ("CARGO_TERM_COLOR".to_owned(), "never".to_owned()),
+        ]);
+        env.extend(
+            GIT_SIGNING_OFF
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
         Self {
             program: program.into(),
             args,
             cwd,
-            env: BTreeMap::from([
-                ("LC_ALL".to_owned(), "C".to_owned()),
-                ("TZ".to_owned(), "UTC".to_owned()),
-                ("NO_COLOR".to_owned(), "1".to_owned()),
-                ("CARGO_TERM_COLOR".to_owned(), "never".to_owned()),
-            ]),
+            env,
             timeout: Duration::from_secs(3600),
         }
     }
@@ -389,6 +421,47 @@ mod tests {
             env.keys().map(String::as_str).collect::<Vec<_>>(),
             ["MISE_DATA_DIR", "PATH", "TZ"]
         );
+    }
+
+    #[test]
+    fn git_signing_is_off_and_the_signing_agent_is_not_inherited() {
+        let parent = [
+            ("PATH".to_owned(), "/bin".to_owned()),
+            ("SSH_AUTH_SOCK".to_owned(), "/run/agent.sock".to_owned()),
+            ("GNUPGHOME".to_owned(), "/home/u/.gnupg".to_owned()),
+            ("GPG_TTY".to_owned(), "/dev/pts/0".to_owned()),
+            ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_KEY_0".to_owned(), "commit.gpgsign".to_owned()),
+            ("GIT_CONFIG_VALUE_0".to_owned(), "true".to_owned()),
+        ];
+        let plan = ProcessPlan::new("git", Vec::new(), Utf8PathBuf::from("."));
+        let env = child_env(parent.clone(), &plan.env);
+        for (k, v) in GIT_SIGNING_OFF {
+            assert_eq!(env.get(*k).map(String::as_str), Some(*v), "{k}");
+        }
+        for k in ["SSH_AUTH_SOCK", "GNUPGHOME", "GPG_TTY"] {
+            assert!(!env.contains_key(k), "{k} was inherited");
+        }
+        // Fixed values, not inherited ones: the cache key does not see them.
+        assert!(
+            keyed_env(parent)
+                .iter()
+                .all(|(k, _)| !k.starts_with("GIT_"))
+        );
+    }
+
+    /// Git itself reads the injected entries over any config file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_in_a_check_reads_signing_as_off() {
+        let plan = ProcessPlan::new(
+            "git",
+            vec!["config".into(), "--get".into(), "commit.gpgsign".into()],
+            Utf8PathBuf::from("/"),
+        );
+        let out = SystemExec.run(&plan).await.unwrap();
+        assert!(out.succeeded(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, b"false\n");
     }
 
     #[test]
