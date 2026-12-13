@@ -647,6 +647,62 @@ fn an_unchanged_tree_is_served_from_the_cache_and_a_change_misses_it() {
     assert_eq!(outcome_of(&seventh, "repo.typos"), "cached");
 }
 
+/// Only `js.biome` (and the install it requires) runs.
+const BIOME_ONLY: &str = "version = 1
+[js]
+package-manager = \"bun\"
+check = \"biome\"
+typecheck = \"none\"
+test = \"none\"
+[repo]
+commits = \"none\"
+actions = []
+shell = []
+toml = \"none\"
+typos = false
+deps = \"none\"
+";
+
+/// A biome stand-in that, like the real one, formats every file its
+/// configuration includes, YAML as well as TypeScript: any file holding
+/// `UNFORMATTED` is reported the way `--reporter=github` does.
+const BIOME_STUB: &str = r#"if [ "$1" = "--version" ]; then echo "Version: stub"; exit 0; fi
+found=$(grep -rl --exclude-dir=.git UNFORMATTED . | sed 's|^\./||' | sort)
+[ -z "$found" ] && exit 0
+for f in $found; do
+  echo "::error title=format,file=$(pwd)/$f,line=1,endLine=1,col=1,endColumn=1::File content differs from formatting output"
+done
+exit 1"#;
+
+#[test]
+fn a_cached_biome_pass_misses_when_a_yaml_file_it_formats_changes() {
+    // The v0.2.0-rc.1 trial: a cached pass keyed on JS sources alone hid an
+    // unformatted workflow file.
+    let mut f = Fixture::new(BIOME_ONLY);
+    f.stubs.add(
+        "bun",
+        "if [ \"$1\" = \"--version\" ]; then echo \"1.0.0-stub\"; fi\nexit 0",
+    );
+    f.stubs.add("biome", BIOME_STUB);
+    f.repo.write("package.json", "{\"name\": \"fixture\"}\n");
+    f.repo.write("bun.lock", "{}\n");
+    f.repo.write("src/index.ts", "export const one = 1;\n");
+    f.repo
+        .write(".github/workflows/ci.yml", "on: push\njobs: {}\n");
+    f.repo.commit("feat: a package and a workflow");
+
+    let first = f.run(&["--check", "js.biome", "--format", "json"]);
+    assert_eq!(outcome_of(&first, "js.biome"), "pass", "{}", stderr(&first));
+    let second = f.run(&["--check", "js.biome", "--format", "json"]);
+    assert_eq!(outcome_of(&second, "js.biome"), "cached");
+
+    f.repo
+        .write(".github/workflows/ci.yml", "on:   push   # UNFORMATTED\n");
+    let third = f.run(&["--check", "js.biome", "--format", "json"]);
+    assert_eq!(code(&third), 1, "{}{}", stdout(&third), stderr(&third));
+    assert_eq!(outcome_of(&third, "js.biome"), "fail");
+}
+
 /// A typos stand-in that passes only when it sees the host's `FFMPEG_DIR`.
 const NEEDS_FFMPEG_DIR: &str = r#"if [ "$1" = "--version" ]; then echo "typos-stub 1.0"; exit 0; fi
 if [ "$FFMPEG_DIR" = "/opt/ffmpeg" ]; then exit 0; fi
