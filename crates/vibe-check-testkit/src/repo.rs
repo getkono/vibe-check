@@ -40,10 +40,11 @@
 //!   separate config channels that outrank `GIT_CONFIG_GLOBAL=/dev/null` rather
 //!   than being silenced by it — and git exports the latter into hook processes
 //!   whenever anyone runs `git -c <key>=<value> ...`. So "a developer's git
-//!   configuration cannot change a test result" is false today:
-//!   `init.defaultObjectFormat=sha256` injected this way failed most of the
-//!   git-reading tests (measured against the former `vibe-check-diff`), in-process, where no `Command` neutralization can
-//!   reach.
+//!   configuration cannot change a test result" is false today. One instance
+//!   is closed: `init.defaultObjectFormat=sha256` injected this way used to
+//!   flip every fixture to SHA-256, and [`TestRepo::init`] now passes
+//!   `--object-format` explicitly, which outranks it. The channel itself
+//!   stays open for every other key.
 //!
 //! Closing either means building the child environment from empty with an
 //! allowlist, which is a larger change than the redirection fix below.
@@ -78,6 +79,21 @@ impl TestRepo {
     /// environment is broken, not that a behaviour under test is wrong.
     #[must_use]
     pub fn init() -> Self {
+        Self::init_with_object_format("sha1")
+    }
+
+    /// Create an empty repository on branch `master` whose object IDs are
+    /// SHA-256 (`git init --object-format=sha256`).
+    ///
+    /// # Panics
+    /// As [`TestRepo::init`], and also when the installed git predates
+    /// SHA-256 repositories (git 2.29).
+    #[must_use]
+    pub fn init_sha256() -> Self {
+        Self::init_with_object_format("sha256")
+    }
+
+    fn init_with_object_format(format: &str) -> Self {
         let dir = TempDir::new().expect("create temporary directory");
         let root = Utf8Path::from_path(dir.path())
             .expect("temporary directory path is valid UTF-8")
@@ -91,7 +107,12 @@ impl TestRepo {
         // version and on the user's `init.defaultBranch`, and a fixture that
         // changes branch name across machines is a fixture that fails on
         // somebody else's laptop.
-        repo.git(&["init", "--quiet", "--initial-branch=master"]);
+        //
+        // The object format is passed explicitly for the same reason: a
+        // `init.defaultObjectFormat` from the ambient config would otherwise
+        // choose it.
+        let object_format = format!("--object-format={format}");
+        repo.git(&["init", "--quiet", "--initial-branch=master", &object_format]);
         repo
     }
 

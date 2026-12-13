@@ -308,4 +308,27 @@ mod tests {
             ["repo.shellcheck"]
         );
     }
+
+    #[test]
+    fn a_sha256_repository_prepares_like_a_sha1_one() {
+        // Issue 160: this repository was refused with "Failed to load the git
+        // configuration" before any check ran.
+        let mut repo = TestRepo::init_sha256();
+        repo.write("vibe-check.toml", "version = 1\n");
+        repo.commit("chore: init");
+        repo.branch("feature");
+        repo.write("notes.txt", "x");
+        let head = repo.commit("chore: notes\n\nVibe-Check-Waive: repo.typos (why)");
+        let prepared = prepare(&request(&repo)).unwrap();
+        assert_eq!(prepared.head.unwrap().sha, head);
+        assert_eq!(prepared.merge_base.unwrap().len(), 64);
+        assert_eq!(
+            prepared.changed.unwrap(),
+            BTreeSet::from([Utf8PathBuf::from("notes.txt")])
+        );
+        assert_eq!(
+            prepared.waivers.targets().collect::<Vec<_>>(),
+            ["repo.typos"]
+        );
+    }
 }
