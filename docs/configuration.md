@@ -157,7 +157,7 @@ commit `Cargo.lock`, for a library too. The failing check's summary says so.
 |---|---|---|---|
 | `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. bun and pnpm run through mise at the version the repository pins for each scope, by the precedence in [Package manager versions](#package-manager-versions); npm comes with node, which the repository provides. |
 | `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome, after `js.install`. Where the package declares `@biomejs/biome`, its own install runs; see [Tools your package declares](#tools-your-package-declares). |
-| `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. When that `tsconfig.json` is solution-style (`references`, with `"files": []` or `"include": []` and no other inputs), `tsc --noEmit` would check no file, so the check runs `tsc -b <tsconfig> --noEmit` instead, which checks every referenced project and needs TypeScript 5.6 or later (an older one fails with TS5094). A `tsconfig.json` that cannot be parsed is an error. Input lists inherited through `extends` count when the base is named by a relative path within the repository; a `tsconfig.json` with `references` whose inputs come from any other base (a package, a path outside the repository or in `node_modules`, an unreadable file, or a chain more than 16 bases deep or 64 `extends` entries in all) is an error, because whether tsc checks any file from it cannot be told. |
+| `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`, run from the scope's installed `node_modules/.bin/tsc` ([tools your package declares](#tools-your-package-declares)); with none installed the check errors naming `js.install`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. When that `tsconfig.json` is solution-style (`references`, with `"files": []` or `"include": []` and no other inputs), `tsc --noEmit` would check no file, so the check runs `tsc -b <tsconfig> --noEmit` instead, which checks every referenced project and needs TypeScript 5.6 or later (an older one fails with TS5094). A `tsconfig.json` that cannot be parsed is an error. Input lists inherited through `extends` count when the base is named by a relative path within the repository; a `tsconfig.json` with `references` whose inputs come from any other base (a package, a path outside the repository or in `node_modules`, an unreadable file, or a chain more than 16 bases deep or 64 `extends` entries in all) is an error, because whether tsc checks any file from it cannot be told. |
 | `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |
 | `js.scope` | array of tables | the root | Packages checked as separate units, each of which may override the keys above; see [Scopes](#scopes). |
 
@@ -235,10 +235,19 @@ directory above the scope.
   `@biomejs/biome` for your install, `biome` for the tool map's.
 - A [baseline](#baselines) run uses the same file, with the merge-base
   checkout's `node_modules` linked to the head's. Nothing is installed there.
+- The result cache is asked first, so on a fresh checkout where `js.install`
+  itself was served from the cache (and so installed nothing), an unchanged
+  repository serves this check's pass from the cache too, naming the version
+  that ran then. The lockfile that pinned that version is among the inputs,
+  so a changed one runs the install and the check again.
 
-tsc already runs from your install (`js.typecheck` runs `tsc` through the
-package manager), and `js.test` runs your own test script, so the version of
-vitest, eslint or prettier it calls is yours.
+tsc has no tool-map version: `js.typecheck` always runs the
+`node_modules/.bin/tsc` that `js.install` installed, found and run the same
+way, so declare `typescript` in the scope's `package.json` (or a workspace
+root's, where the install hoists it). One the install did not provide is an
+error naming `js.install`; no `tsc` from `PATH` runs in its place. The
+result's `tools` names it as `typescript`. `js.test` runs your own test
+script, so the version of vitest, eslint or prettier it calls is yours.
 
 Python follows the same rule
 ([#217](https://github.com/getkono/vibe-check/issues/217), not yet
