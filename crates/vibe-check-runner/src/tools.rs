@@ -883,6 +883,40 @@ mod tests {
     }
 
     #[test]
+    fn nightly_installs_and_runs_through_the_same_route_as_cargo() {
+        let p = provisioner(Provision::Mise, BTreeMap::new());
+        let (program, args) = p.rust_nightly_install();
+        assert_eq!(program, "rustup");
+        assert_eq!(
+            args,
+            [
+                "toolchain",
+                "install",
+                "nightly",
+                "--profile",
+                "minimal",
+                "--component",
+                "rustfmt",
+                "--no-self-update"
+            ]
+        );
+        assert_eq!(p.command(Some(NIGHTLY_TOOL), "cargo", &[]).0, "cargo");
+        let pins = BTreeMap::from([("rust".to_owned(), "rust".to_owned())]);
+        let p = provisioner(Provision::Mise, pins);
+        let (program, args) = p.rust_nightly_install();
+        assert_eq!(program, "mise");
+        assert_eq!(args[..4], ["exec", "rust", "--", "rustup"]);
+        let (program, args) = p.command(Some(NIGHTLY_TOOL), "cargo", &["+nightly".to_owned()]);
+        assert_eq!(
+            (program.as_str(), &args[..]),
+            (
+                "mise",
+                &["exec", "rust", "--", "cargo", "+nightly"].map(str::to_owned)[..]
+            )
+        );
+    }
+
+    #[test]
     fn provisioning_failures_are_told_from_findings() {
         for line in [
             "error: component download failed for clippy-x86_64-unknown-linux-gnu: could not \
