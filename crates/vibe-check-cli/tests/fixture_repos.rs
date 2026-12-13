@@ -886,10 +886,10 @@ fn a_repo_command_that_leaves_an_untracked_file_is_an_error() {
     let summary = tree["summary"].as_str().unwrap();
     assert!(summary.contains("`clippy.toml`"), "{summary}");
     assert!(
-        tree["log"]
-            .as_str()
-            .unwrap()
-            .contains("clippy.toml: changed while running repo.command.lines\n"),
+        tree["log"].as_str().unwrap().contains(
+            "clippy.toml: changed while running repo.command.lines (or a builtin check \
+                 in the same wave may have written it: repo.typos)\n"
+        ),
         "{tree}"
     );
 }
