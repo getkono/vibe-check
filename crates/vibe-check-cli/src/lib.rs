@@ -1,224 +1,445 @@
-//! vibe-check: classify a pull request, source the evidence it needs, and
-//! adjudicate a verdict.
+//! vibe-check: detect a repository's ecosystems, run the best tool for each
+//! configured check with correct caching, and report one result.
 //!
-//! The binaries in this crate are thin wrappers over [`run`]; the behaviour
-//! lives here so it can be tested without spawning a process.
-//!
-//! # Milestone status
-//!
-//! The command surface, the exit-code contract, the local scheduler, and the
-//! registration seam are in place. The stages between them — diff
-//! classification, policy resolution, evidence parsing, adjudication — arrive
-//! with their own milestones, and until then the commands that depend on them
-//! say so plainly and exit [`exit::FAILURE`].
-//!
-//! That is deliberate. Exiting `0` for "not implemented yet" would be
-//! indistinguishable from "this change is fine", which is exactly the confusion
-//! this tool exists to remove from other people's pipelines.
-//!
-//! A panic is held to the same rule. [`panic::run_guarded`] is what both
-//! binaries actually call: it turns an unwind into [`exit::FAILURE`] and a
-//! minimal bundle, so no panic *inside* [`run`] reaches a process exit code the
-//! contract in [`exit`] does not describe. Two things sit outside that
-//! guarantee and are documented on `run_guarded` rather than papered over here:
-//! everything each binary does before entering the guard — installing the
-//! `color_eyre` and panic hooks, initialising tracing, and parsing arguments,
-//! the last of which is clap's `2`; and a process killed by a signal, which is
-//! not an exit code at all.
+//! The binaries are thin wrappers over [`run`], through
+//! [`panic::run_guarded`], so every outcome maps to the table in [`exit`].
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-pub mod assembly;
 pub mod cli;
 pub mod exit;
 pub mod panic;
-pub mod scheduler;
 
-use eyre::Result;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use camino::{Utf8Path, Utf8PathBuf};
+use vibe_check_core::catalogue;
+use vibe_check_core::config::{self, Config};
+use vibe_check_core::ecosystem::detect;
+use vibe_check_core::{init, report};
+use vibe_check_runner::cache_spec::{self, SpecRequest};
+use vibe_check_runner::engine::{self, RunOptions};
+use vibe_check_runner::exec::SystemExec;
+use vibe_check_runner::git;
+use vibe_check_runner::prepare::{self, PrepareError, Prepared, Request};
+use vibe_check_runner::store::{self, ResultCache};
+use vibe_check_runner::tools::{self, Provision, Provisioner, ToolKind, ToolMap};
 
 pub use cli::{Cli, Command};
 
-/// Run a parsed command, returning the process exit code.
-///
-/// Returns `Ok` with a non-zero code for "we produced a verdict and it was not
-/// `auto`", and `Err` for "we could not produce a verdict at all". Those are
-/// genuinely different outcomes and the caller maps them to different exit
-/// codes — collapsing them is how an outage starts looking like a pass.
-///
-/// # Errors
-/// Returns an error when the requested command cannot be completed.
-pub async fn run(cli: Cli) -> Result<u8> {
-    // The deliberate-panic seam, read here because this is the deepest point
-    // both binaries share, so a requested panic travels exactly the path a real
-    // one would. Inert unless `VIBE_CHECK_PANIC` is set; see [`panic`].
-    panic::panic_if_requested();
+use cli::{CiCommand, PlanFormat, RunArgs, RunFormat, ToolsFormat, ToolsMode};
 
-    // Before anything reads the repository. `dist/guard.sh` refuses this too,
-    // and earlier — but the action is not the only caller: the reusable
-    // workflow invokes the binary directly, and so does anyone running it by
-    // hand. A refusal that lives only in the wrapper is a refusal the next
-    // entry point does not have.
-    refuse_pull_request_target(&ProcessEnv)?;
+/// Why a command did not produce an exit code of its own.
+#[derive(Debug)]
+pub enum Failure {
+    /// The command line or configuration was rejected: exit 2.
+    Usage(String),
+    /// vibe-check itself failed: exit 1.
+    Internal(eyre::Report),
+}
 
-    let registrations = assembly::builtin();
-    tracing::debug!(
-        command = cli.command.name(),
-        registry_digest = %registrations.digest(),
-        "starting"
-    );
-
-    match &cli.command {
-        Command::Classify
-        | Command::Plan
-        | Command::Run { .. }
-        | Command::Adjudicate
-        | Command::Replay { .. }
-        | Command::Init
-        | Command::Escape { .. }
-        | Command::Schema { .. } => Err(not_yet_implemented(cli.command.name())),
+impl From<PrepareError> for Failure {
+    fn from(error: PrepareError) -> Self {
+        match error {
+            PrepareError::Usage(m) => Self::Usage(m),
+            PrepareError::Failure(m) => Self::Internal(eyre::eyre!(m)),
+            other => Self::Internal(eyre::eyre!(other.to_string())),
+        }
     }
 }
 
-/// Where the process environment is read.
-///
-/// A trait rather than a direct `std::env::var` call so the refusal below is
-/// testable without mutating the environment of a parallel test runner, which
-/// `std::env::set_var` does and which is why it is `unsafe` in edition 2024.
-pub trait Env {
-    /// The value of `name`, if it is set.
-    fn var(&self, name: &str) -> Option<String>;
+fn internal(error: impl std::fmt::Display) -> Failure {
+    Failure::Internal(eyre::eyre!(error.to_string()))
 }
 
-/// The real environment.
-pub struct ProcessEnv;
-
-impl Env for ProcessEnv {
-    fn var(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
-    }
+fn env_snapshot() -> BTreeMap<String, String> {
+    std::env::vars().collect()
 }
 
-/// Refuse to run under `pull_request_target`.
-///
-/// That trigger checks out the base branch but runs with a **write** token and
-/// access to repository secrets, while evaluating a fork's code — and
-/// vibe-check reads the head tree. The `ForgeRead`/`ForgeWrite` split is
-/// unenforceable in that position: withholding a capability means nothing when
-/// the workflow around it holds one.
-///
-/// There is deliberately **no escape hatch** — no flag, no environment
-/// variable, no policy key. An escape hatch on this is the vulnerability rather
-/// than a convenience, and a configurable refusal is one a repository turns off
-/// the first time it is inconvenient.
-///
-/// # Errors
-/// Returns an error naming the trigger when `GITHUB_EVENT_NAME` is
-/// `pull_request_target`.
-fn refuse_pull_request_target(env: &dyn Env) -> Result<()> {
-    let event = env.var("GITHUB_EVENT_NAME");
-    if event.as_deref() == Some("pull_request_target") {
-        return Err(eyre::eyre!(
-            "vibe-check refuses to run on `pull_request_target`.\n\
-             That trigger grants a write token and repository secrets to a \
-             workflow evaluating fork-authored code, which makes the \
-             ForgeRead/ForgeWrite split unenforceable. Use `on: pull_request`.\n\
-             There is no option that permits this."
+/// Refuse `pull_request_target`: it hands a write token and secrets to a
+/// workflow running fork-authored code, and vibe-check runs that code's
+/// tools.
+fn refuse_pull_request_target(env: &BTreeMap<String, String>) -> Result<(), Failure> {
+    if env.get("GITHUB_EVENT_NAME").map(String::as_str) == Some("pull_request_target") {
+        return Err(Failure::Usage(
+            "vibe-check refuses to run on `pull_request_target`: that trigger gives a write \
+             token and repository secrets to a workflow running fork-authored code, and \
+             vibe-check runs that code's tools. Use `on: pull_request`. There is no option \
+             that permits this."
+                .to_owned(),
         ));
     }
     Ok(())
 }
 
-/// An error that says which milestone a command is waiting on.
-///
-/// Repository convention is that errors carry actionable context. "not
-/// implemented" on its own leaves the reader wondering whether they have
-/// misconfigured something.
-fn not_yet_implemented(command: &str) -> eyre::Report {
-    eyre::eyre!(
-        "`vibe-check {command}` is not implemented in this build.\n\
-         The command surface, exit-code contract, and registration seam are in place; \
-         the classification, policy, and adjudication stages land in later milestones.\n\
-         Exiting {} rather than 0, because \"not implemented\" must never be mistaken \
-         for \"this change is fine\".",
-        exit::FAILURE
+fn repo_root(repo: Option<&Utf8Path>) -> Result<Utf8PathBuf, Failure> {
+    let start = match repo {
+        Some(path) => path.to_owned(),
+        None => std::env::current_dir().map_err(internal).and_then(|dir| {
+            Utf8PathBuf::try_from(dir)
+                .map_err(|e| Failure::Usage(format!("the current directory is not UTF-8: {e}")))
+        })?,
+    };
+    git::toplevel(&start)
+        .map_err(|e| Failure::Usage(format!("{e}; run vibe-check inside a git repository")))
+}
+
+fn print(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = out.write_all(b"\n");
+    }
+    let _ = out.flush();
+}
+
+fn which_mise(env: &BTreeMap<String, String>) -> bool {
+    let path = env.get("PATH").map(std::ffi::OsString::from);
+    tools::which("mise", path.as_deref()).is_some()
+}
+
+fn provisioner(
+    mode: ToolsMode,
+    prepared: &Prepared,
+    env: &BTreeMap<String, String>,
+) -> Result<Provisioner, Failure> {
+    let map = ToolMap::builtin().map_err(internal)?;
+    let mode = match mode {
+        ToolsMode::Mise => {
+            if !which_mise(env) {
+                return Err(Failure::Usage(
+                    "--tools mise needs `mise` on PATH (https://mise.jdx.dev)".to_owned(),
+                ));
+            }
+            Provision::Mise
+        }
+        ToolsMode::Path => Provision::Path,
+        ToolsMode::Auto => {
+            if which_mise(env) {
+                Provision::Mise
+            } else {
+                Provision::Path
+            }
+        }
+    };
+    let mise_files: Vec<(Utf8PathBuf, String)> = ["mise.toml", ".mise.toml"]
+        .iter()
+        .filter_map(|name| {
+            let path = prepared.root.join(name);
+            std::fs::read_to_string(&path).ok().map(|t| (path, t))
+        })
+        .collect();
+    let has_mise = !mise_files.is_empty();
+    Ok(Provisioner::new(
+        mode,
+        map,
+        tools::repo_mise_pins(&mise_files),
+        has_mise,
+    ))
+}
+
+fn default_jobs() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1))
+}
+
+async fn run_checks(
+    root: Utf8PathBuf,
+    args: RunArgs,
+    env: BTreeMap<String, String>,
+) -> Result<u8, Failure> {
+    let request = Request {
+        root,
+        base: args.base.clone(),
+        select: args.check.clone(),
+        skip: args.skip.clone(),
+        env: env.clone(),
+    };
+    let prepared = tokio::task::spawn_blocking(move || prepare::prepare(&request))
+        .await
+        .map_err(internal)??;
+    let provisioner = provisioner(args.tools, &prepared, &env)?;
+    let cache_dir = if args.no_cache {
+        None
+    } else {
+        args.cache_dir
+            .clone()
+            .or_else(|| store::default_dir(&|k| env.get(k).cloned()))
+    };
+    let options = RunOptions {
+        fix: args.fix,
+        jobs: args.jobs.unwrap_or_else(default_jobs),
+        path_var: env.get("PATH").map(std::ffi::OsString::from),
+        ..RunOptions::default()
+    };
+    let report = engine::run(
+        prepared,
+        provisioner,
+        Arc::new(SystemExec),
+        ResultCache::new(cache_dir),
+        options,
     )
+    .await;
+    match args.format {
+        RunFormat::Human => print(&report::human(&report)),
+        RunFormat::Json => print(&report::json(&report)),
+        RunFormat::Github => {
+            print(&report::github(&report));
+            if let Some(path) = env.get("GITHUB_STEP_SUMMARY").filter(|p| !p.is_empty()) {
+                use std::io::Write;
+                let written = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut f| f.write_all(report::markdown(&report).as_bytes()));
+                if let Err(e) = written {
+                    eprintln!("warning: could not write the job summary to {path}: {e}");
+                }
+            }
+        }
+    }
+    Ok(report.exit_code())
+}
+
+fn prepare_for(
+    root: Utf8PathBuf,
+    base: Option<String>,
+    select: Vec<String>,
+    env: BTreeMap<String, String>,
+) -> Result<Prepared, Failure> {
+    Ok(prepare::prepare(&Request {
+        root,
+        base,
+        select,
+        skip: Vec::new(),
+        env,
+    })?)
+}
+
+fn render_tools(format: ToolsFormat) -> Result<String, Failure> {
+    let map = ToolMap::builtin().map_err(internal)?;
+    let defs = catalogue::every_variant();
+    let used_by = |tool: &str| -> Vec<String> {
+        let mut ids: Vec<String> = defs
+            .iter()
+            .filter(|d| d.tools().contains(&tool))
+            .map(|d| d.check.clone())
+            .collect();
+        ids.dedup();
+        ids
+    };
+    let mut out = String::new();
+    match format {
+        ToolsFormat::Json => {
+            let value: BTreeMap<&String, serde_json::Value> = map
+                .iter()
+                .map(|(id, def)| {
+                    (
+                        id,
+                        serde_json::json!({
+                            "tool": def,
+                            "used-by": used_by(id),
+                        }),
+                    )
+                })
+                .collect();
+            out = serde_json::to_string_pretty(&value).map_err(internal)?;
+        }
+        ToolsFormat::Md => {
+            out.push_str("| Tool | Kind | Source | Version | Used by |\n|---|---|---|---|---|\n");
+            for (id, def) in map.iter() {
+                let (kind, source, version) = match def.kind {
+                    ToolKind::Toolchain => (
+                        "toolchain",
+                        "native installer".to_owned(),
+                        "repository pin".to_owned(),
+                    ),
+                    ToolKind::Check => (
+                        "check",
+                        format!("`{}`", def.mise.clone().unwrap_or_default()),
+                        def.pin.clone().unwrap_or_default(),
+                    ),
+                };
+                let _ = writeln!(
+                    out,
+                    "| [{id}]({}) | {kind} | {source} | {version} | {} |",
+                    def.url,
+                    used_by(id)
+                        .iter()
+                        .map(|c| format!("`{c}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+        ToolsFormat::Human => {
+            for (id, def) in map.iter() {
+                let version = def.pin.as_deref().unwrap_or("(repository pin)");
+                let _ = writeln!(
+                    out,
+                    "{id:<20} {version:<18} {}  [{}]",
+                    def.description,
+                    used_by(id).join(", ")
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn write_new(path: &Utf8Path, text: &str, force: bool) -> Result<(), Failure> {
+    if path.exists() && !force {
+        return Err(Failure::Usage(format!(
+            "{path} already exists; pass --force to overwrite it"
+        )));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(internal)?;
+    }
+    std::fs::write(path, text).map_err(|e| internal(format!("cannot write {path}: {e}")))
+}
+
+fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
+    let tracked = git::tracked_files(root).map_err(internal)?;
+    let detected = detect(tracked.iter().map(Utf8PathBuf::as_path), &[]);
+    let text = init::config_for(&detected);
+    // The file written must be one this build accepts.
+    Config::parse(&text).map_err(internal)?;
+    let config_path = root.join(config::FILE_NAME);
+    let workflow_path = root.join(init::WORKFLOW_PATH);
+    if workflow && workflow_path.exists() && !force {
+        return Err(Failure::Usage(format!(
+            "{workflow_path} already exists; pass --force to overwrite it"
+        )));
+    }
+    write_new(&config_path, &text, force)?;
+    let mut message = format!("wrote {config_path}");
+    if workflow {
+        write_new(&workflow_path, &init::workflow(), force)?;
+        let _ = write!(message, "\nwrote {workflow_path}");
+    }
+    let found: Vec<String> = detected.roots.keys().map(ToString::to_string).collect();
+    let _ = write!(
+        message,
+        "\ndetected: {}\nnext: review the file, then run `vibe-check plan`",
+        if found.is_empty() {
+            "no language ecosystem (repository-wide checks only)".to_owned()
+        } else {
+            found.join(", ")
+        }
+    );
+    print(&message);
+    Ok(exit::EXIT_OK)
+}
+
+/// Execute a parsed command line.
+///
+/// # Errors
+/// [`Failure::Usage`] for a rejected command line or configuration (exit 2),
+/// [`Failure::Internal`] when vibe-check itself failed (exit 1).
+pub async fn run(cli: Cli) -> Result<u8, Failure> {
+    panic::panic_if_requested();
+    let env = env_snapshot();
+    refuse_pull_request_target(&env)?;
+    let (repo, command) = (cli.repo, cli.command);
+
+    match command {
+        Command::Schema => {
+            print(&Config::json_schema());
+            Ok(exit::EXIT_OK)
+        }
+        Command::Tools { format } => {
+            print(&render_tools(format)?);
+            Ok(exit::EXIT_OK)
+        }
+        Command::Init { workflow, force } => {
+            let root = repo_root(repo.repo.as_deref())?;
+            init(&root, workflow, force)
+        }
+        Command::Plan {
+            check,
+            base,
+            format,
+        } => {
+            let root = repo_root(repo.repo.as_deref())?;
+            let prepared = tokio::task::spawn_blocking(move || prepare_for(root, base, check, env))
+                .await
+                .map_err(internal)??;
+            print(&match format {
+                PlanFormat::Human => {
+                    let mut text = report::plan_human(&prepared.planned);
+                    for notice in &prepared.notices {
+                        let _ = writeln!(text, "note: {notice}");
+                    }
+                    for w in &prepared.weakenings {
+                        let _ = writeln!(text, "weakened: [{}] {}", w.kind, w.detail);
+                    }
+                    text
+                }
+                PlanFormat::Json => report::plan_json(&prepared.planned),
+                PlanFormat::GithubMatrix => report::plan_github_matrix(&prepared.planned),
+            });
+            Ok(exit::EXIT_OK)
+        }
+        Command::Ci(CiCommand::CacheSpec { cache_dir }) => {
+            let root = repo_root(repo.repo.as_deref())?;
+            let env2 = env.clone();
+            let prepared =
+                tokio::task::spawn_blocking(move || prepare_for(root, None, Vec::new(), env2))
+                    .await
+                    .map_err(internal)??;
+            let results_dir = cache_dir.or_else(|| store::default_dir(&|k| env.get(k).cloned()));
+            let os = env
+                .get("RUNNER_OS")
+                .cloned()
+                .unwrap_or_else(|| std::env::consts::OS.to_owned());
+            let spec = cache_spec::spec(&SpecRequest {
+                root: &prepared.root,
+                config: &prepared.config,
+                tracked: &prepared.tracked,
+                head: prepared.head.as_ref().map(|h| h.sha.as_str()),
+                results_dir: results_dir.as_deref(),
+                os: &os,
+                env: &env,
+            });
+            print(&serde_json::to_string_pretty(&spec).map_err(internal)?);
+            Ok(exit::EXIT_OK)
+        }
+        Command::Run(args) => {
+            let root = repo_root(repo.repo.as_deref())?;
+            run_checks(root, args, env).await
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
 
-    #[tokio::test]
-    async fn unimplemented_commands_fail_rather_than_reporting_success() {
-        // The property that matters most in this milestone: there is no path
-        // through `run` that exits 0 without having adjudicated anything.
-        for args in [
-            vec!["vibe-check", "classify"],
-            vec!["vibe-check", "plan"],
-            vec!["vibe-check", "adjudicate"],
-            vec!["vibe-check", "init"],
-            vec!["vibe-check", "run", "--id", "x"],
-            vec!["vibe-check", "replay", "bundle.json"],
-            vec!["vibe-check", "schema", "bundle"],
-            vec!["vibe-check", "escape", "9f3c", "--category", "unsafe"],
-        ] {
-            let cli = Cli::try_parse_from(&args).expect("parses");
-            let result = run(cli).await;
-            assert!(result.is_err(), "{args:?} must not report success");
+    #[test]
+    fn pull_request_target_is_refused_and_everything_else_allowed() {
+        let env = |v: &str| BTreeMap::from([("GITHUB_EVENT_NAME".to_owned(), v.to_owned())]);
+        assert!(matches!(
+            refuse_pull_request_target(&env("pull_request_target")),
+            Err(Failure::Usage(m)) if m.contains("no option")
+        ));
+        for event in ["pull_request", "push", "merge_group", ""] {
+            assert!(refuse_pull_request_target(&env(event)).is_ok());
         }
-    }
-
-    /// An environment with exactly the variables a test names.
-    struct FakeEnv<'a>(&'a [(&'a str, &'a str)]);
-
-    impl Env for FakeEnv<'_> {
-        fn var(&self, name: &str) -> Option<String> {
-            self.0
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_owned())
-        }
+        assert!(refuse_pull_request_target(&BTreeMap::new()).is_ok());
     }
 
     #[test]
-    fn pull_request_target_is_refused_by_name() {
-        let error =
-            refuse_pull_request_target(&FakeEnv(&[("GITHUB_EVENT_NAME", "pull_request_target")]))
-                .expect_err("the trigger is refused");
-        let message = error.to_string();
+    fn the_tool_inventory_lists_every_tool_with_its_users() {
+        let md = render_tools(ToolsFormat::Md).unwrap();
+        assert!(md.contains("| [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | check | `aqua:EmbarkStudios/cargo-deny` | 0.22.3 | `rust.advisories`, `rust.deny` |"), "{md}");
+        let map = ToolMap::builtin().unwrap();
+        assert_eq!(md.lines().count(), map.iter().count() + 2);
         assert!(
-            message.contains("pull_request_target"),
-            "names the trigger: {message}"
+            serde_json::from_str::<serde_json::Value>(&render_tools(ToolsFormat::Json).unwrap())
+                .is_ok()
         );
-        assert!(
-            message.contains("no option that permits this"),
-            "says there is no escape hatch, because there is not: {message}"
-        );
-    }
-
-    #[test]
-    fn every_other_trigger_is_allowed() {
-        // The floor. A refusal that fired on everything would satisfy the test
-        // above and stop the tool working, so the accepting cases are asserted
-        // alongside — `pull_request` especially, which is the one the error
-        // message tells people to use.
-        for event in ["pull_request", "push", "merge_group", "schedule", ""] {
-            let bindings = [("GITHUB_EVENT_NAME", event)];
-            let allowed = refuse_pull_request_target(&FakeEnv(&bindings)).is_ok();
-            assert!(allowed, "`{event}` must be allowed");
-        }
-        assert!(
-            refuse_pull_request_target(&FakeEnv(&[])).is_ok(),
-            "an unset GITHUB_EVENT_NAME is the local case and must be allowed"
-        );
-    }
-
-    #[tokio::test]
-    async fn the_error_explains_itself() {
-        let cli = Cli::try_parse_from(["vibe-check", "classify"]).expect("parses");
-        let message = run(cli).await.expect_err("not implemented").to_string();
-        assert!(message.contains("classify"), "names the command: {message}");
-        assert!(message.contains("milestone"), "says why: {message}");
     }
 }

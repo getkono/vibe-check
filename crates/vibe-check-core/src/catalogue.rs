@@ -1,0 +1,1178 @@
+//! The enumerated check catalogue.
+//!
+//! Every check vibe-check can run is built here, from the configuration, as
+//! data: which tool, which arguments, which files it reads, how its output is
+//! read, whether findings on the merge base are tolerated. Nothing here runs
+//! anything; `vibe-check-runner` turns a [`CheckDef`] into processes.
+//!
+//! Because a check is data, its definition can be hashed into the result
+//! cache key, so changing a flag (say `features = "default"`) misses the cache
+//! the way it should.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use camino::{Utf8Path, Utf8PathBuf};
+use serde::Serialize;
+
+use crate::config::{
+    ActionsTool, Commits, Config, DepsTool, Features, GoLint, JsCheck, JsTest, JsTypecheck,
+    PackageManager, PythonCheck, PythonTest, PythonTypecheck, RepoConfig, RustTest, Scope,
+    ShellTool, TomlTool,
+};
+use crate::ecosystem::Ecosystem;
+
+/// One argument of a step, possibly filled in at run time.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Arg {
+    /// A literal argument.
+    Lit(String),
+    /// The merge base commit.
+    Base,
+    /// The head commit.
+    Head,
+    /// `BASE..HEAD` as one argument.
+    Range,
+    /// Every tracked file the check's inputs select, as separate arguments.
+    Files,
+}
+
+impl fmt::Display for Arg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lit(s) => f.write_str(s),
+            Self::Base => f.write_str("{base}"),
+            Self::Head => f.write_str("{head}"),
+            Self::Range => f.write_str("{base}..{head}"),
+            Self::Files => f.write_str("{files}"),
+        }
+    }
+}
+
+/// One process a check runs. A check passes only if every step does.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct Step {
+    /// The tool-map entry that provides `program`, or `None` for a program the
+    /// repository supplies itself (a freshness command).
+    pub tool: Option<String>,
+    /// The program to execute.
+    pub program: String,
+    /// Its arguments, never joined into a shell string.
+    pub args: Vec<Arg>,
+    /// Extra environment for this step.
+    pub env: BTreeMap<String, String>,
+}
+
+impl Step {
+    fn new(tool: &str, program: &str, args: &[&str]) -> Self {
+        Self {
+            tool: Some(tool.to_owned()),
+            program: program.to_owned(),
+            args: args.iter().map(|a| Arg::Lit((*a).to_owned())).collect(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn arg(mut self, arg: Arg) -> Self {
+        self.args.push(arg);
+        self
+    }
+
+    fn lits(mut self, args: &[&str]) -> Self {
+        self.args
+            .extend(args.iter().map(|a| Arg::Lit((*a).to_owned())));
+        self
+    }
+
+    fn env(mut self, key: &str, value: &str) -> Self {
+        self.env.insert(key.to_owned(), value.to_owned());
+        self
+    }
+
+    /// The step as a command line, for display.
+    #[must_use]
+    pub fn display(&self) -> String {
+        let mut out = self.program.clone();
+        for arg in &self.args {
+            out.push(' ');
+            out.push_str(&arg.to_string());
+        }
+        out
+    }
+}
+
+/// How a check's output becomes findings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutputFormat {
+    /// No findings are extracted; the exit code alone decides.
+    ExitCode,
+    /// `path:line[:col]: message` lines on stdout or stderr.
+    Located,
+    /// Every non-empty stdout line is a path that needs attention.
+    PathList,
+    /// SARIF 2.1.0 on stdout.
+    Sarif,
+}
+
+/// When a check's last step counts as a pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PassWhen {
+    /// Exit status zero.
+    ExitZero,
+    /// Exit status zero and no findings (for tools like `gofmt -l` that exit
+    /// zero while listing problems).
+    ExitZeroAndNoFindings,
+}
+
+/// What a check reads, for the result cache key and for "touched by the
+/// pull request".
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Inputs {
+    /// Tracked files under the check's scope that match.
+    Files {
+        /// Only files under one of these directories (relative to the scope);
+        /// empty means anywhere in the scope.
+        dirs: Vec<String>,
+        /// File extensions, without the dot.
+        extensions: Vec<String>,
+        /// Exact file names, or scope-relative paths.
+        names: Vec<String>,
+    },
+    /// The commits between the merge base and head.
+    CommitRange,
+    /// Results depend on something outside the repository (an advisory
+    /// database), so they are never cached.
+    Uncacheable,
+}
+
+impl Inputs {
+    fn files(extensions: &[&str], names: &[&str]) -> Self {
+        Self::Files {
+            dirs: Vec::new(),
+            extensions: extensions.iter().map(|s| (*s).to_owned()).collect(),
+            names: names.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn under(dirs: &[&str], extensions: &[&str]) -> Self {
+        Self::Files {
+            dirs: dirs.iter().map(|s| (*s).to_owned()).collect(),
+            extensions: extensions.iter().map(|s| (*s).to_owned()).collect(),
+            names: Vec::new(),
+        }
+    }
+
+    /// Whether a repository-relative path is an input of a check in `scope`.
+    ///
+    /// Commit-range and uncacheable inputs match no file.
+    #[must_use]
+    pub fn matches(&self, scope: &Utf8Path, path: &Utf8Path) -> bool {
+        let Self::Files {
+            dirs,
+            extensions,
+            names,
+        } = self
+        else {
+            return false;
+        };
+        let relative = if scope == "." {
+            path
+        } else {
+            match path.strip_prefix(scope) {
+                Ok(rest) => rest,
+                Err(_) => return false,
+            }
+        };
+        if !dirs.is_empty() && !dirs.iter().any(|d| relative.starts_with(d)) {
+            return false;
+        }
+        if extensions.is_empty() && names.is_empty() {
+            return true;
+        }
+        relative
+            .extension()
+            .is_some_and(|ext| extensions.iter().any(|e| e == ext))
+            || relative
+                .file_name()
+                .is_some_and(|name| names.iter().any(|n| n == name))
+            || names.iter().any(|n| relative == n)
+    }
+}
+
+/// The exclusive group of checks that rewrite tracked files (a freshness
+/// command). Sharing a lock among themselves is not enough, since every other
+/// check reads those files: the engine runs each of them alone, after
+/// everything else has finished.
+pub const WORKTREE_WRITER: &str = "worktree";
+
+/// A fully described check, ready to run.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct CheckDef {
+    /// Catalogue id, such as `rust.clippy`. Waivers, `--check` and `--skip`
+    /// accept it, and then it covers every scope.
+    pub check: String,
+    /// Repository-relative directory the check runs in; `.` for the root.
+    pub scope: Utf8PathBuf,
+    /// Which ecosystem it belongs to.
+    pub ecosystem: Ecosystem,
+    /// One line for humans.
+    pub summary: String,
+    /// What runs, in order.
+    pub steps: Vec<Step>,
+    /// What `--fix` runs before `steps`, when the tool can fix.
+    pub fix: Vec<Step>,
+    /// How output becomes findings.
+    pub output: OutputFormat,
+    /// When the check passes.
+    pub pass_when: PassWhen,
+    /// What it reads.
+    pub inputs: Inputs,
+    /// Whether findings already on the merge base are non-blocking unless the
+    /// configuration says otherwise.
+    pub baseline_default: bool,
+    /// Checks that share a resource (cargo's `target/`) run one at a time.
+    /// [`WORKTREE_WRITER`] is stronger: such a check runs alone, after every
+    /// other check.
+    pub exclusive: Option<String>,
+    /// Whether the check cannot run without a merge base.
+    pub needs_base: bool,
+    /// Instance ids that must pass first (an install step).
+    pub requires: Vec<String>,
+}
+
+impl CheckDef {
+    /// The instance id: the check id, plus `@scope` outside the root.
+    #[must_use]
+    pub fn instance_id(&self) -> String {
+        instance_id(&self.check, &self.scope)
+    }
+
+    /// Whether `selector` names this check: its id, its instance id, or its
+    /// ecosystem.
+    #[must_use]
+    pub fn selected_by(&self, selector: &str) -> bool {
+        selector == self.check
+            || selector == self.instance_id()
+            || selector == self.ecosystem.as_str()
+    }
+
+    /// The tool-map ids this check needs.
+    #[must_use]
+    pub fn tools(&self) -> Vec<&str> {
+        let mut tools: Vec<&str> = self
+            .steps
+            .iter()
+            .chain(&self.fix)
+            .filter_map(|s| s.tool.as_deref())
+            .collect();
+        tools.sort_unstable();
+        tools.dedup();
+        tools
+    }
+}
+
+/// `check` for the root scope, `check@scope` elsewhere.
+#[must_use]
+pub fn instance_id(check: &str, scope: &Utf8Path) -> String {
+    if scope == "." {
+        check.to_owned()
+    } else {
+        format!("{check}@{scope}")
+    }
+}
+
+struct Builder {
+    ecosystem: Ecosystem,
+    scope: Utf8PathBuf,
+    defs: Vec<CheckDef>,
+}
+
+impl Builder {
+    fn add(
+        &mut self,
+        check: &str,
+        summary: &str,
+        steps: Vec<Step>,
+        inputs: Inputs,
+    ) -> &mut CheckDef {
+        self.defs.push(CheckDef {
+            check: check.to_owned(),
+            scope: self.scope.clone(),
+            ecosystem: self.ecosystem,
+            summary: summary.to_owned(),
+            steps,
+            fix: Vec::new(),
+            output: OutputFormat::ExitCode,
+            pass_when: PassWhen::ExitZero,
+            inputs,
+            baseline_default: false,
+            exclusive: None,
+            needs_base: false,
+            requires: Vec::new(),
+        });
+        let last = self.defs.len() - 1;
+        &mut self.defs[last]
+    }
+}
+
+fn scopes(list: &[Scope]) -> Vec<Utf8PathBuf> {
+    if list.is_empty() {
+        vec![Utf8PathBuf::from(".")]
+    } else {
+        let mut out: Vec<Utf8PathBuf> = list.iter().map(|s| s.path.clone()).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// Everything in the scope. Compiling and testing can read any file
+/// (`include_str!`, fixtures, build scripts), so a narrower set would let a
+/// cached pass survive a change that breaks the build.
+fn all_files() -> Inputs {
+    Inputs::Files {
+        dirs: Vec::new(),
+        extensions: Vec::new(),
+        names: Vec::new(),
+    }
+}
+
+fn manifest_inputs(extra: &[&str]) -> Inputs {
+    let mut names = vec!["Cargo.toml", "Cargo.lock", "deny.toml"];
+    names.extend_from_slice(extra);
+    Inputs::files(&[], &names)
+}
+
+fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
+    let Some(rust) = &config.rust else { return };
+    let features: &[&str] = match rust.features {
+        Features::All => &["--all-features"],
+        Features::Default => &[],
+    };
+    for scope in scopes(&rust.scope) {
+        let mut b = Builder {
+            ecosystem: Ecosystem::Rust,
+            scope,
+            defs: Vec::new(),
+        };
+        if rust.fmt {
+            let def = b.add(
+                "rust.fmt",
+                "rustfmt formatting",
+                vec![Step::new("cargo", "cargo", &["fmt", "--all", "--check"])],
+                Inputs::files(&["rs"], &["rustfmt.toml", ".rustfmt.toml"]),
+            );
+            def.fix = vec![Step::new("cargo", "cargo", &["fmt", "--all"])];
+        }
+        if rust.clippy {
+            let def = b.add(
+                "rust.clippy",
+                "clippy with warnings denied",
+                vec![
+                    Step::new(
+                        "cargo",
+                        "cargo",
+                        &["clippy", "--workspace", "--all-targets"],
+                    )
+                    .lits(features)
+                    .lits(&["--", "-D", "warnings"]),
+                ],
+                all_files(),
+            );
+            def.fix = vec![
+                Step::new(
+                    "cargo",
+                    "cargo",
+                    &[
+                        "clippy",
+                        "--fix",
+                        "--allow-dirty",
+                        "--allow-staged",
+                        "--workspace",
+                        "--all-targets",
+                    ],
+                )
+                .lits(features),
+            ];
+            def.exclusive = Some("cargo".to_owned());
+        }
+        match rust.test {
+            RustTest::Nextest => {
+                let def = b.add(
+                    "rust.test",
+                    "tests with cargo-nextest, then doctests",
+                    vec![
+                        Step::new(
+                            "cargo-nextest",
+                            "cargo",
+                            &["nextest", "run", "--workspace", "--no-tests=pass"],
+                        )
+                        .lits(features),
+                        Step::new("cargo", "cargo", &["test", "--workspace", "--doc"])
+                            .lits(features),
+                    ],
+                    all_files(),
+                );
+                def.exclusive = Some("cargo".to_owned());
+            }
+            RustTest::Cargo => {
+                let def = b.add(
+                    "rust.test",
+                    "tests with cargo test",
+                    vec![Step::new("cargo", "cargo", &["test", "--workspace"]).lits(features)],
+                    all_files(),
+                );
+                def.exclusive = Some("cargo".to_owned());
+            }
+            RustTest::None => {}
+        }
+        if rust.docs {
+            let def = b.add(
+                "rust.docs",
+                "rustdoc with warnings denied",
+                vec![
+                    Step::new("cargo", "cargo", &["doc", "--workspace", "--no-deps"])
+                        .lits(features)
+                        .env("RUSTDOCFLAGS", "-D warnings"),
+                ],
+                all_files(),
+            );
+            def.exclusive = Some("cargo".to_owned());
+        }
+        if rust.deny {
+            b.add(
+                "rust.deny",
+                "cargo-deny bans, licenses and sources",
+                vec![Step::new(
+                    "cargo-deny",
+                    "cargo",
+                    &["deny", "check", "bans", "licenses", "sources"],
+                )],
+                manifest_inputs(&[]),
+            );
+        }
+        if rust.advisories {
+            let def = b.add(
+                "rust.advisories",
+                "cargo-deny security advisories",
+                vec![Step::new(
+                    "cargo-deny",
+                    "cargo",
+                    &["deny", "check", "advisories"],
+                )],
+                Inputs::Uncacheable,
+            );
+            def.baseline_default = true;
+        }
+        if rust.msrv {
+            let def = b.add(
+                "rust.msrv",
+                "build at the declared rust-version",
+                vec![Step::new(
+                    "cargo-hack",
+                    "cargo",
+                    &[
+                        "hack",
+                        "check",
+                        "--rust-version",
+                        "--workspace",
+                        "--all-targets",
+                    ],
+                )],
+                all_files(),
+            );
+            def.exclusive = Some("cargo".to_owned());
+        }
+        if rust.semver {
+            let def = b.add(
+                "rust.semver",
+                "cargo-semver-checks against the merge base",
+                vec![
+                    Step::new(
+                        "cargo-semver-checks",
+                        "cargo",
+                        &["semver-checks", "--workspace", "--baseline-rev"],
+                    )
+                    .arg(Arg::Base),
+                ],
+                all_files(),
+            );
+            def.needs_base = true;
+            def.exclusive = Some("cargo".to_owned());
+        }
+        if rust.powerset {
+            let def = b.add(
+                "rust.powerset",
+                "every feature combination builds",
+                vec![Step::new(
+                    "cargo-hack",
+                    "cargo",
+                    &["hack", "check", "--feature-powerset", "--workspace"],
+                )],
+                all_files(),
+            );
+            def.exclusive = Some("cargo".to_owned());
+        }
+        if let Some(percent) = rust.coverage {
+            let def = b.add(
+                "rust.coverage",
+                "line coverage threshold",
+                vec![
+                    Step::new("cargo-llvm-cov", "cargo", &["llvm-cov", "--workspace"])
+                        .lits(features)
+                        .lits(&["--fail-under-lines", &percent.to_string()]),
+                ],
+                all_files(),
+            );
+            def.exclusive = Some("cargo".to_owned());
+        }
+        if rust.unused_deps {
+            b.add(
+                "rust.unused-deps",
+                "unused dependencies",
+                vec![Step::new("cargo-shear", "cargo", &["shear"])],
+                all_files(),
+            );
+        }
+        defs.append(&mut b.defs);
+    }
+}
+
+fn js_inputs() -> Inputs {
+    Inputs::files(
+        &[
+            "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "jsonc", "css",
+        ],
+        &[
+            "package.json",
+            "bun.lock",
+            "bun.lockb",
+            "pnpm-lock.yaml",
+            "package-lock.json",
+        ],
+    )
+}
+
+fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
+    let Some(js) = &config.js else { return };
+    let (pm, install, exec): (&str, &[&str], &[&str]) = match js.package_manager {
+        PackageManager::Bun => (
+            "bun",
+            &["install", "--frozen-lockfile"],
+            &["x", "--no-install"],
+        ),
+        PackageManager::Pnpm => ("pnpm", &["install", "--frozen-lockfile"], &["exec"]),
+        PackageManager::Npm => ("npm", &["ci"], &["exec", "--no", "--"]),
+    };
+    for scope in scopes(&js.scope) {
+        let install_id = instance_id("js.install", &scope);
+        let mut b = Builder {
+            ecosystem: Ecosystem::Js,
+            scope,
+            defs: Vec::new(),
+        };
+        let def = b.add(
+            "js.install",
+            "frozen-lockfile install",
+            vec![Step::new(pm, pm, install)],
+            js_inputs(),
+        );
+        def.exclusive = Some(format!("js-install:{}", def.scope));
+        if js.check == JsCheck::Biome {
+            let def = b.add(
+                "js.biome",
+                "biome format and lint",
+                vec![Step::new("biome", "biome", &["ci", "."])],
+                js_inputs(),
+            );
+            def.fix = vec![Step::new("biome", "biome", &["check", "--write", "."])];
+        }
+        if js.typecheck == JsTypecheck::Tsc {
+            let def = b.add(
+                "js.typecheck",
+                "tsc --noEmit",
+                vec![Step::new(pm, pm, exec).lits(&["tsc", "--noEmit"])],
+                all_files(),
+            );
+            def.requires = vec![install_id.clone()];
+        }
+        if js.test == JsTest::Script {
+            let def = b.add(
+                "js.test",
+                "the package's test script",
+                vec![Step::new(pm, pm, &["run", "test"])],
+                all_files(),
+            );
+            def.requires = vec![install_id.clone()];
+        }
+        defs.append(&mut b.defs);
+    }
+}
+
+fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
+    let Some(py) = &config.python else { return };
+    let inputs = || {
+        Inputs::files(
+            &["py", "pyi"],
+            &["pyproject.toml", "uv.lock", ".python-version", "ruff.toml"],
+        )
+    };
+    for scope in scopes(&py.scope) {
+        let sync_id = instance_id("python.sync", &scope);
+        let mut b = Builder {
+            ecosystem: Ecosystem::Python,
+            scope,
+            defs: Vec::new(),
+        };
+        b.add(
+            "python.sync",
+            "uv sync --locked",
+            vec![Step::new("uv", "uv", &["sync", "--locked"])],
+            inputs(),
+        );
+        if py.check == PythonCheck::Ruff {
+            let def = b.add(
+                "python.format",
+                "ruff format",
+                vec![Step::new("ruff", "ruff", &["format", "--check"])],
+                inputs(),
+            );
+            def.fix = vec![Step::new("ruff", "ruff", &["format"])];
+            let def = b.add(
+                "python.lint",
+                "ruff check",
+                vec![Step::new(
+                    "ruff",
+                    "ruff",
+                    &["check", "--output-format", "concise"],
+                )],
+                inputs(),
+            );
+            def.output = OutputFormat::Located;
+            def.fix = vec![Step::new("ruff", "ruff", &["check", "--fix"])];
+        }
+        let typecheck: Option<&[&str]> = match py.typecheck {
+            PythonTypecheck::None => None,
+            PythonTypecheck::Mypy => Some(&["run", "mypy", "."]),
+            PythonTypecheck::Pyright => Some(&["run", "pyright"]),
+            PythonTypecheck::Ty => Some(&["run", "ty", "check"]),
+        };
+        if let Some(args) = typecheck {
+            let def = b.add(
+                "python.typecheck",
+                "type check",
+                vec![Step::new("uv", "uv", args)],
+                all_files(),
+            );
+            def.requires = vec![sync_id.clone()];
+        }
+        if py.test == PythonTest::Pytest {
+            let def = b.add(
+                "python.test",
+                "pytest",
+                vec![Step::new("uv", "uv", &["run", "pytest"])],
+                all_files(),
+            );
+            def.requires = vec![sync_id.clone()];
+        }
+        defs.append(&mut b.defs);
+    }
+}
+
+fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
+    let Some(go) = &config.go else { return };
+    let inputs = || {
+        Inputs::files(
+            &["go"],
+            &["go.mod", "go.sum", ".golangci.yml", ".golangci.yaml"],
+        )
+    };
+    for scope in scopes(&go.scope) {
+        let mut b = Builder {
+            ecosystem: Ecosystem::Go,
+            scope,
+            defs: Vec::new(),
+        };
+        if go.fmt {
+            let def = b.add(
+                "go.fmt",
+                "gofmt",
+                vec![Step::new("go", "gofmt", &["-l", "."])],
+                inputs(),
+            );
+            def.output = OutputFormat::PathList;
+            def.pass_when = PassWhen::ExitZeroAndNoFindings;
+            def.fix = vec![Step::new("go", "gofmt", &["-w", "."])];
+        }
+        if go.lint == GoLint::GolangciLint {
+            let def = b.add(
+                "go.lint",
+                "golangci-lint",
+                vec![Step::new("golangci-lint", "golangci-lint", &["run"])],
+                all_files(),
+            );
+            def.output = OutputFormat::Located;
+            def.fix = vec![Step::new(
+                "golangci-lint",
+                "golangci-lint",
+                &["run", "--fix"],
+            )];
+        }
+        if go.test {
+            b.add(
+                "go.test",
+                "go test",
+                vec![Step::new("go", "go", &["test", "./..."])],
+                all_files(),
+            );
+        }
+        if go.vuln {
+            let def = b.add(
+                "go.vuln",
+                "govulncheck",
+                vec![Step::new("govulncheck", "govulncheck", &["./..."])],
+                Inputs::Uncacheable,
+            );
+            def.baseline_default = true;
+        }
+        defs.append(&mut b.defs);
+    }
+}
+
+fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
+    let default = RepoConfig::default();
+    let repo = config.repo.as_ref().unwrap_or(&default);
+    let mut b = Builder {
+        ecosystem: Ecosystem::Repo,
+        scope: Utf8PathBuf::from("."),
+        defs: Vec::new(),
+    };
+    if repo.commits == Commits::Conventional {
+        let def = b.add(
+            "repo.commits",
+            "conventional commits on the pull request",
+            vec![Step::new("convco", "convco", &["check"]).arg(Arg::Range)],
+            Inputs::CommitRange,
+        );
+        def.needs_base = true;
+    }
+    let mut actions = repo.actions.clone();
+    actions.sort();
+    actions.dedup();
+    for tool in actions {
+        match tool {
+            ActionsTool::Actionlint => {
+                let def = b.add(
+                    "repo.actionlint",
+                    "actionlint on workflows",
+                    vec![Step::new("actionlint", "actionlint", &["-no-color"])],
+                    Inputs::under(&[".github/workflows"], &["yml", "yaml"]),
+                );
+                def.output = OutputFormat::Located;
+            }
+            ActionsTool::Zizmor => {
+                let def = b.add(
+                    "repo.zizmor",
+                    "zizmor workflow security audit",
+                    vec![Step::new(
+                        "zizmor",
+                        "zizmor",
+                        &["--format", "sarif", "--offline", "."],
+                    )],
+                    Inputs::Files {
+                        dirs: vec![".github".to_owned()],
+                        extensions: vec!["yml".to_owned(), "yaml".to_owned()],
+                        names: vec!["action.yml".to_owned(), "action.yaml".to_owned()],
+                    },
+                );
+                def.output = OutputFormat::Sarif;
+            }
+        }
+    }
+    let mut shell = repo.shell.clone();
+    shell.sort();
+    shell.dedup();
+    for tool in shell {
+        match tool {
+            ShellTool::Shellcheck => {
+                let def = b.add(
+                    "repo.shellcheck",
+                    "shellcheck on shell scripts",
+                    vec![Step::new("shellcheck", "shellcheck", &["--format=gcc"]).arg(Arg::Files)],
+                    Inputs::files(&["sh", "bash"], &[]),
+                );
+                def.output = OutputFormat::Located;
+            }
+            ShellTool::Shfmt => {
+                let def = b.add(
+                    "repo.shfmt",
+                    "shfmt formatting",
+                    vec![Step::new("shfmt", "shfmt", &["-l"]).arg(Arg::Files)],
+                    Inputs::files(&["sh", "bash"], &[]),
+                );
+                def.output = OutputFormat::PathList;
+                def.pass_when = PassWhen::ExitZeroAndNoFindings;
+                def.fix = vec![Step::new("shfmt", "shfmt", &["-w"]).arg(Arg::Files)];
+            }
+        }
+    }
+    if repo.toml == TomlTool::Taplo {
+        let def = b.add(
+            "repo.taplo",
+            "taplo TOML formatting",
+            vec![Step::new("taplo", "taplo", &["fmt", "--check"]).arg(Arg::Files)],
+            Inputs::files(&["toml"], &[]),
+        );
+        def.fix = vec![Step::new("taplo", "taplo", &["fmt"]).arg(Arg::Files)];
+    }
+    if repo.typos {
+        let def = b.add(
+            "repo.typos",
+            "typos spell check",
+            vec![Step::new("typos", "typos", &["--format", "brief"])],
+            all_files(),
+        );
+        def.output = OutputFormat::Located;
+        def.fix = vec![Step::new("typos", "typos", &["--write-changes"])];
+    }
+    if repo.deps == DepsTool::Dependable {
+        let def = b.add(
+            "repo.dependable",
+            "dependable vulnerability scan",
+            vec![Step::new(
+                "dependable",
+                "dependable",
+                &["check", "--format", "json"],
+            )],
+            Inputs::Uncacheable,
+        );
+        def.baseline_default = true;
+    }
+    for fresh in &repo.freshness {
+        let mut command = fresh.command.iter();
+        let Some(program) = command.next() else {
+            continue;
+        };
+        let def = b.add(
+            &format!("repo.freshness.{}", fresh.name),
+            "generated files are up to date",
+            vec![
+                Step {
+                    tool: None,
+                    program: program.clone(),
+                    args: command.map(|a| Arg::Lit(a.clone())).collect(),
+                    env: BTreeMap::new(),
+                },
+                Step::new("git", "git", &["diff", "--exit-code", "--stat"]),
+            ],
+            all_files(),
+        );
+        def.exclusive = Some(WORKTREE_WRITER.to_owned());
+    }
+    defs.append(&mut b.defs);
+}
+
+/// Every check the configuration enables, sorted by instance id.
+#[must_use]
+pub fn build(config: &Config) -> Vec<CheckDef> {
+    let mut defs = Vec::new();
+    build_rust(config, &mut defs);
+    build_js(config, &mut defs);
+    build_python(config, &mut defs);
+    build_go(config, &mut defs);
+    build_repo(config, &mut defs);
+    defs.sort_by_key(CheckDef::instance_id);
+    defs
+}
+
+/// Every variant of every check this build can run: each option of each
+/// enumerated choice, at the root scope. For inventories such as
+/// `vibe-check tools`.
+#[must_use]
+pub fn every_variant() -> Vec<CheckDef> {
+    use crate::config::{GoConfig, JsConfig, PythonConfig, PythonManager, RustConfig};
+    let rust = |test| RustConfig {
+        fmt: true,
+        clippy: true,
+        test,
+        features: Features::All,
+        docs: true,
+        deny: true,
+        advisories: true,
+        msrv: true,
+        semver: true,
+        powerset: true,
+        coverage: Some(80),
+        unused_deps: true,
+        scope: Vec::new(),
+    };
+    let js = |package_manager| JsConfig {
+        package_manager,
+        check: JsCheck::Biome,
+        typecheck: JsTypecheck::Tsc,
+        test: JsTest::Script,
+        scope: Vec::new(),
+    };
+    let python = |typecheck| PythonConfig {
+        manager: PythonManager::Uv,
+        check: PythonCheck::Ruff,
+        typecheck,
+        test: PythonTest::Pytest,
+        scope: Vec::new(),
+    };
+    let repo = RepoConfig {
+        shell: vec![ShellTool::Shellcheck, ShellTool::Shfmt],
+        ..RepoConfig::default()
+    };
+    let mut configs = vec![Config {
+        version: crate::config::VERSION,
+        rust: Some(rust(RustTest::Nextest)),
+        js: Some(js(PackageManager::Bun)),
+        python: Some(python(PythonTypecheck::Mypy)),
+        go: Some(GoConfig {
+            fmt: true,
+            lint: GoLint::GolangciLint,
+            test: true,
+            vuln: true,
+            scope: Vec::new(),
+        }),
+        repo: Some(repo),
+        ..Config::default()
+    }];
+    configs.push(Config {
+        version: crate::config::VERSION,
+        rust: Some(rust(RustTest::Cargo)),
+        js: Some(js(PackageManager::Pnpm)),
+        python: Some(python(PythonTypecheck::Pyright)),
+        ..Config::default()
+    });
+    configs.push(Config {
+        version: crate::config::VERSION,
+        js: Some(js(PackageManager::Npm)),
+        python: Some(python(PythonTypecheck::Ty)),
+        ..Config::default()
+    });
+    let mut out: Vec<CheckDef> = Vec::new();
+    for config in &configs {
+        for def in build(config) {
+            if !out.contains(&def) {
+                out.push(def);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.check.cmp(&b.check));
+    out
+}
+
+/// Every check id this build knows, whatever the configuration. Used to
+/// reject a waiver, baseline override or selector that names nothing.
+#[must_use]
+pub fn known_check_ids() -> Vec<&'static str> {
+    vec![
+        "go.fmt",
+        "go.lint",
+        "go.test",
+        "go.vuln",
+        "js.biome",
+        "js.install",
+        "js.test",
+        "js.typecheck",
+        "python.format",
+        "python.lint",
+        "python.sync",
+        "python.test",
+        "python.typecheck",
+        "repo.actionlint",
+        "repo.commits",
+        "repo.dependable",
+        "repo.shellcheck",
+        "repo.shfmt",
+        "repo.taplo",
+        "repo.typos",
+        "repo.zizmor",
+        "rust.advisories",
+        "rust.clippy",
+        "rust.coverage",
+        "rust.deny",
+        "rust.docs",
+        "rust.fmt",
+        "rust.msrv",
+        "rust.powerset",
+        "rust.semver",
+        "rust.test",
+        "rust.unused-deps",
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{GoConfig, JsConfig, PythonConfig, RustConfig};
+
+    fn everything() -> Config {
+        Config::parse(
+            r#"
+version = 1
+[rust]
+msrv = true
+semver = true
+powerset = true
+coverage = 80
+unused-deps = true
+[js]
+[python]
+typecheck = "mypy"
+[go]
+[repo]
+shell = ["shellcheck", "shfmt"]
+[[repo.freshness]]
+name = "schema"
+command = ["cargo", "run", "--", "schema"]
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_catalogue_id_is_known_and_every_known_id_is_reachable() {
+        let mut built: Vec<String> = build(&everything())
+            .into_iter()
+            .map(|d| d.check)
+            .filter(|c| !c.starts_with("repo.freshness."))
+            .collect();
+        built.sort();
+        built.dedup();
+        let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
+        known.sort();
+        assert_eq!(built, known);
+    }
+
+    #[test]
+    fn every_variant_covers_every_known_check() {
+        let mut ids: Vec<String> = every_variant().into_iter().map(|d| d.check).collect();
+        ids.dedup();
+        let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
+        known.sort();
+        assert_eq!(ids, known);
+        // Each package manager and type checker contributes its own variant.
+        let typechecks = every_variant()
+            .into_iter()
+            .filter(|d| d.check == "python.typecheck")
+            .count();
+        assert_eq!(typechecks, 3);
+    }
+
+    #[test]
+    fn instance_ids_are_unique_and_sorted() {
+        let mut config = everything();
+        if let Some(rust) = config.rust.as_mut() {
+            rust.scope = vec![Scope { path: "b".into() }, Scope { path: "a".into() }];
+        }
+        let ids: Vec<String> = build(&config).iter().map(CheckDef::instance_id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(ids, sorted);
+        assert!(ids.contains(&"rust.clippy@a".to_owned()));
+    }
+
+    #[test]
+    fn features_reach_the_command_line() {
+        let mut config = Config::parse("version = 1\n[rust]\n").unwrap();
+        let all = build(&config);
+        config.rust = Some(RustConfig {
+            features: Features::Default,
+            ..config.rust.clone().unwrap()
+        });
+        let default = build(&config);
+        let clippy = |defs: &[CheckDef]| {
+            defs.iter()
+                .find(|d| d.check == "rust.clippy")
+                .unwrap()
+                .steps[0]
+                .display()
+        };
+        assert!(clippy(&all).contains("--all-features"));
+        assert!(!clippy(&default).contains("--all-features"));
+    }
+
+    #[test]
+    fn repo_defaults_apply_without_a_section() {
+        let defs = build(&Config::parse("version = 1\n").unwrap());
+        let ids: Vec<&str> = defs.iter().map(|d| d.check.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "repo.actionlint",
+                "repo.commits",
+                "repo.dependable",
+                "repo.shellcheck",
+                "repo.taplo",
+                "repo.typos",
+                "repo.zizmor"
+            ]
+        );
+    }
+
+    #[test]
+    fn commits_check_the_range_from_base_to_head() {
+        let defs = build(&Config::parse("version = 1\n").unwrap());
+        let commits = defs.iter().find(|d| d.check == "repo.commits").unwrap();
+        assert!(commits.needs_base);
+        assert_eq!(commits.steps[0].display(), "convco check {base}..{head}");
+    }
+
+    #[test]
+    fn dependents_require_their_install_in_the_same_scope() {
+        let config = Config {
+            version: 1,
+            js: Some(JsConfig {
+                package_manager: PackageManager::Pnpm,
+                check: JsCheck::None,
+                typecheck: JsTypecheck::None,
+                test: JsTest::Script,
+                scope: vec![Scope { path: "web".into() }],
+            }),
+            python: Some(PythonConfig {
+                manager: crate::config::PythonManager::Uv,
+                check: PythonCheck::None,
+                typecheck: PythonTypecheck::None,
+                test: PythonTest::None,
+                scope: Vec::new(),
+            }),
+            go: Some(GoConfig {
+                fmt: false,
+                lint: GoLint::None,
+                test: false,
+                vuln: false,
+                scope: Vec::new(),
+            }),
+            ..Config::default()
+        };
+        let defs = build(&config);
+        let test = defs.iter().find(|d| d.check == "js.test").unwrap();
+        assert_eq!(test.requires, ["js.install@web"]);
+        assert_eq!(test.instance_id(), "js.test@web");
+    }
+
+    #[test]
+    fn inputs_match_within_their_scope_only() {
+        let inputs = Inputs::files(&["rs"], &["Cargo.lock", ".cargo/config.toml"]);
+        assert!(inputs.matches(Utf8Path::new("."), Utf8Path::new("src/lib.rs")));
+        assert!(inputs.matches(Utf8Path::new("."), Utf8Path::new(".cargo/config.toml")));
+        assert!(inputs.matches(Utf8Path::new("a"), Utf8Path::new("a/Cargo.lock")));
+        assert!(!inputs.matches(Utf8Path::new("a"), Utf8Path::new("b/src/lib.rs")));
+        assert!(!inputs.matches(Utf8Path::new("."), Utf8Path::new("README.md")));
+        let workflows = Inputs::under(&[".github/workflows"], &["yml"]);
+        assert!(workflows.matches(
+            Utf8Path::new("."),
+            Utf8Path::new(".github/workflows/ci.yml")
+        ));
+        assert!(!workflows.matches(Utf8Path::new("."), Utf8Path::new("ci.yml")));
+        assert!(!Inputs::Uncacheable.matches(Utf8Path::new("."), Utf8Path::new("x")));
+    }
+}

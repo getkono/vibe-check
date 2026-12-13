@@ -2,21 +2,14 @@
 # root package. Every crate lives under `crates/*` and inherits common metadata
 # from `[workspace.package]` and pinned versions from `[workspace.dependencies]`.
 #
-# The dependency DAG is the load-bearing part of this workspace, not a style
-# choice. Arrows point one way only:
+# The dependency DAG points one way:
 #
-#     vibe-check-model                      frozen vocabulary, no behaviour
-#       ├─ vibe-check-host                  side-effect ports (the only async)
-#       └─ …                                (diff, evidence, policy, capability,
-#                                             risk, engine — added per milestone)
-#     ......................................... link-time only .................
-#       vibe-check-cli                      bins + `assembly.rs` registration
-#
-# `vibe-check-engine` must never gain a dependency on a concrete parser,
-# analyzer, capability, probe, forge, or renderer. The crate does not exist yet,
-# so nothing enforces that today: #56 creates it and asserts the prohibition
-# with a test against `cargo metadata`, in the manner of the guard tests in
-# `crates/vibe-check-model/tests/`.
+#     vibe-check-core      pure: config, catalogue, plan, results, waivers,
+#                          baseline, report. No I/O, no async, no processes.
+#       └─ vibe-check-runner   exec, git, tool provisioning, scheduler, result
+#                              cache, output parsers
+#            └─ vibe-check-cli     the `vibe-check` and `cargo-vibe-check` binaries
+#     vibe-check-testkit   fixture repositories and a fake exec; dev-only
 [workspace]
 resolver = "3"
 members  = ["crates/*"]
@@ -28,7 +21,7 @@ edition      = "2024"
 # MEASURED, not asserted. Two separate floors were found, and cargo takes the
 # higher of them:
 #
-#   * Our own source floor is 1.91. `crates/vibe-check-cli/src/panic.rs:173`
+#   * Our own source floor is 1.91. `crates/vibe-check-cli/src/panic.rs`
 #     calls `PanicHookInfo::payload_as_str()`, stabilized in 1.91; at 1.90 with
 #     `--ignore-rust-version` the workspace stops at `error[E0658]: use of
 #     unstable library feature 'panic_payload_as_str'`, and that one line is
@@ -85,7 +78,7 @@ categories   = ["development-tools", "command-line-utilities"]
 # decision does not) — already has a cheaper answer: `mise use
 # ubi:getkono/vibe-check`, or `cargo install --git`.
 #
-# If the workspace is ever published, these four gain `version =` *alongside*
+# If the workspace is ever published, these gain `version =` *alongside*
 # `path =`, not in place of it. Cargo does not forbid path dependencies; it
 # forbids path dependencies carrying no version requirement, and it refuses
 # while *packaging*, before it contacts any registry — `all dependencies must
@@ -95,9 +88,8 @@ categories   = ["development-tools", "command-line-utilities"]
 #
 # Revisit at M3 under #112, once the Action's need for a registry is
 # demonstrated rather than argued from prediction.
-vibe-check-model   = { path = "crates/vibe-check-model" }
-vibe-check-host    = { path = "crates/vibe-check-host" }
-vibe-check-diff    = { path = "crates/vibe-check-diff" }
+vibe-check-core    = { path = "crates/vibe-check-core" }
+vibe-check-runner  = { path = "crates/vibe-check-runner" }
 vibe-check-testkit = { path = "crates/vibe-check-testkit" }
 
 # --- reused from getkono/karet ----------------------------------------------
@@ -115,37 +107,16 @@ vibe-check-testkit = { path = "crates/vibe-check-testkit" }
 # process that runs untrusted pull-request code. NEVER enable the `view` feature
 # on any karet crate either — it pulls ratatui, a terminal UI, into a headless
 # process. Both bans are asserted, not just stated here:
-# `crates/vibe-check-model/tests/no_key_parser_or_tui_in_the_tree.rs`.
+# `crates/vibe-check-runner/tests/no_key_parser_or_tui_in_the_tree.rs`.
 karet-vcs = { version = "0.8.0", default-features = false }
-# NOT declared: karet-core, karet-diff, karet-filetype.
-#
-# This previously carried a second reason — that `karet-vcs` 0.2.2 pinned
-# `karet-core` 0.2.2, so naming a newer one would link both semver-incompatible
-# copies and make a `Span` from one not a `Span` from the other. Synchronized
-# releases retired that argument, and 0.8.0 no longer links karet-core at all,
-# but the other one stands on its own: we do not
-# need the crate. `vibe-check-model` defines its own `Location`, carrying a blob
-# hash and an enclosing item path so a location stays resolvable after a
-# force-push; karet's coordinates describe a live editor buffer and carry
-# neither. Declaring it would buy an unused dependency and a second vocabulary
-# for the same idea.
-#
-# `karet-diff` and `karet-filetype` are absent rather than pinned without a
-# consumer. They return with the ChangeSet work (#8), in the same commit as
-# their first use.
+# NOT declared: karet-core, karet-diff, karet-filetype. Nothing needs them.
 
 # --- foundational -----------------------------------------------------------
 serde      = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror  = "2.0.19"
-# Interned, cheap-to-clone strings. Every domain identifier (CapabilityId,
-# RiskFlagId, ParserId, …) is a newtype over this rather than a closed enum, so
-# that an unknown id from an old bundle or a newer policy stays *representable*.
-# You cannot fail closed on a flag you cannot parse.
-smol_str = { version = "0.3.6", features = ["serde"] }
-# Calendar dates and timestamps. Used for display and for skip `expires`; note
-# that time-dependent *decisions* read the head commit's committer date, never
-# the wall clock (see the determinism rules).
+# Calendar dates and timestamps, for waiver `until`; time-dependent decisions
+# read the head commit's committer date, never the wall clock.
 jiff = { version = "1.1.1", features = ["serde"] }
 # UTF-8-only paths. Non-UTF-8 paths are rejected explicitly rather than being
 # lossily converted, because a lossy path silently changes crate attribution.
@@ -161,55 +132,38 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 eyre               = "0.6.12"
 color-eyre         = "0.6.5"
 
+# --- configuration ----------------------------------------------------------
+# `vibe-check.toml` is parsed with `toml` and described with `schemars`, which
+# generates the JSON Schema `vibe-check schema` prints from the same types that
+# reject unknown keys, so the schema cannot drift from what is accepted.
+toml     = "1.2.3"
+schemars = "1.2.3"
+
 # --- digests ----------------------------------------------------------------
-# NOT declared: schemars. The rewrite's config types derive their JSON Schema
-# through it, and it returns in that commit. Declared ahead of its first use it
-# was only an `unused workspace dependency` warning from cargo.
+# Finding fingerprints and result-cache keys.
 blake3 = "1.8.6"
 
 # --- application-only -------------------------------------------------------
 clap = { version = "4.6.6", features = ["derive", "env"] }
 
-# --- dev --------------------------------------------------------------------
-# The structural guard tests parse the workspace's own sources rather than
-# scanning them for substrings. A guard that matches text is bypassed by
-# rewording — `impl TryFrom<CheckRun> for Evidence` slips past a scan for
-# `From`, and a consuming builder `fn with_tier(mut self) -> Self` slips past a
-# scan for `&mut self` — so the guards read the same syntax tree the compiler
-# does. Dev-only, and only in `vibe-check-model`, where those guards live.
-#
-# `default-features = false` drops `proc-macro`: these are ordinary test
-# binaries, not macros, and they have no business linking the proc-macro bridge.
-# `full` and `visit` are what make `parse_file` and the `Visit` walk available.
-#
-# Held on 2.x deliberately. syn 3 reshapes `Receiver` and `ItemImpl::trait_`,
-# which the guards in `crates/vibe-check-model/tests/common/mod.rs` read, and
-# the runner rewrite deletes those guards along with this pin and
-# `proc-macro2`'s. Porting code that is about to be removed buys nothing.
-syn = { version = "2.0.119", default-features = false, features = [
-  "parsing",
-  "full",
-  "visit",
-  "clone-impls",
-] }
-# Token trees, for the one thing a syntax tree cannot give: the body of a
-# `macro_rules!` definition, which `syn` hands back as opaque tokens. The guards
-# substitute the metavariables and re-parse, because an `impl` written inside a
-# macro is an `impl` in every expansion of it.
-proc-macro2 = { version = "1.0.107", default-features = false }
-proptest = "1.11.0"
+# --- temporary files --------------------------------------------------------
+# The merge-base worktree for baselines, atomic cache writes, and fixtures.
 tempfile = "3.27.0"
-# NOT declared: insta. Nothing snapshot-tests today; it returns in the same
-# commit as its first snapshot, as schemars, karet-diff and karet-filetype do.
+
+# --- process groups (unix) --------------------------------------------------
+# Killing a timed-out check's whole process group, not just its direct child:
+# a grandchild (a test binary under cargo or go) otherwise keeps the output
+# pipes open past the timeout. Already in the graph through tempfile; the
+# safe `kill_process_group` wrapper keeps `unsafe` out of this workspace.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 
 # Workspace-wide lint policy. Libraries inherit this via `[lints] workspace = true`.
 [workspace.lints.rust]
 missing_docs = "warn"
 
 [workspace.lints.clippy]
-# Surface errors through typed errors instead of aborting. The adjudicator in
-# particular must never panic: a panic is a non-verdict, and a non-verdict is
-# indistinguishable from a pass to anything reading the exit code.
+# Surface errors through typed errors instead of aborting: a panic is a
+# non-result, and a non-result must never be mistaken for a pass.
 unwrap_used = "warn"
 expect_used = "warn"
 panic       = "warn"

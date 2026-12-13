@@ -41,8 +41,8 @@
 //!   than being silenced by it — and git exports the latter into hook processes
 //!   whenever anyone runs `git -c <key>=<value> ...`. So "a developer's git
 //!   configuration cannot change a test result" is false today:
-//!   `init.defaultObjectFormat=sha256` injected this way fails 7 of 9
-//!   `vibe-check-diff` tests, in-process, where no `Command` neutralization can
+//!   `init.defaultObjectFormat=sha256` injected this way failed most of the
+//!   git-reading tests (measured against the former `vibe-check-diff`), in-process, where no `Command` neutralization can
 //!   reach.
 //!
 //! Closing either means building the child environment from empty with an

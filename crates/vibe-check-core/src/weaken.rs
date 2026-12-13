@@ -1,0 +1,190 @@
+//! Configuration changes that weaken checking, relative to the merge base.
+//!
+//! The configuration is read from the pull request's own head, so a pull
+//! request can turn its own checks off. That is allowed — it is how a
+//! repository changes its mind — but it is never silent: every check disabled,
+//! waiver added, baseline widened or ecosystem ignored is listed in the report.
+
+use std::collections::BTreeSet;
+
+use crate::catalogue::{self, CheckDef};
+use crate::config::Config;
+use crate::result::Weakening;
+
+fn weakening(kind: &str, detail: String) -> Weakening {
+    Weakening {
+        kind: kind.to_owned(),
+        detail,
+    }
+}
+
+/// Compare the merge base's configuration with the head's.
+#[must_use]
+pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
+    let mut out = Vec::new();
+
+    let ids = |config: &Config| -> BTreeSet<String> {
+        catalogue::build(config)
+            .iter()
+            .map(CheckDef::instance_id)
+            .collect()
+    };
+    for removed in ids(base).difference(&ids(head)) {
+        out.push(weakening(
+            "check-disabled",
+            format!("`{removed}` runs on the merge base and not here"),
+        ));
+    }
+
+    let base_defs = catalogue::build(base);
+    let head_defs = catalogue::build(head);
+    for def in &head_defs {
+        if let Some(old) = base_defs
+            .iter()
+            .find(|d| d.instance_id() == def.instance_id())
+            && old.steps != def.steps
+        {
+            out.push(weakening(
+                "check-changed",
+                format!(
+                    "`{}` runs differently: `{}` on the merge base, `{}` here",
+                    def.instance_id(),
+                    old.steps
+                        .iter()
+                        .map(catalogue::Step::display)
+                        .collect::<Vec<_>>()
+                        .join(" && "),
+                    def.steps
+                        .iter()
+                        .map(catalogue::Step::display)
+                        .collect::<Vec<_>>()
+                        .join(" && ")
+                ),
+            ));
+        }
+    }
+
+    for waiver in &head.waive {
+        match base.waive.iter().find(|w| w.check == waiver.check) {
+            None => out.push(weakening(
+                "waiver-added",
+                format!(
+                    "`{}` waived until {}: {}",
+                    waiver.check, waiver.until, waiver.reason
+                ),
+            )),
+            Some(old) if old.until < waiver.until => out.push(weakening(
+                "waiver-extended",
+                format!(
+                    "`{}` waiver extended from {} to {}",
+                    waiver.check, old.until, waiver.until
+                ),
+            )),
+            Some(_) => {}
+        }
+    }
+
+    let base_baseline = |key: &str| {
+        base.baseline.get(key).copied().unwrap_or_else(|| {
+            base_defs
+                .iter()
+                .chain(&head_defs)
+                .find(|d| d.check == key || d.instance_id() == key)
+                .is_some_and(|d| d.baseline_default)
+        })
+    };
+    for (key, on) in &head.baseline {
+        if *on && !base_baseline(key) {
+            out.push(weakening(
+                "baseline-enabled",
+                format!("`{key}` now tolerates findings already on the merge base"),
+            ));
+        }
+    }
+
+    for ecosystem in &head.ignore {
+        if !base.ignore.contains(ecosystem) {
+            out.push(weakening(
+                "ecosystem-ignored",
+                format!("`{ecosystem}` is now ignored"),
+            ));
+        }
+    }
+    for path in &head.ignore_paths {
+        if !base.ignore_paths.contains(path) {
+            out.push(weakening(
+                "path-ignored",
+                format!("`{path}` no longer marks an ecosystem"),
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(base: &str, head: &str) -> Vec<String> {
+        compare(&Config::parse(base).unwrap(), &Config::parse(head).unwrap())
+            .into_iter()
+            .map(|w| w.kind)
+            .collect()
+    }
+
+    #[test]
+    fn identical_configuration_weakens_nothing() {
+        let text = "version = 1\n[rust]\n";
+        assert!(kinds(text, text).is_empty());
+    }
+
+    #[test]
+    fn disabling_a_check_is_surfaced() {
+        assert_eq!(
+            kinds(
+                "version = 1\n[rust]\n",
+                "version = 1\n[rust]\nclippy = false\n"
+            ),
+            ["check-disabled"]
+        );
+    }
+
+    #[test]
+    fn adding_or_extending_a_waiver_is_surfaced() {
+        let base =
+            "version = 1\n[[waive]]\ncheck = \"repo.typos\"\nreason = \"r\"\nuntil = 2027-01-01\n";
+        let extended =
+            "version = 1\n[[waive]]\ncheck = \"repo.typos\"\nreason = \"r\"\nuntil = 2028-01-01\n";
+        assert_eq!(kinds("version = 1\n", base), ["waiver-added"]);
+        assert_eq!(kinds(base, extended), ["waiver-extended"]);
+        assert!(
+            kinds(extended, base).is_empty(),
+            "shortening is not weakening"
+        );
+    }
+
+    #[test]
+    fn widening_the_baseline_and_ignoring_are_surfaced() {
+        assert_eq!(
+            kinds(
+                "version = 1\n",
+                "version = 1\nignore = [\"go\"]\nignore-paths = [\"x\"]\n[baseline]\n\"repo.typos\" = true\n\"repo.dependable\" = true\n"
+            ),
+            ["baseline-enabled", "ecosystem-ignored", "path-ignored"]
+        );
+    }
+
+    #[test]
+    fn changing_how_a_check_runs_is_surfaced() {
+        assert_eq!(
+            kinds(
+                "version = 1\n[rust]\n",
+                "version = 1\n[rust]\nfeatures = \"default\"\ntest = \"none\"\ndocs = false\nclippy = true\n"
+            )
+            .iter()
+            .filter(|k| *k == "check-changed")
+            .count(),
+            1
+        );
+    }
+}
