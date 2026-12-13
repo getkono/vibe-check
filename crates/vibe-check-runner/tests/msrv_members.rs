@@ -91,9 +91,15 @@ impl Fixture {
     }
 
     fn run(&self) -> CheckResult {
+        self.run_against(None)
+    }
+
+    /// A run, comparing a failure against `base` where it is given.
+    fn run_against(&self, base: Option<String>) -> CheckResult {
         let prepared = prepare::prepare(&Request {
             root: self.repo.root().to_owned(),
             select: vec![self.check.to_owned()],
+            base,
             env: BTreeMap::new(),
             ..Request::default()
         })
@@ -238,4 +244,32 @@ fn a_fresh_resolution_that_fails_blocks() {
     );
     assert_eq!(f.hack_runs(), Vec::<String>::new());
     assert_eq!(committed_lockfile(&f), "# committed\nversion = 4\n");
+}
+
+#[test]
+fn a_fresh_baseline_resolves_in_a_copy_of_the_merge_base() {
+    let mut f = Fixture::with("\"fresh\"", "rust.msrv-fresh", &[("core", Some("1.80"))]);
+    f.repo.write("FAIL_RESOLVE", "");
+    let base = f.repo.commit("chore: fail on the base");
+    f.repo.write(
+        "vibe-check.toml",
+        "version = 1\n[rust]\nmsrv = \"fresh\"\n[baseline]\n\"rust.msrv-fresh\" = true\n",
+    );
+    f.repo.commit("chore: baseline the fresh check");
+    let result = f.run_against(Some(base));
+    assert!(
+        !result.summary.contains("baseline unavailable"),
+        "{result:#?}"
+    );
+    // Once in the head's copy, once in the base's: never in the shared
+    // merge-base checkout, whose committed lockfile later baselines read.
+    let dirs: Vec<String> = f
+        .log()
+        .into_iter()
+        .filter_map(|l| l.strip_prefix("resolved in ").map(str::to_owned))
+        .collect();
+    assert_eq!(dirs.len(), 2, "{:#?}", f.log());
+    for dir in dirs {
+        assert!(dir.contains("/tree with "), "{dir}");
+    }
 }

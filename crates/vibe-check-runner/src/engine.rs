@@ -40,7 +40,8 @@
 //!    the command itself failed. A check whose steps rewrite tracked files
 //!    on purpose (`rust.msrv-fresh`'s `cargo generate-lockfile`) runs them
 //!    in a throwaway copy of the tree instead, removed when it finishes; a
-//!    copy that cannot be made is an error.
+//!    copy that cannot be made is an error. Its baseline run gets its own
+//!    copy of the merge-base checkout, which later baseline runs share.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -921,14 +922,21 @@ impl Engine {
     /// [`CheckDef::isolated`] check: removed when the returned directory
     /// drops. Canonical, for the reason [`Self::base_tree`] is.
     async fn isolated_tree(&self) -> Result<(tempfile::TempDir, Utf8PathBuf), String> {
+        Self::copy_of(self.prepared.root.clone(), self.prepared.tracked.clone()).await
+    }
+
+    /// A throwaway copy of `files` under `root`, removed when the returned
+    /// directory drops; canonical, as [`Self::isolated_tree`] is.
+    async fn copy_of(
+        root: Utf8PathBuf,
+        files: Vec<Utf8PathBuf>,
+    ) -> Result<(tempfile::TempDir, Utf8PathBuf), String> {
         let dir = tempfile::tempdir().map_err(|e| format!("no temporary directory: {e}"))?;
         let at = Utf8Path::from_path(dir.path())
             .ok_or_else(|| "temporary directory is not UTF-8".to_owned())?
             .canonicalize_utf8()
             .map_err(|e| format!("cannot resolve the temporary directory: {e}"))?
             .join("tree");
-        let root = self.prepared.root.clone();
-        let files = self.prepared.tracked.clone();
         let target = at.clone();
         tokio::task::spawn_blocking(move || copy_tree(&root, &files, &target))
             .await
@@ -993,10 +1001,6 @@ impl Engine {
                 return;
             }
         };
-        if routed && let Err(e) = link_installed(&self.prepared.root, &tree, &def.scope) {
-            result.baseline_unavailable(&e);
-            return;
-        }
         // The head's input list names files the pull request added; passed to
         // the base run they are missing there, so the tool fails differently
         // and the two runs can never compare. Keep only files the merge base has.
@@ -1014,6 +1018,24 @@ impl Engine {
                 return;
             }
         };
+        // An isolated check rewrites tracked files, so its base run gets its
+        // own copy too: in the shared checkout it would change what every
+        // later baseline run reads there.
+        let (_copy, tree) = if def.isolated {
+            match Self::copy_of(tree, at_base.iter().cloned().collect()).await {
+                Ok((dir, at)) => (Some(dir), at),
+                Err(e) => {
+                    result.baseline_unavailable(&e);
+                    return;
+                }
+            }
+        } else {
+            (None, tree)
+        };
+        if routed && let Err(e) = link_installed(&self.prepared.root, &tree, &def.scope) {
+            result.baseline_unavailable(&e);
+            return;
+        }
         let files: Vec<Utf8PathBuf> = Self::operands(def, &self.input_files(def))
             .into_iter()
             .filter(|f| at_base.contains(f))
@@ -1576,6 +1598,41 @@ mod tests {
             failed_at: Some((step, Some(code))),
             incomplete,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_copy_keeps_links_as_links_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = Utf8Path::from_path(tmp.path()).unwrap();
+        let root = tmp.join("root");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        let host = tmp.join("host-secret");
+        std::fs::write(&host, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&host, root.join("link")).unwrap();
+        let files: Vec<Utf8PathBuf> = ["src/lib.rs", "link", "gone"]
+            .iter()
+            .map(Utf8PathBuf::from)
+            .collect();
+
+        let dest = tmp.join("copy");
+        copy_tree(&root, &files, &dest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("src/lib.rs")).unwrap(),
+            "pub fn f() {}\n"
+        );
+        let link = dest.join("link");
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(link.read_link_utf8().unwrap(), host);
+        assert!(!dest.join("gone").exists());
+
+        // A destination under a regular file cannot be written: an error
+        // naming the file, never a partial copy taken as the tree.
+        let blocked = tmp.join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let err = copy_tree(&root, &files, &blocked.join("copy")).unwrap_err();
+        assert!(err.contains("cannot copy src/lib.rs"), "{err}");
     }
 
     #[test]
