@@ -28,9 +28,8 @@
 # and `cargo-vibe-check`. An independent release cadence for crates nobody can
 # depend on independently buys nothing.
 #
-# Revisit alongside the crates.io decision (#6). If this workspace is ever
-# published, downstream consumers *can* depend on the crates independently, and
-# the tradeoff genuinely changes.
+# Nothing is published to crates.io (#112, decided): one binary is the product,
+# shipped through GitHub Releases. `publish = false` below is that decision.
 
 # ── Releases: one tag and one GitHub release per merge ───────────────────────
 #
@@ -72,36 +71,30 @@ publish            = false
 # answers a registry query with "no such crate", and reading versions from the
 # tags we actually cut does not depend on the registry at all.
 #
-# Everything downstream inherits that: with no release there is no
-# `release-dispatch` artifact, so `Release binaries` correctly builds nothing,
-# and the whole distribution chain is inert while every job reports green.
+# Everything downstream inherits that: with no release, `releases_created` is
+# false, the `binaries` job in release-plz.yml is skipped, and the whole
+# distribution chain is inert while every job reports green.
 #
 # `git_only` and `publish` may not both be true; `publish` is false above.
 git_only           = true
-# The single-package template, chosen rather than inherited — the inherited one
-# is per-package, for the reason above.
-# Two namespaces, deliberately disjoint.
-#
-# `binaries-v0.1.0` is a *source release*: release-plz cuts it at the commit it
-# released, and .github/workflows/release-binaries.yml attaches the five
-# platform archives and their SHA256SUMS to it.
-#
-# `v0.1.0` and `v0` are *action releases*: tags on a later master commit whose
-# tree carries dist/RELEASE and dist/SHA256SUMS naming that source release.
-# They have to be a different name, because the tree at a source-release tag
-# cannot contain the digests of binaries that do not exist until after it is
-# tagged. That circularity is the whole reason for the split; the long form is
-# in docs/releasing.md under "Why two tag namespaces".
-git_tag_name       = "binaries-v{{ version }}"
+# One tag namespace. `v0.2.0` is the source release, the binary release and the
+# action release at once: the composite action reads the version out of the
+# `Cargo.toml` in its own tree, so the tree at the tag needs to know nothing
+# about the binaries built after it. The old `binaries-v*` / `v*` split existed
+# only because the action used to carry committed digests (`dist/SHA256SUMS`),
+# and a tree cannot contain the digests of binaries built from it. The digests
+# now live in the release itself, which is immutable once published, next to a
+# build-provenance attestation for every archive.
+git_tag_name       = "v{{ version }}"
 # The GitHub release TITLE, pinned to the product name rather than left to
-# release-plz's default `{{ package }}-v{{ version }}`. The default templates on
-# the *package* name, so #98's rename would have moved one published string —
-# the existing release is tagged `binaries-v0.1.0` and titled
-# `vibe-check-v0.1.0` — while no tag, asset or digest moved. Nothing downstream
-# reads the title (`workflow_run` passes tag, version and sha;
-# `dist/install.sh` keys on the tag and the asset name), so pinning it costs
-# nothing and keeps the rename from moving any published string at all.
+# release-plz's default `{{ package }}-v{{ version }}`, which templates on the
+# crate name (`vibe-check-cli`). Nothing reads the title.
 git_release_name   = "vibe-check-v{{ version }}"
+# A DRAFT, never published by release-plz. With immutable releases a published
+# release accepts no further assets, so the archives, SHA256SUMS and
+# attestations are attached while it is still a draft, and the `publish` job in
+# .github/workflows/release-binaries.yml publishes it last.
+git_release_draft  = true
 git_tag_enable     = false
 git_release_enable = false
 
