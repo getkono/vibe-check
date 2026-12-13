@@ -84,13 +84,14 @@ use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
     Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, Step, WORKTREE_WRITER, instance_id,
 };
+use vibe_check_core::config::EnvConfig;
 use vibe_check_core::ecosystem::Ecosystem;
 use vibe_check_core::plan::PlannedCheck;
 use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
 
 use crate::cargo_workspace;
 use crate::clock::Stopwatch;
-use crate::exec::{Exec, ExecError, ProcessOutput, keyed_env};
+use crate::exec::{Exec, ExecError, ProcessOutput, keyed_env, passed_env};
 use crate::git;
 use crate::guard::caught;
 use crate::parse;
@@ -265,6 +266,10 @@ struct Engine {
     /// The inherited environment every check's tools see, as it enters the
     /// cache key: read once, so every check in a run keys on the same values.
     key_env: Vec<(String, String)>,
+    /// The host variables `[env]` passes through, set on every check step's
+    /// plan: read once with [`Self::key_env`], so a check sees the values it
+    /// is keyed on.
+    passed: BTreeMap<String, String>,
     /// Results to store in the cache once the run is over, each under its
     /// key: held back so a run that changed a tracked file stores none.
     pending: Mutex<Vec<(String, CheckResult)>>,
@@ -680,6 +685,13 @@ impl Engine {
                 Err(e) => return StepsOutcome::error(e, String::new()),
             };
             plan.env.extend(step.env.clone());
+            // Under everything the plan and step set: validation refused any
+            // name either could set, so this only adds.
+            for (name, value) in &self.passed {
+                plan.env
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
             plan.timeout = self.options.timeout;
             let output = match self.exec.run(&plan).await {
                 Ok(output) => output,
@@ -1286,7 +1298,16 @@ pub async fn run(
     if let Some(guard) = &mut guard {
         guard.observe("provisioning the Rust toolchains").await;
     }
+    let pass = prepared
+        .config
+        .env
+        .as_ref()
+        .map(EnvConfig::names)
+        .unwrap_or_default();
+    let host: Vec<(String, String)> = std::env::vars().collect();
     let engine = Arc::new(Engine {
+        key_env: keyed_env(host.iter().cloned(), &pass),
+        passed: passed_env(host, &pass),
         prepared,
         provisioner,
         exec,
@@ -1298,7 +1319,6 @@ pub async fn run(
         hashes: Mutex::new(BTreeMap::new()),
         base_tree: OnceCell::new(),
         base_dir: Mutex::new(None),
-        key_env: keyed_env(std::env::vars()),
         pending: Mutex::new(Vec::new()),
     });
 

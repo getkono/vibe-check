@@ -64,6 +64,158 @@ pub struct Config {
     /// Time-limited waivers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waive: Vec<Waiver>,
+    /// Host environment variables passed through to checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<EnvConfig>,
+}
+
+/// `[env]`: host variables a check may see, beyond the fixed allowlist.
+///
+/// A check runs with an allowlist of the caller's environment, so a build
+/// that needs `PKG_CONFIG_PATH` or `FFMPEG_DIR` from the job names it here.
+/// Only names are configured, never values: the value comes from the host
+/// running vibe-check, and is part of the result-cache key (hashed). The file
+/// is read from the pull request's own head, and a check runs that pull
+/// request's code, so the list is narrowed twice:
+///
+/// - A name vibe-check sets or relies on itself ([`env_reserved`]) is refused
+///   outright: passing it could not add anything and could override the
+///   isolation every check depends on (`MISE_*`, `GIT_CONFIG_*`, `PATH`), or
+///   hand the check a channel into the CI job (`GITHUB_OUTPUT`).
+/// - A name that looks like it holds a credential ([`env_looks_secret`]) is
+///   refused in `pass`, and accepted only in `pass-secrets`, which says so on
+///   purpose. Adding either is reported as weakening against the merge base.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EnvConfig {
+    /// Variable names passed through from the host when set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass: Vec<String>,
+    /// Variable names that look like credentials, passed through anyway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_secrets: Vec<String>,
+}
+
+impl EnvConfig {
+    /// Every name passed through, from both lists, sorted and deduplicated.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        let set: std::collections::BTreeSet<&String> =
+            self.pass.iter().chain(&self.pass_secrets).collect();
+        set.into_iter().cloned().collect()
+    }
+}
+
+/// Variables vibe-check sets for a check or reads itself, which `[env]` may
+/// not name: the inherited allowlist (`PATH`, `HOME`, `CI`, build flags and
+/// cache locations), and the values every check is given (locale, colour).
+/// The runner's tests hold this in step with what it actually inherits and
+/// sets.
+pub const ENV_RESERVED: &[&str] = &[
+    "APPDATA",
+    "BUN_INSTALL",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "CARGO_TERM_COLOR",
+    "CI",
+    "COMSPEC",
+    "GOCACHE",
+    "GOFLAGS",
+    "GOMODCACHE",
+    "GOPATH",
+    "GOPRIVATE",
+    "GOPROXY",
+    "GOTOOLCHAIN",
+    "HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "LC_ALL",
+    "LOCALAPPDATA",
+    "LOGNAME",
+    "NO_COLOR",
+    "NO_PROXY",
+    "NPM_CONFIG_CACHE",
+    "PATH",
+    "PATHEXT",
+    "PNPM_HOME",
+    "RUSTFLAGS",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USER",
+    "USERPROFILE",
+    "UV_CACHE_DIR",
+    "UV_PYTHON",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+];
+
+/// Prefixes `[env]` may not name: mise's configuration and the isolation
+/// vibe-check gives it, git's injected configuration, the CI job's own
+/// channels and credentials (`GITHUB_OUTPUT`, `ACTIONS_RUNTIME_TOKEN`), and
+/// vibe-check's own.
+pub const ENV_RESERVED_PREFIXES: &[&str] = &[
+    "ACTIONS_",
+    "GITHUB_",
+    "GIT_CONFIG",
+    "MISE_",
+    "RUNNER_",
+    "VIBE_CHECK_",
+];
+
+/// Name fragments that mark a variable as a likely credential, matched
+/// anywhere in the name without regard to case.
+pub const ENV_SECRET_MARKERS: &[&str] = &[
+    "AUTH",
+    "COOKIE",
+    "CREDENTIAL",
+    "DATABASE_URL",
+    "KEY",
+    "PASSWD",
+    "PASSWORD",
+    "PRIVATE",
+    "SECRET",
+    "SESSION",
+    "TOKEN",
+    "WEBHOOK",
+];
+
+/// Short words that mark a variable as a likely credential only as a whole
+/// `_`-separated segment after the first (`GH_PAT`, `DB_PASS`, `SENTRY_DSN`),
+/// so `PATH`, `COMPASS` and the shell's own `PWD` are not caught. Matched
+/// without regard to case.
+pub const ENV_SECRET_SEGMENTS: &[&str] = &["CREDS", "DSN", "PASS", "PAT", "PWD"];
+
+/// Whether `[env]` may not name `name`, because vibe-check sets or relies on
+/// it. Compared without regard to case: Windows variable names are.
+#[must_use]
+pub fn env_reserved(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ENV_RESERVED.contains(&upper.as_str())
+        || ENV_RESERVED_PREFIXES.iter().any(|p| upper.starts_with(p))
+}
+
+/// Whether `name` looks like it holds a credential or reaches a signing
+/// agent (`SSH_AUTH_SOCK`, `GNUPGHOME`, `GPG_TTY`).
+#[must_use]
+pub fn env_looks_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ENV_SECRET_MARKERS.iter().any(|m| upper.contains(m))
+        || upper
+            .split('_')
+            .skip(1)
+            .any(|segment| ENV_SECRET_SEGMENTS.contains(&segment))
+        || upper.starts_with("GPG")
+        || upper.starts_with("GNUPG")
+        || upper.starts_with("SSH_")
 }
 
 /// A directory that is checked as its own unit, for monorepos.
@@ -669,6 +821,47 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+impl EnvConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (key, list) in [("pass", &self.pass), ("pass-secrets", &self.pass_secrets)] {
+            for name in list {
+                let well_formed = name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !well_formed {
+                    return Err(ConfigError::Invalid(format!(
+                        "env.{key} entry `{name}` is not a variable name: use letters, \
+                         digits and `_`, not starting with a digit"
+                    )));
+                }
+                if env_reserved(name) {
+                    return Err(ConfigError::Invalid(format!(
+                        "env.{key} cannot name `{name}`: vibe-check sets or relies on it \
+                         itself, so a check either already sees it or must not"
+                    )));
+                }
+            }
+        }
+        for name in &self.pass {
+            if env_looks_secret(name) {
+                return Err(ConfigError::Invalid(format!(
+                    "env.pass entry `{name}` looks like a credential, and a check runs \
+                     pull-request code; list it in `env.pass-secrets` instead if the \
+                     checks really need it"
+                )));
+            }
+            if self.pass_secrets.contains(name) {
+                return Err(ConfigError::Invalid(format!(
+                    "`{name}` is in both env.pass and env.pass-secrets; list it once"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     /// Parse and validate a configuration file's contents.
     ///
@@ -774,6 +967,9 @@ impl Config {
                     )));
                 }
             }
+        }
+        if let Some(env) = &self.env {
+            env.validate()?;
         }
         Ok(())
     }
@@ -1110,12 +1306,119 @@ until = 2027-01-15
         }
     }
 
+    fn env(body: &str) -> Result<Config, String> {
+        Config::parse(&format!("version = 1\n[env]\n{body}")).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn env_pass_names_host_variables_for_checks() {
+        let config =
+            env("pass = [\"PKG_CONFIG_PATH\", \"FFMPEG_DIR\"]\npass-secrets = [\"NPM_TOKEN\"]\n")
+                .unwrap();
+        assert_eq!(
+            config.env.unwrap().names(),
+            ["FFMPEG_DIR", "NPM_TOKEN", "PKG_CONFIG_PATH"]
+        );
+        assert!(env("pass = []\n").is_ok());
+        let err = env("passthrough = [\"A\"]\n").unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn env_pass_refuses_secret_looking_names_unless_listed_as_secrets() {
+        for name in [
+            "NPM_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "api_key",
+            "DB_PASSWORD",
+            "SSH_AUTH_SOCK",
+            "GNUPGHOME",
+            "GPG_TTY",
+        ] {
+            let err = env(&format!("pass = [\"{name}\"]\n")).unwrap_err();
+            assert!(err.contains("env.pass-secrets"), "{name}: {err}");
+            assert!(
+                env(&format!("pass-secrets = [\"{name}\"]\n")).is_ok(),
+                "{name} is allowed on purpose"
+            );
+        }
+    }
+
+    #[test]
+    fn env_looks_secret_catches_common_credential_names_by_segment() {
+        for name in [
+            "GH_PAT",
+            "gh_pat",
+            "DB_PASS",
+            "SMTP_PASS_FILE",
+            "DB_PWD",
+            "AWS_CREDS",
+            "SENTRY_DSN",
+            "DATABASE_URL",
+            "TEST_DATABASE_URL",
+            "SLACK_WEBHOOK_URL",
+            "DISCORD_WEBHOOK",
+        ] {
+            assert!(env_looks_secret(name), "{name} looks like a credential");
+        }
+        for name in [
+            "PATH",
+            "PKG_CONFIG_PATH",
+            "COMPASS",
+            "BYPASS_CACHE",
+            "PATTERN",
+            "PWD",
+            "PWDX",
+            "DSNX",
+            "FFMPEG_DIR",
+        ] {
+            assert!(
+                !env_looks_secret(name),
+                "{name} is matched on whole segments only"
+            );
+        }
+    }
+
+    #[test]
+    fn env_pass_refuses_what_vibe_check_sets_or_relies_on() {
+        for name in [
+            "PATH",
+            "HOME",
+            "CI",
+            "path",
+            "RUSTFLAGS",
+            "LC_ALL",
+            "MISE_GLOBAL_CONFIG_FILE",
+            "MISE_ENV",
+            "GIT_CONFIG_COUNT",
+            "GITHUB_OUTPUT",
+            "GITHUB_TOKEN",
+            "ACTIONS_RUNTIME_TOKEN",
+            "RUNNER_TEMP",
+        ] {
+            for key in ["pass", "pass-secrets"] {
+                let err = env(&format!("{key} = [\"{name}\"]\n")).unwrap_err();
+                assert!(err.contains("sets or relies on"), "{key} {name}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn env_pass_takes_only_variable_names() {
+        for name in ["", "1A", "A=B", "A B", "A-B"] {
+            let err = env(&format!("pass = [\"{name}\"]\n")).unwrap_err();
+            assert!(err.contains("not a variable name"), "{name:?}: {err}");
+        }
+        let err = env("pass = [\"X\"]\npass-secrets = [\"X\"]\n").unwrap_err();
+        assert!(err.contains("list it once"), "{err}");
+    }
+
     #[test]
     fn the_schema_names_every_section_and_closes_objects() {
         let schema: serde_json::Value = serde_json::from_str(&Config::json_schema()).unwrap();
         let props = schema["properties"].as_object().unwrap();
         for key in [
-            "version", "rust", "js", "python", "go", "repo", "waive", "baseline",
+            "version", "rust", "js", "python", "go", "repo", "waive", "baseline", "env",
         ] {
             assert!(props.contains_key(key), "schema lacks {key}");
         }
