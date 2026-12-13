@@ -1203,6 +1203,23 @@ command = ["cargo", "run", "--", "schema"]
     }
 
     #[test]
+    fn tools_that_exit_zero_over_findings_cannot_pass_with_findings() {
+        let defs = build(&Config::parse("version = 1\n").unwrap());
+        let find = |id: &str| defs.iter().find(|d| d.check == id).unwrap();
+        // zizmor exits 0 under `--format sarif` whatever it found.
+        assert_eq!(
+            find("repo.zizmor").pass_when,
+            PassWhen::ExitZeroAndNoFindings
+        );
+        // dependable defaults to `--fail-on none`.
+        assert!(
+            find("repo.dependable").steps[0]
+                .display()
+                .ends_with("--fail-on vulnerable")
+        );
+    }
+
+    #[test]
     fn dependents_require_their_install_in_the_same_scope() {
         let config = Config {
             version: 1,

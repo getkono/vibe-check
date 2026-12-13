@@ -1,0 +1,31 @@
+{
+  "summary": {
+    "manifests": 1,
+    "unique_packages": 1,
+    "total": 1,
+    "up_to_date": 0,
+    "patch_available": 0,
+    "update_available": 0,
+    "outdated": 0,
+    "vulnerable": 1,
+    "error": 0,
+    "undetermined": 0,
+    "manifests_unread": 0
+  },
+  "results": [
+    {
+      "name": "time",
+      "ecosystem": "Rust",
+      "manifest": "./Cargo.toml",
+      "current": "0.1.45",
+      "latest_compatible": "0.1.45",
+      "latest_available": "0.3.55",
+      "status": "VULN",
+      "kind": "normal",
+      "vulnerabilities": [
+        "RUSTSEC-2020-0071"
+      ],
+      "locked_at": "0.1.45"
+    }
+  ]
+}

@@ -1,0 +1,173 @@
+//! Every builtin Rust and repository-wide check against real tool output.
+//!
+//! `tests/fixtures/<check>/<case>/` holds the `stdout` and `stderr` the
+//! check's tool printed for a failing input, captured from the pinned
+//! version and with the capture directory rewritten to `/repo`, and
+//! `expected`: one line per finding the check's parser must produce, as
+//! `path:line [rule] message` with `-` for an absent field.
+//!
+//! A check whose output is parsed must have at least one case, and every case
+//! must yield at least one finding: a fixture of a failure that parses to
+//! nothing is the silent-parser bug this test exists to catch. A check that
+//! is decided by its exit code alone is listed in [`EXIT_CODE_ONLY`] with the
+//! reason, so giving one a parser means removing it from there.
+//!
+//! After a deliberate parser change, regenerate the expectations with
+//! `VIBE_CHECK_BLESS=1 cargo test -p vibe-check-runner --test builtin_fixtures`
+//! and review the diff.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+
+use camino::{Utf8Path, Utf8PathBuf};
+use vibe_check_core::catalogue::{self, CheckDef, OutputFormat};
+use vibe_check_core::ecosystem::Ecosystem;
+use vibe_check_core::result::Finding;
+use vibe_check_runner::parse;
+
+/// Checks with no parser, and why none is worth having.
+const EXIT_CODE_ONLY: &[(&str, &str)] = &[
+    (
+        "rust.coverage",
+        "one number against a threshold; the log says which",
+    ),
+    (
+        "rust.semver",
+        "cargo-semver-checks has no machine-readable output",
+    ),
+    (
+        "rust.unused-deps",
+        "cargo-shear has no machine-readable output",
+    ),
+];
+
+/// The root the fixtures were captured under.
+const ROOT: &str = "/repo";
+
+fn fixtures() -> Utf8PathBuf {
+    Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn sorted_dirs(dir: &Utf8Path) -> Vec<Utf8PathBuf> {
+    let Ok(entries) = dir.read_dir_utf8() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Utf8PathBuf> = entries
+        .map(|e| e.unwrap().into_path())
+        .filter(|p| p.is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
+fn read(path: &Utf8Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn render(findings: &[Finding]) -> String {
+    findings
+        .iter()
+        .map(|f| {
+            let line = f.line.map_or_else(|| "-".to_owned(), |l| l.to_string());
+            format!(
+                "{}:{line} [{}] {}\n",
+                f.path.as_deref().unwrap_or("-"),
+                f.rule.as_deref().unwrap_or("-"),
+                f.message
+            )
+        })
+        .collect()
+}
+
+/// One definition per Rust and repository-wide check id. Freshness checks
+/// are the repository's own commands, so they have no fixed output.
+fn checks() -> BTreeMap<String, CheckDef> {
+    catalogue::every_variant()
+        .into_iter()
+        .filter(|d| matches!(d.ecosystem, Ecosystem::Rust | Ecosystem::Repo))
+        .filter(|d| !d.check.starts_with("repo.freshness."))
+        .map(|d| (d.check.clone(), d))
+        .collect()
+}
+
+#[test]
+fn every_parsed_check_matches_its_fixtures() {
+    let bless = std::env::var_os("VIBE_CHECK_BLESS").is_some();
+    let mut failures = Vec::new();
+    for (id, def) in checks() {
+        if def.output == OutputFormat::ExitCode {
+            continue;
+        }
+        let cases = sorted_dirs(&fixtures().join(&id));
+        if cases.is_empty() {
+            failures.push(format!("{id}: no fixture under tests/fixtures/{id}/"));
+        }
+        for case in cases {
+            let found = parse::findings(
+                def.output,
+                &def.check,
+                Utf8Path::new(ROOT),
+                Utf8Path::new("."),
+                read(&case.join("stdout")).as_bytes(),
+                read(&case.join("stderr")).as_bytes(),
+            );
+            if found.is_empty() {
+                failures.push(format!("{case}: the parser found nothing"));
+            }
+            let rendered = render(&found);
+            if bless {
+                std::fs::write(case.join("expected"), &rendered).unwrap();
+            } else if rendered != read(&case.join("expected")) {
+                failures.push(format!(
+                    "{case}: findings differ from `expected`:\n{rendered}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn exit_code_checks_are_exactly_the_listed_ones() {
+    let actual: Vec<String> = checks()
+        .into_values()
+        .filter(|d| d.output == OutputFormat::ExitCode)
+        .map(|d| d.check)
+        .collect();
+    let listed: Vec<String> = EXIT_CODE_ONLY
+        .iter()
+        .map(|(id, _)| (*id).to_owned())
+        .collect();
+    assert_eq!(actual, listed);
+}
+
+#[test]
+fn no_fixture_names_a_check_that_does_not_exist() {
+    let known = catalogue::known_check_ids();
+    for dir in sorted_dirs(&fixtures()) {
+        let name = dir.file_name().unwrap();
+        assert!(known.contains(&name), "tests/fixtures/{name} is no check");
+    }
+}
+
+#[test]
+fn a_finding_that_moves_keeps_its_fingerprint() {
+    // The same clippy finding, reported two lines further down.
+    let case = fixtures().join("rust.clippy/len-zero/stdout");
+    let text = read(&case);
+    let moved = text.replace("\"line_start\":6", "\"line_start\":8");
+    assert_ne!(text, moved);
+    let parse = |t: &str| {
+        parse::findings(
+            OutputFormat::CargoJson,
+            "rust.clippy",
+            Utf8Path::new(ROOT),
+            Utf8Path::new("."),
+            t.as_bytes(),
+            b"",
+        )
+    };
+    let (a, b) = (parse(&text), parse(&moved));
+    assert_eq!(a[0].fingerprint, b[0].fingerprint);
+    assert_ne!(a[0].line, b[0].line);
+}

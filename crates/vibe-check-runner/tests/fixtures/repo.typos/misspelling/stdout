@@ -1,0 +1,2 @@
+./notes.txt:1:9: error: `teh` should be `the`
+./notes.txt:2:1: error: `recieve` should be `receive`

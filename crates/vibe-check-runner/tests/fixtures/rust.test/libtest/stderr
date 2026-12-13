@@ -1,0 +1,15 @@
+   Compiling libc v0.2.191
+   Compiling time v0.1.45
+   Compiling demo v0.1.0 (/repo)
+warning: unused dependency `time`
+ --> Cargo.toml:8:1
+  |
+8 | time = "=0.1.45"
+  | ^^^^^^^^^^^^^^^^
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `time`
+warning: `demo` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.86s
+     Running unittests src/lib.rs (target/debug/build/demo/823a49254227b901/out/demo-823a49254227b901)
+error: test failed, to rerun pass `--lib`
