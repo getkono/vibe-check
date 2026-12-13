@@ -569,21 +569,33 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.baseline_default = true;
         }
         if rust.msrv {
+            // The rust-version is a promise to the crate's users, who build
+            // its library and binaries and never its tests, benches or
+            // examples: those may use a newer toolchain, as their dev-only
+            // dependencies may. So no target flag, which checks exactly the
+            // library and binaries, and does not fail a binary-only package
+            // the way `--lib` would. `--no-dev-deps` would also keep the
+            // dev-dependencies out of resolution, but cargo-hack does it by
+            // rewriting `Cargo.toml` for the length of the run, while
+            // checks outside the cargo lock read that file. `features`
+            // applies, so feature-gated code is built at the floor too.
             let def = b.add(
                 "rust.msrv",
-                "build at the declared rust-version",
-                vec![Step::new(
-                    "cargo-hack",
-                    "cargo",
-                    &[
-                        "hack",
-                        "check",
-                        "--rust-version",
-                        "--workspace",
-                        "--all-targets",
-                        "--message-format=json",
-                    ],
-                )],
+                "build the library and binaries at the declared rust-version",
+                vec![
+                    Step::new(
+                        "cargo-hack",
+                        "cargo",
+                        &[
+                            "hack",
+                            "check",
+                            "--rust-version",
+                            "--workspace",
+                            "--message-format=json",
+                        ],
+                    )
+                    .lits(features),
+                ],
                 all_files(),
             );
             def.output = OutputFormat::CargoJson;
@@ -1295,6 +1307,49 @@ command = ["cargo", "run", "--", "schema"]
         };
         assert!(clippy(&all).contains("--all-features"));
         assert!(!clippy(&default).contains("--all-features"));
+    }
+
+    fn msrv(features: Features) -> String {
+        let config = Config::parse("version = 1\n[rust]\nmsrv = true\n").unwrap();
+        let config = Config {
+            rust: Some(RustConfig {
+                features,
+                ..config.rust.unwrap()
+            }),
+            ..config
+        };
+        let defs = build(&config);
+        let def = defs.iter().find(|d| d.check == "rust.msrv").unwrap();
+        assert_eq!(def.steps.len(), 1);
+        def.steps[0].display()
+    }
+
+    #[test]
+    fn msrv_builds_libraries_and_binaries_with_the_configured_features() {
+        assert_eq!(
+            msrv(Features::All),
+            "cargo hack check --rust-version --workspace --message-format=json --all-features"
+        );
+        assert_eq!(
+            msrv(Features::Default),
+            "cargo hack check --rust-version --workspace --message-format=json"
+        );
+    }
+
+    #[test]
+    fn msrv_never_builds_dev_only_targets() {
+        for features in [Features::All, Features::Default] {
+            let line = msrv(features);
+            for flag in [
+                "--all-targets",
+                "--tests",
+                "--benches",
+                "--examples",
+                "--lib",
+            ] {
+                assert!(!line.split(' ').any(|a| a == flag), "{flag} in {line}");
+            }
+        }
     }
 
     #[test]
