@@ -109,6 +109,18 @@ vibe-check-testkit = { path = "crates/vibe-check-testkit" }
 # process. Both bans are asserted, not just stated here:
 # `crates/vibe-check-runner/tests/no_key_parser_or_tui_in_the_tree.rs`.
 karet-vcs = { version = "0.8.0", default-features = false }
+# Declared only to turn on `sha256`, which `karet-vcs` 0.8.0 does not enable:
+# its gix builds with `sha1` alone, and then refuses any repository created
+# with `git init --object-format=sha256` as "Failed to load the git
+# configuration". Cargo unifies features, so karet's own gix gains SHA-256
+# support; nothing calls gix directly. The version tracks karet-vcs's gix
+# requirement, and must move with it, or two gix versions build and the
+# feature lands on the one nobody opens repositories with; the SHA-256 tests
+# in crates/vibe-check-runner/src/git.rs and prepare.rs fail if that happens,
+# because they open a real SHA-256 repository through karet. Remove this once
+# karet-vcs enables `sha256` itself. Costs `sha2` and its RustCrypto
+# dependencies (`digest`, `block-buffer`, `crypto-common`, `hybrid-array`).
+gix = { version = "0.85.0", default-features = false, features = ["sha256"] }
 # NOT declared: karet-core, karet-diff, karet-filetype. Nothing needs them.
 
 # --- foundational -----------------------------------------------------------
