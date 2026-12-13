@@ -1,0 +1,8 @@
+# taplo, which `repo.taplo` runs. Aligned entries are this repository's
+# existing TOML style; the fixture trees are test input, formatted or not on
+# purpose.
+exclude = ["crates/vibe-check-runner/tests/fixtures/**", "crates/vibe-check-testkit/fixtures/**"]
+
+[formatting]
+align_entries = true
+column_width  = 100

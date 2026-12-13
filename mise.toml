@@ -1,11 +1,11 @@
 [tools]
-hk = "2.16.0"
+hk             = "2.16.0"
 "cargo:convco" = "0.7.2"
 # Prebuilt, not `cargo:`. Installing it from source put a two-minute compile on
 # the critical path of every CI job, and two concurrent `cargo install` runs
 # raced each other's rustup component download and failed a required check.
 "aqua:EmbarkStudios/cargo-deny" = "0.22.3"
-actionlint = "1.7.12"
+actionlint                      = "1.7.12"
 # Lints dist/*.sh, which actionlint structurally cannot see: it reads workflow
 # files only, and the action's logic lives in shell so that it is lintable at
 # all.
@@ -13,19 +13,19 @@ shellcheck = "0.12.0"
 
 [tasks.format]
 description = "Format Rust sources"
-run = "cargo fmt --all"
+run         = "cargo fmt --all"
 
 [tasks.format-check]
 description = "Check Rust formatting"
-run = "cargo fmt --all --check"
+run         = "cargo fmt --all --check"
 
 [tasks.lint]
 description = "Lint all Rust targets"
-run = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
+run         = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
 
 [tasks.lint-fix]
 description = "Apply safe Clippy fixes"
-run = "cargo clippy --workspace --fix --allow-dirty --allow-staged --all-targets --all-features"
+run         = "cargo clippy --workspace --fix --allow-dirty --allow-staged --all-targets --all-features"
 
 [tasks.lint-deny]
 description = "Assert the cargo-deny bans list against the resolved dependency graph"
@@ -109,8 +109,8 @@ run = [
 
 [tasks.commit-msg]
 description = "Validate one Conventional Commit message"
-usage = 'arg "<message_file>" help="Path to the commit message file"'
-run = 'convco check --from-stdin < "$usage_message_file"'
+usage       = 'arg "<message_file>" help="Path to the commit message file"'
+run         = 'convco check --from-stdin < "$usage_message_file"'
 
 [tasks.commits]
 description = "Validate outgoing commits"
@@ -124,4 +124,4 @@ fi
 
 [tasks.hooks-install]
 description = "Install repository-local hk hooks through mise"
-run = "hk install --mise"
+run         = "hk install --mise"

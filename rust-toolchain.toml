@@ -5,5 +5,5 @@
 # in `.github/workflows/ci.yml` builds the workspace at exactly that floor on
 # every run, so a change that reaches past it fails there.
 [toolchain]
-channel = "stable"
+channel    = "stable"
 components = ["rustfmt", "clippy", "rust-analyzer"]

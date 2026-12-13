@@ -55,7 +55,7 @@
 # direction this repository prefers everywhere else.
 
 [workspace]
-publish            = false
+publish = false
 # Determine the current version from git tags, NOT from crates.io.
 #
 # This is load-bearing, and its absence was silent. `publish = false` only skips
@@ -76,7 +76,7 @@ publish            = false
 # distribution chain is inert while every job reports green.
 #
 # `git_only` and `publish` may not both be true; `publish` is false above.
-git_only           = true
+git_only = true
 # One tag namespace. `v0.2.0` is the source release, the binary release and the
 # action release at once: the composite action reads the version out of the
 # `Cargo.toml` in its own tree, so the tree at the tag needs to know nothing
@@ -85,11 +85,11 @@ git_only           = true
 # and a tree cannot contain the digests of binaries built from it. The digests
 # now live in the release itself, which is immutable once published, next to a
 # build-provenance attestation for every archive.
-git_tag_name       = "v{{ version }}"
+git_tag_name = "v{{ version }}"
 # The GitHub release TITLE, pinned to the product name rather than left to
 # release-plz's default `{{ package }}-v{{ version }}`, which templates on the
 # crate name (`vibe-check-cli`). Nothing reads the title.
-git_release_name   = "vibe-check-v{{ version }}"
+git_release_name = "vibe-check-v{{ version }}"
 # A DRAFT, never published by release-plz. With immutable releases a published
 # release accepts no further assets, so the archives, SHA256SUMS and
 # attestations are attached while it is still a draft, and the `publish` job in
