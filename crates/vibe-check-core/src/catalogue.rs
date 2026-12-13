@@ -305,6 +305,9 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// everything else has finished.
 pub const WORKTREE_WRITER: &str = "worktree";
 
+/// The exclusive group every `js.install`, whatever its scope, runs in.
+pub const JS_INSTALL: &str = "js-install";
+
 /// A fully described check, ready to run.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct CheckDef {
@@ -748,7 +751,14 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             // an install runs, reach outside the scope.
             all_files(),
         );
-        def.exclusive = Some(format!("js-install:{}", def.scope));
+        // One group for every scope, not one per scope: scopes in one
+        // package-manager workspace (a root and its `workspaces` members)
+        // install into the same `node_modules`, and two concurrent installs
+        // there fail on each other's copies and symlinks. Telling which
+        // scopes share a workspace means reading `package.json`, which the
+        // catalogue cannot, and scopes that do not share one still share the
+        // package manager's global cache; so installs run one at a time.
+        def.exclusive = Some(JS_INSTALL.to_owned());
         if js.check == JsCheck::Biome {
             let def = b.add(
                 "js.biome",
@@ -1570,6 +1580,27 @@ command = ["cargo", "run", "--", "schema"]
         let test = defs.iter().find(|d| d.check == "js.test").unwrap();
         assert_eq!(test.requires, ["js.install@web"]);
         assert_eq!(test.instance_id(), "js.test@web");
+    }
+
+    #[test]
+    fn every_js_install_shares_one_exclusive_group() {
+        // A root and a member of its bun workspace, as in the Beam trial.
+        let config = Config::parse(
+            "version = 1\n[js]\n[[js.scope]]\npath = \".\"\n\
+             [[js.scope]]\npath = \"beam-web\"\n",
+        )
+        .unwrap();
+        let installs: Vec<CheckDef> = build(&config)
+            .into_iter()
+            .filter(|d| d.check == "js.install")
+            .collect();
+        assert_eq!(installs.len(), 2);
+        assert!(
+            installs
+                .iter()
+                .all(|d| d.exclusive.as_deref() == Some(JS_INSTALL)),
+            "{installs:?}"
+        );
     }
 
     #[test]
