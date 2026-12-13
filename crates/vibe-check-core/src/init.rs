@@ -173,6 +173,17 @@ mod tests {
             lone.go.unwrap().scope.is_empty(),
             "a lone root module is the default"
         );
+
+        let fixtures = Config::parse(&config_for(&detected(&[
+            "go.mod",
+            "testdata/go.mod",
+            "_examples/go.mod",
+        ])))
+        .unwrap();
+        assert!(
+            fixtures.go.unwrap().scope.is_empty(),
+            "fixture modules `./...` skips get no scope"
+        );
     }
 
     #[test]

@@ -498,6 +498,20 @@ mod tests {
             .is_ok(),
             "an ignored Go is not checked for nesting"
         );
+        assert!(
+            go(
+                "version = 1\n[go]\n",
+                &[
+                    "go.mod",
+                    "testdata/mod/go.mod",
+                    "pkg/testdata/go.mod",
+                    "_examples/go.mod",
+                    ".tools/go.mod",
+                ]
+            )
+            .is_ok(),
+            "fixture modules in trees `./...` skips are not unreached modules"
+        );
     }
 
     #[test]
