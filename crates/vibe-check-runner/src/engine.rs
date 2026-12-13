@@ -33,7 +33,8 @@
 //!    failure stands only for a committed file the command itself changed;
 //!    a tree that cannot be recorded or put back is an error. Untracked
 //!    files the command created are removed with the rest, though they do
-//!    not yet decide the result.
+//!    not yet decide the result; a file that existed before it ran is never
+//!    removed. A submodule it changed fails it and is left as it is.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —

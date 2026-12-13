@@ -171,9 +171,13 @@ not start, is an error naming the cause, never a stale-file failure.
 
 Each freshness check starts from the tree as it found it and puts it back
 afterwards, pass or fail: files the command changed are restored, and files it
-created that git does not ignore are removed. Uncommitted changes that were
-there before it ran are kept, and do not count as its diff. A tree that cannot
-be recorded or restored is an error.
+created that git does not ignore are removed. A file that existed before it ran,
+ignored or not, is never removed: one the restored ignore rules do not cover is
+left in place and the check is an error naming it. Uncommitted changes that were
+there before it ran are kept, and do not count as its diff. A change to a
+submodule fails the check and is not restored. A tree that cannot be recorded
+or restored, or that holds more than 256 MiB of uncommitted content, is an
+error.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
