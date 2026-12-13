@@ -6,28 +6,30 @@
 //! 2. Needs a merge base and has none → error in CI, skipped locally.
 //! 3. A prerequisite did not pass → error.
 //! 4. A Rust check whose toolchain could not be provisioned → error.
-//! 5. A tool is unavailable → error, with how to install it and the failing
+//! 5. A tool that reads its project from a file that is in neither the
+//!    scope nor a directory above it (tsc with no `tsconfig.json`, which
+//!    prints its help and exits 1) → error naming the file; nothing runs.
+//!    Checked again in the merge-base checkout before a baseline run.
+//! 6. A tool is unavailable → error, with how to install it and the failing
 //!    command's own error lines. Each tool is probed through mise scoped to
 //!    that tool alone ([`Provisioner`]), so a pin no check needs cannot fail
 //!    a check, and a tool that could not be provisioned is never a pass or a
 //!    failure.
-//! 6. Inputs unchanged since a cached pass → cached.
-//! 7. Run `--fix` steps if asked, then the check's steps. A check whose tool
-//!    reads a project file that is not there (tsc with no `tsconfig.json` in
-//!    reach, which prints its help and exits 1) is an error before anything
-//!    runs. A step that failed because a tool could not be provisioned is an
-//!    error, not a failure, and so is a step whose tool says it ignored part
-//!    of its configuration (rustfmt skipping nightly-only options), whatever
-//!    its exit status. That includes a repository's own command (a freshness
-//!    command) whose program is not installed, or is a mise shim that could
-//!    not start it: a freshness failure means the command ran and the tree
-//!    differs, or the command itself failed.
-//! 8. A failure with baseline on → re-run on the merge base, over only the
+//! 7. Inputs unchanged since a cached pass → cached.
+//! 8. Run `--fix` steps if asked, then the check's steps. A step that failed
+//!    because a tool could not be provisioned is an error, not a failure, and
+//!    so is a step whose tool says it ignored part of its configuration
+//!    (rustfmt skipping nightly-only options), whatever its exit status.
+//!    That includes a repository's own command (a freshness command) whose
+//!    program is not installed, or is a mise shim that could not start it:
+//!    a freshness failure means the command ran and the tree differs, or
+//!    the command itself failed.
+//! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
 //!    unless either output was truncated or the base did not fail at the same
 //!    step with the same exit code, which keeps it blocking.
-//! 9. A blocking result with a live waiver → waived.
+//! 10. A blocking result with a live waiver → waived.
 //!
 //! Before any check starts, the Rust toolchain each planned Rust check's
 //! toolchain file names (or rustup's nightly, for `[rust] fmt = "nightly"`)
@@ -638,6 +640,11 @@ impl Engine {
             && let Some(e) = self.toolchain_errors.get(&def.instance_id())
         {
             return make(Outcome::Error, e.clone());
+        }
+        // Before the cache: a project file need not be tracked, so removing
+        // one can leave the cache key unchanged.
+        if let Some(why) = missing_project_file(def, &self.prepared.root) {
+            return make(Outcome::Error, why);
         }
 
         let steps_tools: Vec<&str> = if self.options.fix {
