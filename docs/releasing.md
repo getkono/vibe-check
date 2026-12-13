@@ -68,8 +68,11 @@ and the job summary records that nothing was verified.
 version strictly newer (`sort -V`) than the one its own tree names. Before 1.0
 it carries no compatibility promise; pin a SHA for stability.
 
-A major bump is required for a change to the action's inputs (`config`, `args`)
-or to the exit codes in `crates/vibe-check-cli/src/exit.rs`.
+A change to the action's inputs (`config`, `args`) or to the exit codes in
+`crates/vibe-check-cli/src/exit.rs` is a breaking change: its commit is marked
+`!`, which before 1.0 is a minor bump and still moves `v0`, as the switch from
+`config-file`/`config-inline` to `config`/`args` does. From 1.0 such a change
+requires a major bump.
 
 ## If master becomes protected
 
