@@ -614,8 +614,9 @@ fn a_freshness_command_whose_toolchain_a_shim_cannot_start_errors_with_the_cause
 
 /// `js.typecheck` alone, under bun, whose stub records that tsc ran and
 /// prints tsc's answer to a run with no project: its help, and exit 1.
-fn typecheck_fixture() -> Fixture {
-    let config = format!("{TYPOS_ONLY}[js]\ncheck = \"none\"\ntest = \"none\"\n");
+/// `extra` is appended to the config.
+fn typecheck_fixture(extra: &str) -> Fixture {
+    let config = format!("{TYPOS_ONLY}[js]\ncheck = \"none\"\ntest = \"none\"\n{extra}");
     let mut f = Fixture::new(&config);
     f.repo.write("package.json", "{\"name\": \"a\"}\n");
     f.repo.write("src/a.ts", "export const a: number = 1;\n");
@@ -644,7 +645,7 @@ fn typecheck_fixture() -> Fixture {
 
 #[test]
 fn typecheck_without_a_tsconfig_errors_naming_it_and_never_runs_tsc() {
-    let f = typecheck_fixture();
+    let f = typecheck_fixture("");
     let out = f.run(&["--no-cache", "--format", "json"]);
     assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
     let result = result_of(&out, "js.typecheck");
@@ -665,7 +666,7 @@ fn typecheck_without_a_tsconfig_errors_naming_it_and_never_runs_tsc() {
 
 #[test]
 fn typecheck_with_a_tsconfig_runs_tsc_and_reports_its_findings() {
-    let mut f = typecheck_fixture();
+    let mut f = typecheck_fixture("");
     f.repo.write("tsconfig.json", "{}\n");
     f.repo.commit("build: tsconfig");
     let out = f.run(&["--no-cache", "--format", "json"]);
@@ -674,6 +675,23 @@ fn typecheck_with_a_tsconfig_runs_tsc_and_reports_its_findings() {
     assert_eq!(result["outcome"], "fail", "{result}");
     assert_eq!(result["findings"][0]["rule"], "TS2322", "{result}");
     assert!(f.stubs.dir().join("tsc-ran").exists(), "tsc did not run");
+}
+
+#[test]
+fn a_baseline_whose_merge_base_lacks_the_tsconfig_is_unavailable_and_the_head_blocks() {
+    let mut f = typecheck_fixture("[baseline]\n\"js.typecheck\" = true\n");
+    f.repo.branch("feature");
+    f.repo.write("tsconfig.json", "{}\n");
+    f.repo.commit("build: tsconfig");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "js.typecheck");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("baseline unavailable"), "{summary}");
+    assert!(summary.contains("no `tsconfig.json`"), "{summary}");
+    assert_eq!(result["findings"][0]["rule"], "TS2322", "{result}");
+    assert_eq!(result["findings"][0]["pre_existing"], false, "{result}");
 }
 
 #[test]
