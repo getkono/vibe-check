@@ -85,7 +85,8 @@
 //! wave holding a repository's own command (`repo.command.*`), untracked
 //! files that are not ignored are listed too, before and after, and one
 //! that appeared or changed (a `clippy.toml` a concurrent check would read)
-//! is an error naming those commands. Only then: builtin tools leave
+//! is an error naming those commands, and any builtin check in the same
+//! wave as a possible writer. Only then: builtin tools leave
 //! output (`target/`, `__pycache__/`) a repository may not ignore, which
 //! is not a change to the commit under test, and only a repository's own
 //! command is an unknown writer. Untracked files are compared by their
@@ -1738,14 +1739,24 @@ pub async fn run(
                 .iter()
                 .map(|&i| engine.prepared.planned[i].def.instance_id())
                 .collect();
-            let commands: Vec<&str> = ids
+            let (commands, builtins): (Vec<&str>, Vec<&str>) = ids
                 .iter()
                 .map(String::as_str)
-                .filter(|id| id.starts_with("repo.command."))
-                .collect();
+                .partition(|id| id.starts_with("repo.command."));
+            // An untracked file is blamed on the commands, but a builtin
+            // check in the same wave may have written it.
+            let untracked_by = if builtins.is_empty() {
+                format!("running {}", commands.join(", "))
+            } else {
+                format!(
+                    "running {} (or a builtin check in the same wave may have written it: {})",
+                    commands.join(", "),
+                    builtins.join(", ")
+                )
+            };
             Some((
                 format!("running {}", ids.join(", ")),
-                format!("running {}", commands.join(", ")),
+                untracked_by,
                 !commands.is_empty(),
             ))
         };
