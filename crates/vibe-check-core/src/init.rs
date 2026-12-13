@@ -15,8 +15,12 @@ fn scopes(out: &mut String, section: &str, detected: &Detected, ecosystem: Ecosy
         return;
     };
     // A root manifest covers the tree (a Cargo workspace, a JS workspace);
-    // without one, each directory with a manifest is its own unit.
-    if dirs.contains(&Utf8PathBuf::from(".")) {
+    // without one, each directory with a manifest is its own unit. Go is the
+    // exception: `./...` stops at a nested `go.mod`, so every module is its own
+    // scope, the root included, and planning rejects one that is not. A lone
+    // root module needs none: a section with no scope already means the root.
+    let root = dirs.contains(&Utf8PathBuf::from("."));
+    if root && (ecosystem != Ecosystem::Go || dirs.len() == 1) {
         return;
     }
     for dir in dirs {
@@ -129,6 +133,46 @@ mod tests {
         })
         .unwrap();
         assert!(planned.iter().any(|p| p.def.instance_id() == "go.test@svc"));
+    }
+
+    #[test]
+    fn every_go_module_gets_its_own_scope_and_the_result_plans() {
+        let found = detected(&[
+            "go.mod",
+            "svc/go.mod",
+            "svc/tools/go.mod",
+            "Cargo.toml",
+            "crates/a/Cargo.toml",
+        ]);
+        let config = Config::parse(&config_for(&found)).unwrap();
+        let go: Vec<&str> = config
+            .go
+            .as_ref()
+            .unwrap()
+            .scope
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        assert_eq!(go, [".", "svc", "svc/tools"]);
+        assert!(
+            config.rust.as_ref().unwrap().scope.is_empty(),
+            "a root Cargo manifest still covers the tree"
+        );
+        let planned = plan(PlanRequest {
+            config: &config,
+            detected: &found,
+            changed: None,
+            select: &["go.test".to_owned()],
+        })
+        .unwrap();
+        let ids: Vec<String> = planned.iter().map(|p| p.def.instance_id()).collect();
+        assert_eq!(ids, ["go.test", "go.test@svc", "go.test@svc/tools"]);
+
+        let lone = Config::parse(&config_for(&detected(&["go.mod"]))).unwrap();
+        assert!(
+            lone.go.unwrap().scope.is_empty(),
+            "a lone root module is the default"
+        );
     }
 
     #[test]
