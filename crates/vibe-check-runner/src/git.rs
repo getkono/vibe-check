@@ -297,16 +297,22 @@ fn run_git(root: &Utf8Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
 /// # Errors
 /// [`GitError`] when git fails or a path is not UTF-8.
 pub fn tracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
-    let out = run_git(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )?;
+    ls_files(root, &["--cached", "--others", "--exclude-standard"])
+}
+
+/// Untracked files that are not ignored, sorted. Read-only, like
+/// [`tracked_changes`].
+///
+/// # Errors
+/// [`GitError`] when git fails or a path is not UTF-8.
+pub fn untracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
+    ls_files(root, &["--others", "--exclude-standard"])
+}
+
+fn ls_files(root: &Utf8Path, which: &[&str]) -> Result<Vec<Utf8PathBuf>, GitError> {
+    let mut args = vec!["--no-optional-locks", "ls-files", "-z"];
+    args.extend_from_slice(which);
+    let out = run_git(root, &args)?;
     let mut files = Vec::new();
     for raw in out.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         let path = std::str::from_utf8(raw)
@@ -318,15 +324,14 @@ pub fn tracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
     Ok(files)
 }
 
-/// The files `git status` lists: tracked files differing from `HEAD` or the
-/// index, and untracked files that are not ignored (status `??`), each
-/// with its two-letter status, sorted. Read-only: `--no-optional-locks`
-/// keeps git from refreshing the index, so asking writes nothing to the
-/// repository.
+/// The tracked files `git status` lists as differing from `HEAD` or the
+/// index, each with its two-letter status, sorted. Untracked files are left
+/// out. Read-only: `--no-optional-locks` keeps git from refreshing the
+/// index, so asking writes nothing to the repository.
 ///
 /// # Errors
 /// [`GitError`] when git fails or a path is not UTF-8.
-pub fn worktree_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, GitError> {
+pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, GitError> {
     let out = run_git(
         root,
         &[
@@ -334,7 +339,7 @@ pub fn worktree_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, G
             "status",
             "--porcelain=v1",
             "-z",
-            "--untracked-files=all",
+            "--untracked-files=no",
         ],
     )?;
     let utf8 = |raw: &[u8]| {
@@ -751,15 +756,13 @@ mod tests {
     }
 
     #[test]
-    fn worktree_changes_list_modified_renamed_and_untracked_but_not_ignored_files() {
+    fn tracked_changes_list_modified_and_renamed_files_but_not_untracked_ones() {
         let (repo, _) = diverged();
-        assert!(worktree_changes(repo.root()).unwrap().is_empty());
+        assert!(tracked_changes(repo.root()).unwrap().is_empty());
         repo.write("src/lib.rs", "pub fn edited() {}\n");
-        repo.write("new/clippy.toml", "x");
-        repo.write("ignored/out.txt", "x");
-        repo.write("ignored/.gitignore", "*\n");
+        repo.write("new.txt", "x");
         repo.git(&["mv", "src/renamed.rs", "src/moved.rs"]);
-        let changes: Vec<(String, String)> = worktree_changes(repo.root())
+        let changes: Vec<(String, String)> = tracked_changes(repo.root())
             .unwrap()
             .into_iter()
             .map(|(status, path)| (status, path.into()))
@@ -768,11 +771,25 @@ mod tests {
             changes,
             [
                 (" M".to_owned(), "src/lib.rs".to_owned()),
-                ("??".to_owned(), "new/clippy.toml".to_owned()),
                 ("R ".to_owned(), "src/moved.rs".to_owned()),
                 ("R ".to_owned(), "src/renamed.rs".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn untracked_files_leave_out_tracked_and_ignored_ones() {
+        let (repo, _) = diverged();
+        repo.write("src/lib.rs", "pub fn edited() {}\n");
+        repo.write("new/clippy.toml", "x");
+        repo.write("ignored/.gitignore", "*\n");
+        repo.write("ignored/out.txt", "x");
+        let files: Vec<String> = untracked_files(repo.root())
+            .unwrap()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert_eq!(files, ["new/clippy.toml"]);
     }
 
     #[test]

@@ -885,6 +885,56 @@ fn a_repo_command_that_leaves_an_untracked_file_is_an_error() {
     assert_eq!(tree["outcome"], "error", "{tree}");
     let summary = tree["summary"].as_str().unwrap();
     assert!(summary.contains("`clippy.toml`"), "{summary}");
+    assert!(
+        tree["log"]
+            .as_str()
+            .unwrap()
+            .contains("clippy.toml: changed while running repo.command.lines\n"),
+        "{tree}"
+    );
+}
+
+#[test]
+fn an_untracked_file_present_before_the_run_is_not_blamed_on_a_repo_command() {
+    let f = repo_command_fixture("exit 0");
+    f.repo.write("notes/draft.md", "local work\n");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        !stdout(&out).contains("vibe-check.tree"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn builtin_output_the_repository_does_not_ignore_is_not_a_tree_error() {
+    // Cargo writes `target/` with no self-ignore; a repository without a
+    // `.gitignore` entry for it still has an unchanged commit under test.
+    let f = Fixture::new(TYPOS_ONLY);
+    f.stubs.add(
+        "typos",
+        &format!("mkdir -p target/debug && echo x > target/debug/out.d\n{TYPOS_STUB}"),
+    );
+    let out = f.run(&["--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        !stdout(&out).contains("vibe-check.tree"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(f.repo.root().join("target/debug/out.d").exists());
+    // The output is an input of the next run's key, so that run stores a
+    // pass under the new key and the one after serves it: nothing blocks
+    // caching.
+    f.run(&["--format", "json"]);
+    let again = f.run(&["--format", "json"]);
+    assert_eq!(
+        outcome_of(&again, "repo.typos"),
+        "cached",
+        "{}",
+        stdout(&again)
+    );
 }
 
 /// A freshness check whose command runs `bun`, as the Sunrise trial's did.

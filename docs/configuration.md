@@ -305,8 +305,14 @@ command = ["cargo", "run", "-q", "--bin", "gen-openapi"]
 Runs a command the repository already gates on, and passes when it exits 0.
 It runs alongside the other checks rather than alone at the end, so it must not
 modify the working tree. After each wave of checks vibe-check reports a
-`vibe-check.tree` error naming any tracked file whose state changed and any new
-untracked file that is not ignored, and caches no result from that run. It
+`vibe-check.tree` error naming any tracked file whose state changed and, after
+a wave that ran a `repo.command`, any untracked file that is not ignored and
+appeared or changed during it, and caches no result from that run. Such a file
+is blamed on that wave's commands even when a builtin check running beside them
+wrote it, so a repository with a `[[repo.command]]` should ignore its build
+output (`target/`, `node_modules/`, `__pycache__/`). Untracked files already
+there before the wave are not blamed, and in a run without a `repo.command`
+untracked files are not watched at all. It
 cannot see an edit that is undone before the wave ends, though concurrent
 checks may already have read it. A command that writes files, even ones it
 restores, belongs in `[[repo.freshness]]`, which runs alone. The
