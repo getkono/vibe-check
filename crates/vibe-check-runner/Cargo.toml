@@ -36,12 +36,19 @@ tracing = { workspace = true }
 # `diff.renames`, so a developer's git configuration cannot change which
 # checks a change touches.
 karet-vcs = { workspace = true }
+# Never called: declared so karet-vcs's gix can open SHA-256 repositories.
+# The root Cargo.toml says why.
+gix = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
 [dev-dependencies]
 vibe-check-testkit = { workspace = true }
+
+[package.metadata.cargo-shear]
+# `gix` is a feature-unification dependency: no `use` names it.
+ignored = ["gix"]
 
 [lints]
 workspace = true
