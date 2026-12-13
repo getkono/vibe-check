@@ -97,8 +97,8 @@ impl Finding {
 /// The identity of a finding: the check, the path, the rule and the message,
 /// but not the line, so a finding that only moved is still the same finding.
 ///
-/// A path inside a cargo build script's `OUT_DIR` enters as
-/// [`stable_out_dir_path`] gives it, because the directory's hash differs
+/// A path inside a cargo build script's `OUT_DIR` enters with that prefix
+/// replaced by `<OUT_DIR:pkg>/`, because the directory's hash differs
 /// between the head checkout and the merge-base worktree.
 #[must_use]
 pub fn fingerprint(check: &str, path: Option<&str>, rule: Option<&str>, message: &str) -> String {
