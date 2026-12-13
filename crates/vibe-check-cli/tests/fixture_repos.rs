@@ -262,6 +262,92 @@ fn findings_already_on_the_merge_base_are_pre_existing() {
     assert_eq!(new, ["new.txt"]);
 }
 
+#[test]
+fn a_baseline_matches_findings_a_tool_reports_by_absolute_path() {
+    // rustfmt and taplo print absolute paths; on the merge-base run those sit
+    // under the base checkout, not the worktree, and must still match.
+    let config = format!("{TYPOS_ONLY}[baseline]\n\"repo.typos\" = true\n");
+    let mut f = Fixture::new(&config);
+    f.stubs.add(
+        "typos",
+        &TYPOS_STUB.replace(r"s|^\./||", r#"s|^\./|'"$(pwd)"'/|"#),
+    );
+    f.repo.write("old.txt", "teh\n");
+    f.repo.commit("docs: an old typo on master");
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "unrelated\n");
+    f.repo.commit("docs: unrelated");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.typos"), "pre-existing");
+
+    f.repo.write("new.txt", "teh\n");
+    f.repo.commit("docs: a new typo");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["results"][0]["findings"].as_array().unwrap();
+    let mut paths: Vec<(&str, bool)> = findings
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap(),
+                f["pre_existing"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, [("new.txt", false), ("old.txt", true)]);
+}
+
+/// Only `repo.zizmor` runs, over one workflow file.
+const ZIZMOR_ONLY: &str = "version = 1
+[repo]
+commits = \"none\"
+actions = [\"zizmor\"]
+shell = []
+toml = \"none\"
+typos = false
+deps = \"none\"
+";
+
+/// A zizmor stand-in that exits 0, as the real one does under
+/// `--format sarif`, and prints `SARIF` as its document.
+fn zizmor_fixture(sarif: &str) -> Fixture {
+    let mut f = Fixture::new(ZIZMOR_ONLY);
+    f.stubs.add(
+        "zizmor",
+        &format!(
+            "if [ \"$1\" = \"--version\" ]; then echo \"zizmor-stub 1.0\"; exit 0; fi\n\
+             printf '%s' '{sarif}'\nexit 0"
+        ),
+    );
+    f.repo.write(".github/workflows/ci.yml", "on: push\n");
+    f.repo.commit("ci: a workflow");
+    f
+}
+
+#[test]
+fn zizmor_passes_only_on_a_readable_sarif_document_with_no_results() {
+    let clean = zizmor_fixture(r#"{"version":"2.1.0","runs":[{"results":[]}]}"#);
+    let out = clean.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.zizmor"), "pass");
+
+    let found = zizmor_fixture(
+        r#"{"runs":[{"results":[{"ruleId":"template-injection","message":{"text":"m"}}]}]}"#,
+    );
+    let out = found.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.zizmor"), "fail");
+
+    // A document cut off part-way parses to no findings, and must not pass.
+    let cut = zizmor_fixture(r#"{"version":"2.1.0","runs":[{"results":[{"ruleId":"#);
+    let out = cut.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.zizmor"), "error");
+}
+
 /// A shellcheck stand-in that takes its files as arguments, as the real one
 /// does: a named file that is missing is exit 2, and a script containing `BAD`
 /// is a finding and exit 1.

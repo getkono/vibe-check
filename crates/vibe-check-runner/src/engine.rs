@@ -374,6 +374,26 @@ impl Engine {
             &output.stdout,
             &output.stderr,
         );
+        // Under ExitZeroAndNoFindings the findings are the verdict, so output
+        // cut off at the cap, or that cannot be read, cannot pass: no findings
+        // read from it is not no findings.
+        if def.pass_when == PassWhen::ExitZeroAndNoFindings
+            && findings.is_empty()
+            && (output.truncated || !parse::readable(def.output, &output.stdout))
+        {
+            return StepsOutcome::error(
+                format!(
+                    "`{}` exited 0, but its output was {}, so whether it found anything is unknown",
+                    steps.last().map_or_else(String::new, Step::display),
+                    if output.truncated {
+                        "cut off at the output cap"
+                    } else {
+                        "not readable"
+                    }
+                ),
+                tail(&output, def.output),
+            );
+        }
         if def.pass_when == PassWhen::ExitZeroAndNoFindings && !findings.is_empty() {
             return StepsOutcome {
                 outcome: Outcome::Fail,

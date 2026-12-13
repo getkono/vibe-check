@@ -242,6 +242,19 @@ pub fn findings(
     out
 }
 
+/// Whether `stdout` is a document `format` can be read from at all, so that
+/// no findings means the tool found nothing rather than that its output was
+/// unreadable. Only SARIF is one document that can be malformed; a line
+/// format with no matching line is a clean run.
+#[must_use]
+pub fn readable(format: OutputFormat, stdout: &[u8]) -> bool {
+    match format {
+        OutputFormat::Sarif => serde_json::from_slice::<serde_json::Value>(stdout)
+            .is_ok_and(|doc| doc.get("runs").is_some_and(serde_json::Value::is_array)),
+        _ => true,
+    }
+}
+
 /// A failed check's output as a human reads it: cargo's JSON stream becomes
 /// the diagnostics rustc rendered, and anything else is returned unchanged.
 #[must_use]
@@ -373,6 +386,15 @@ mod tests {
         assert_eq!(found[0].rule.as_deref(), Some("excessive-permissions"));
         assert_eq!(found[0].line, Some(7));
         assert!(parse(OutputFormat::Sarif, ".", "not json").is_empty());
+    }
+
+    #[test]
+    fn only_a_sarif_document_with_runs_is_readable() {
+        assert!(readable(OutputFormat::Sarif, br#"{"runs":[]}"#));
+        assert!(!readable(OutputFormat::Sarif, br#"{"runs":[{"results":["#));
+        assert!(!readable(OutputFormat::Sarif, b""));
+        assert!(!readable(OutputFormat::Sarif, br#"{"version":"2.1.0"}"#));
+        assert!(readable(OutputFormat::PathList, b""));
     }
 
     #[test]
