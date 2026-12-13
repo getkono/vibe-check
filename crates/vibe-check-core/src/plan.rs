@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde::Serialize;
 
 use crate::catalogue::{self, CheckDef};
@@ -64,9 +64,10 @@ pub enum PlanError {
     /// outside every `[[<ecosystem>.scope]]`, so no check would read it.
     #[error(
         "found `{evidence}` outside every [[{ecosystem}.scope]] in {file} (scopes: {scopes}). \
-         Add a [[{ecosystem}.scope]] with path = \"{dir}\", list `{dir}` in `ignore-paths`, \
+         Add a [[{ecosystem}.scope]] with path = \"{dir}\", {ignore_paths}\
          or add \"{ecosystem}\" to `ignore`",
-        file = crate::config::FILE_NAME
+        file = crate::config::FILE_NAME,
+        ignore_paths = ignore_paths_fix(dir)
     )]
     OutsideScope {
         /// The ecosystem.
@@ -89,6 +90,18 @@ pub enum PlanError {
         /// The name.
         target: String,
     },
+}
+
+/// The `ignore-paths` fix for a marker directory outside every scope, or
+/// nothing for the root: `detect` prefix-matches `ignore-paths` entries by
+/// whole components, and `.` is a prefix of no repository-relative path, so
+/// suggesting it there would name a fix that changes nothing.
+fn ignore_paths_fix(dir: &Utf8Path) -> String {
+    if dir.components().all(|c| matches!(c, Utf8Component::CurDir)) {
+        String::new()
+    } else {
+        format!("list `{dir}` in `ignore-paths`, ")
+    }
 }
 
 /// Whether `target` names something: an ecosystem, a catalogue id, or an
@@ -277,18 +290,22 @@ mod tests {
         assert!(message.contains("[[go.scope]]"), "{message}");
         assert!(message.contains("ignore-paths"), "{message}");
 
+        let root = plan(PlanRequest {
+            config: &config,
+            detected: &detected(&["go.mod", "svc-a/go.mod"]),
+            changed: None,
+            select: &[],
+        });
         assert!(
-            matches!(
-                plan(PlanRequest {
-                    config: &config,
-                    detected: &detected(&["go.mod", "svc-a/go.mod"]),
-                    changed: None,
-                    select: &[],
-                }),
-                Err(PlanError::OutsideScope { dir, .. }) if dir == "."
-            ),
+            matches!(&root, Err(PlanError::OutsideScope { dir, .. }) if dir == "."),
             "a root marker is outside a scope list that does not name the root"
         );
+        let message = root.unwrap_err().to_string();
+        assert!(
+            !message.contains("ignore-paths"),
+            "`ignore-paths` cannot exclude the root, so it is not offered: {message}"
+        );
+        assert!(message.contains("path = \".\""), "{message}");
     }
 
     #[test]
