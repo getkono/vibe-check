@@ -196,8 +196,11 @@ After each freshness check, pass or fail, committed files that had no
 uncommitted changes and that the command changed are restored through git
 (`git checkout-index`), and only those: vibe-check removes nothing and writes no
 file itself. A change to one of them fails the check, and so does a change to a
-submodule, which is not restored. Uncommitted changes that were there before it
-ran do not count as its diff. Untracked files it created are left in place and
+submodule, which is not restored. Only uncommitted changes that were there
+before vibe-check started do not count as its diff: the tree is recorded once,
+before any check runs, and a tracked file an earlier check changed during the
+run (a `build.rs` regenerating a committed file during `rust.clippy`) fails the
+check, naming it. Untracked files it created are left in place and
 named in the summary. A change it stages, or makes to a file that already had
 uncommitted changes, is left as it is and the check is an error naming it, and
 so is a tree that cannot be recorded or restored.

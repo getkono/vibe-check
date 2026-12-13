@@ -630,6 +630,29 @@ fn uncommitted_work_is_kept_and_not_counted_against_the_command() {
 }
 
 #[test]
+fn a_stale_file_an_earlier_check_regenerated_still_fails_freshness() {
+    // As a `build.rs` regenerating a committed `src/gen.rs` during
+    // `rust.clippy` does: typos (which runs before freshness) rewrites the
+    // stale committed file, so `gen` finds it already fresh and changes
+    // nothing itself. The diff is the run's, not the developer's.
+    let mut f = freshness_fixture();
+    f.repo.write("source.in", "new\n");
+    f.repo.write("generated.txt", "old\n");
+    f.repo.commit("build: change the source, not the output");
+    f.stubs.add(
+        "typos",
+        &format!("[ \"$1\" = \"--version\" ] || cat source.in > generated.txt\n{TYPOS_STUB}"),
+    );
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "fail");
+    let summary = result_of(&out, "repo.freshness.gen")["summary"].clone();
+    let summary = summary.as_str().unwrap();
+    assert!(summary.contains("`generated.txt`"), "{summary}");
+    assert!(summary.contains("during this run"), "{summary}");
+}
+
+#[test]
 fn a_command_that_rewrites_uncommitted_work_errors() {
     let f = freshness_fixture();
     // `gen` writes the committed content over a hand edit: whether the
