@@ -812,6 +812,30 @@ pub struct Freshness {
     pub command: Vec<String>,
 }
 
+/// The exclusive group a repository command joins.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandGroup {
+    /// Runs alongside every other check.
+    #[default]
+    None,
+    /// Runs one at a time with the cargo checks, which share `target/`.
+    Cargo,
+}
+
+/// A repository's own read-only gate: run `command`, pass on exit 0.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RepoCommand {
+    /// Short name; the check id is `repo.command.<name>`.
+    pub name: String,
+    /// Program and arguments, already split. Never run through a shell.
+    pub command: Vec<String>,
+    /// The exclusive group it joins.
+    #[serde(default)]
+    pub group: CommandGroup,
+}
+
 /// `[repo]`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -837,6 +861,9 @@ pub struct RepoConfig {
     /// Opt-in generated-file freshness checks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub freshness: Vec<Freshness>,
+    /// Opt-in read-only repository commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<RepoCommand>,
 }
 
 impl Default for RepoConfig {
@@ -849,6 +876,7 @@ impl Default for RepoConfig {
             typos: true,
             deps: DepsTool::default(),
             freshness: Vec::new(),
+            command: Vec::new(),
         }
     }
 }
@@ -1010,33 +1038,16 @@ impl Config {
             )));
         }
         if let Some(repo) = &self.repo {
-            let mut names = std::collections::BTreeSet::new();
-            for fresh in &repo.freshness {
-                if fresh.command.is_empty() {
-                    return Err(ConfigError::Invalid(format!(
-                        "repo.freshness `{}` has an empty command",
-                        fresh.name
-                    )));
-                }
-                if fresh.name.is_empty()
-                    || !fresh
-                        .name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    return Err(ConfigError::Invalid(format!(
-                        "repo.freshness name `{}` must be non-empty and use only \
-                         letters, digits, `-` and `_`",
-                        fresh.name
-                    )));
-                }
-                if !names.insert(fresh.name.as_str()) {
-                    return Err(ConfigError::Invalid(format!(
-                        "repo.freshness name `{}` is used twice",
-                        fresh.name
-                    )));
-                }
-            }
+            let freshness = repo
+                .freshness
+                .iter()
+                .map(|f| (f.name.as_str(), f.command.as_slice()));
+            let commands = repo
+                .command
+                .iter()
+                .map(|c| (c.name.as_str(), c.command.as_slice()));
+            validate_named_commands("repo.freshness", freshness)?;
+            validate_named_commands("repo.command", commands)?;
         }
         for ecosystem in Ecosystem::LANGUAGES {
             for path in self.scope_paths(ecosystem).unwrap_or_default() {
@@ -1133,6 +1144,39 @@ impl Config {
         let schema = schemars::schema_for!(Config);
         serde_json::to_string_pretty(&schema).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
     }
+}
+
+/// Validate the `[[KEY]]` entries that name a repository's own command: a
+/// non-empty command, and a name that is unique among them and fits in a
+/// check id.
+fn validate_named_commands<'a>(
+    key: &str,
+    entries: impl Iterator<Item = (&'a str, &'a [String])>,
+) -> Result<(), ConfigError> {
+    let mut names = std::collections::BTreeSet::new();
+    for (name, command) in entries {
+        if command.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{key} `{name}` has an empty command"
+            )));
+        }
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{key} name `{name}` must be non-empty and use only \
+                 letters, digits, `-` and `_`"
+            )));
+        }
+        if !names.insert(name) {
+            return Err(ConfigError::Invalid(format!(
+                "{key} name `{name}` is used twice"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A path's components without `.`, so `./svc`, `svc` and `.` (empty) compare
@@ -1380,6 +1424,31 @@ until = 2027-01-15
             Config::parse("version = 1\n[repo]\n[[repo.freshness]]\nname = \"a\"\ncommand = []\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn repo_commands_are_validated() {
+        let parse = |body: &str| Config::parse(&format!("version = 1\n[repo]\n{body}"));
+        let config = parse(
+            "[[repo.command]]\nname = \"lines\"\ncommand = [\"x\"]\n\
+             [[repo.command]]\nname = \"build-lean\"\ncommand = [\"cargo\", \"build\"]\ngroup = \"cargo\"\n\
+             [[repo.freshness]]\nname = \"lines\"\ncommand = [\"x\"]\n",
+        )
+        .unwrap();
+        let commands = config.repo.unwrap().command;
+        assert_eq!(commands[0].group, CommandGroup::None);
+        assert_eq!(commands[1].group, CommandGroup::Cargo);
+        for bad in [
+            "[[repo.command]]\nname = \"a b\"\ncommand = [\"x\"]\n",
+            "[[repo.command]]\nname = \"\"\ncommand = [\"x\"]\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = []\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\n\
+             [[repo.command]]\nname = \"a\"\ncommand = [\"y\"]\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\ngroup = \"js\"\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\nshell = true\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} parsed");
+        }
     }
 
     #[test]

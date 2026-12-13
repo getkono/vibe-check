@@ -16,9 +16,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::Serialize;
 
 use crate::config::{
-    ActionsTool, Commits, Config, DepsTool, Features, GoLint, JsCheck, JsTest, JsTypecheck,
-    PackageManager, PythonCheck, PythonTest, PythonTypecheck, RepoConfig, RustFmt, RustTest, Scope,
-    ShellTool, TomlTool,
+    ActionsTool, CommandGroup, Commits, Config, DepsTool, Features, GoLint, JsCheck, JsTest,
+    JsTypecheck, PackageManager, PythonCheck, PythonTest, PythonTypecheck, RepoConfig, RustFmt,
+    RustTest, Scope, ShellTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
 
@@ -1559,6 +1559,31 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
         );
         def.exclusive = Some(WORKTREE_WRITER.to_owned());
     }
+    // A repository's own read-only gate. Unlike a freshness command it is not
+    // a worktree writer, so it runs in the ordinary waves, where the engine's
+    // tree guard still errors if it rewrites a tracked file.
+    for cmd in &repo.command {
+        let mut command = cmd.command.iter();
+        let Some(program) = command.next() else {
+            continue;
+        };
+        let def = b.add(
+            &format!("repo.command.{}", cmd.name),
+            &format!("repository command `{}`", cmd.name),
+            vec![Step {
+                tool: None,
+                program: program.clone(),
+                args: command.map(|a| Arg::Lit(a.clone())).collect(),
+                env: BTreeMap::new(),
+                with: Vec::new(),
+            }],
+            all_files(),
+        );
+        def.exclusive = match cmd.group {
+            CommandGroup::None => None,
+            CommandGroup::Cargo => Some("cargo".to_owned()),
+        };
+    }
     defs.append(&mut b.defs);
 }
 
@@ -1719,6 +1744,10 @@ shell = ["shellcheck", "shfmt"]
 [[repo.freshness]]
 name = "schema"
 command = ["cargo", "run", "--", "schema"]
+[[repo.command]]
+name = "lines"
+command = ["cargo", "xtask", "lines"]
+group = "cargo"
 "#,
         )
         .unwrap()
@@ -1729,13 +1758,41 @@ command = ["cargo", "run", "--", "schema"]
         let mut built: Vec<String> = build(&everything())
             .into_iter()
             .map(|d| d.check)
-            .filter(|c| !c.starts_with("repo.freshness."))
+            .filter(|c| !c.starts_with("repo.freshness.") && !c.starts_with("repo.command."))
             .collect();
         built.sort();
         built.dedup();
         let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
         known.sort();
         assert_eq!(built, known);
+    }
+
+    #[test]
+    fn a_repo_command_runs_in_its_group_over_the_whole_repository() {
+        let defs = build(
+            &Config::parse(
+                "version = 1\n[repo]\n\
+                 [[repo.command]]\nname = \"lines\"\ncommand = [\"cargo\", \"xtask\", \"lines\"]\n\
+                 [[repo.command]]\nname = \"lean\"\ncommand = [\"cargo\", \"build\"]\ngroup = \"cargo\"\n",
+            )
+            .unwrap(),
+        );
+        let def = |id: &str| defs.iter().find(|d| d.check == id).unwrap();
+        let lines = def("repo.command.lines");
+        assert_eq!(lines.summary, "repository command `lines`");
+        assert_eq!(lines.exclusive, None);
+        assert_eq!(lines.inputs, Inputs::Repository);
+        assert_eq!(lines.pass_when, PassWhen::ExitZero);
+        let [step] = lines.steps.as_slice() else {
+            panic!("one step: {:?}", lines.steps)
+        };
+        assert_eq!(step.tool, None);
+        assert_eq!(step.program, "cargo");
+        assert_eq!(
+            step.args,
+            [Arg::Lit("xtask".to_owned()), Arg::Lit("lines".to_owned())]
+        );
+        assert_eq!(def("repo.command.lean").exclusive.as_deref(), Some("cargo"));
     }
 
     #[test]

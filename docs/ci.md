@@ -17,7 +17,10 @@ A run leaves the tracked files as it found them. Tools provisioned through mise
 run with `MISE_LOCKFILE=false` and `MISE_NO_HOOKS=1`, so mise neither rewrites
 `mise.lock` nor runs the `[hooks]` of your mise configuration. A tracked file
 that changes anyway while checks run is an ERROR, `vibe-check.tree`, naming the
-file and the checks that ran meanwhile; vibe-check never reverts it.
+file and the checks that ran meanwhile; vibe-check never reverts it. Around a
+wave that runs a `[[repo.command]]`, an untracked file that is not ignored and
+appears or changes is an ERROR too; builtin checks' untracked output
+(`target/`, `__pycache__/`) is not.
 `[[repo.freshness]]` commands, which rewrite files on purpose, and `--fix` are
 exempt. mise cannot run locked mode with lockfiles off, so a repository whose
 mise configuration sets `locked = true` gets an ERROR on every check that needs
@@ -70,7 +73,10 @@ The action:
 ### How the action caches
 
 The **result cache** is keyed on the head commit and saved after every run
-that reached the binary.
+that reached the binary. It holds results, not what an install leaves on
+disk, so an install (`js.install`, `python.sync`) is served from it only when
+every check that requires it is too; when any of them runs, the install runs
+first in the same invocation.
 
 The **dependency cache** (the build and tool directories `ci cache-spec`
 names) is saved under a key of the form

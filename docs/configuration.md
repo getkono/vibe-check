@@ -289,6 +289,7 @@ ruff. `python.typecheck` and `python.test` already run through `uv run`.
 | `repo.typos` | bool | `true` | `repo.typos`: spell check with typos. |
 | `repo.deps` | `"dependable"`, `"none"` | `"dependable"` | `repo.dependable`: dependency vulnerability scan. Baselined by default. |
 | `repo.freshness` | array of tables | `[]` | Generated files that must be up to date; see below. |
+| `repo.command` | array of tables | `[]` | The repository's own read-only gates; see below. |
 
 ### `[[repo.freshness]]`
 
@@ -306,6 +307,37 @@ not start, is an error naming the cause, never a stale-file failure.
 [[repo.freshness]]
 name = "openapi"
 command = ["cargo", "run", "-q", "--bin", "gen-openapi"]
+```
+
+### `[[repo.command]]`
+
+Runs a command the repository already gates on, and passes when it exits 0.
+It runs alongside the other checks rather than alone at the end, so it must not
+modify the working tree. After each wave of checks vibe-check reports a
+`vibe-check.tree` error naming any tracked file whose state changed and, after
+a wave that ran a `repo.command`, any untracked file that is not ignored and
+appeared or changed during it, and caches no result from that run. Such a file
+is blamed on that wave's commands even when a builtin check running beside them
+wrote it, so a repository with a `[[repo.command]]` should ignore its build
+output (`target/`, `node_modules/`, `__pycache__/`). Untracked files already
+there before the wave are not blamed, and in a run without a `repo.command`
+untracked files are not watched at all. It
+cannot see an edit that is undone before the wave ends, though concurrent
+checks may already have read it. A command that writes files, even ones it
+restores, belongs in `[[repo.freshness]]`, which runs alone. The
+result cache keys it on every file in the repository.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `repo.command.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.command.<name>`. Unique. |
+| `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
+| `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. |
+
+```toml
+[[repo.command]]
+name = "build-lean"
+command = ["cargo", "build", "-p", "core", "--no-default-features"]
+group = "cargo"
 ```
 
 ## Scopes
