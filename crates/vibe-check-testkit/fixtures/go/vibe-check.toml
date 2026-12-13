@@ -1,0 +1,15 @@
+version = 1
+
+[go]
+fmt = true
+lint = "golangci-lint"
+test = true
+vuln = true
+
+[repo]
+commits = "none"
+actions = []
+shell = []
+toml = "none"
+typos = false
+deps = "none"

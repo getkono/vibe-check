@@ -1,0 +1,2 @@
+# example.com/fx/pkg/calc
+pkg/calc/broken.go:3:28: undefined: undefined

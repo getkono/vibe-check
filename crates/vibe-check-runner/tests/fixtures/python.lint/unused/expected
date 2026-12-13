@@ -1,0 +1,2 @@
+src/fx/__init__.py:1 [F401] `os` imported but unused
+src/fx/__init__.py:5 [F841] Local variable `x` is assigned to but never used

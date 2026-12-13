@@ -1,0 +1,36 @@
+version = 1
+
+[js]
+package-manager = "bun"
+check = "biome"
+typecheck = "tsc"
+test = "script"
+
+[[js.scope]]
+path = "web"
+
+[python]
+manager = "uv"
+check = "ruff"
+typecheck = "none"
+test = "pytest"
+
+[[python.scope]]
+path = "tools"
+
+[go]
+fmt = true
+lint = "golangci-lint"
+test = true
+vuln = true
+
+[[go.scope]]
+path = "api"
+
+[repo]
+commits = "none"
+actions = []
+shell = []
+toml = "none"
+typos = false
+deps = "none"

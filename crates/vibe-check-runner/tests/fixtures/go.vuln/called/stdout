@@ -1,0 +1,256 @@
+{
+  "config": {
+    "protocol_version": "v1.0.0",
+    "scanner_name": "govulncheck",
+    "scanner_version": "v1.11.0",
+    "db": "https://vuln.go.dev",
+    "db_last_modified": "2026-12-11T21:51:05Z",
+    "go_version": "go1.27.4",
+    "scan_level": "symbol",
+    "scan_mode": "source"
+  }
+}
+{
+  "SBOM": {
+    "go_version": "go1.27.4",
+    "modules": [
+      {
+        "path": "example.com/vuln"
+      },
+      {
+        "path": "golang.org/x/text",
+        "version": "v0.3.5"
+      },
+      {
+        "path": "stdlib",
+        "version": "v1.27.4"
+      }
+    ],
+    "roots": [
+      "example.com/vuln"
+    ]
+  }
+}
+{
+  "progress": {
+    "message": "Fetching vulnerabilities from the database..."
+  }
+}
+{
+  "progress": {
+    "message": "Checking the code against the vulnerabilities..."
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7037",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7038",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7038",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7039",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7049",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7051",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7051",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7052",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-7052",
+    "fixed_version": "v1.27.5",
+    "trace": [
+      {
+        "module": "stdlib",
+        "version": "v1.27.4"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2021-0113",
+    "fixed_version": "v0.3.7",
+    "trace": [
+      {
+        "module": "golang.org/x/text",
+        "version": "v0.3.5"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2022-1059",
+    "fixed_version": "v0.3.8",
+    "trace": [
+      {
+        "module": "golang.org/x/text",
+        "version": "v0.3.5"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-5970",
+    "fixed_version": "v0.39.0",
+    "trace": [
+      {
+        "module": "golang.org/x/text",
+        "version": "v0.3.5"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2026-6629",
+    "fixed_version": "v0.41.0",
+    "trace": [
+      {
+        "module": "golang.org/x/text",
+        "version": "v0.3.5"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2021-0113",
+    "fixed_version": "v0.3.7",
+    "trace": [
+      {
+        "module": "golang.org/x/text",
+        "version": "v0.3.5",
+        "package": "golang.org/x/text/language"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2022-1059",
+    "fixed_version": "v0.3.8",
+    "trace": [
+      {
+        "module": "golang.org/x/text",
+        "version": "v0.3.5",
+        "package": "golang.org/x/text/language"
+      }
+    ]
+  }
+}
+{
+  "finding": {
+    "osv": "GO-2021-0113",
+    "fixed_version": "v0.3.7",
+    "trace": [
+      {
+        "module": "golang.org/x/text",
+        "version": "v0.3.5",
+        "package": "golang.org/x/text/language",
+        "function": "Parse",
+        "position": {
+          "filename": "language/parse.go",
+          "offset": 1121,
+          "line": 33,
+          "column": 6
+        }
+      },
+      {
+        "module": "example.com/vuln",
+        "package": "example.com/vuln",
+        "function": "main",
+        "position": {
+          "filename": "main.go",
+          "offset": 101,
+          "line": 10,
+          "column": 24
+        }
+      }
+    ]
+  }
+}

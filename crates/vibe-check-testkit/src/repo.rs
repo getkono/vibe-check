@@ -113,6 +113,38 @@ impl TestRepo {
         std::fs::write(&full, contents.as_ref()).expect("write fixture file");
     }
 
+    /// Copy the fixture repository `fixtures/<name>/` of this crate into the
+    /// repository root, uncommitted: `js`, `python`, `go` or `mixed`. Each is
+    /// a real project that passes its pinned tools, with the
+    /// `vibe-check.toml` that configures it.
+    ///
+    /// # Panics
+    /// Panics if the fixture does not exist or cannot be read.
+    pub fn copy_fixture(&self, name: &str) {
+        let source = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join(name);
+        assert!(source.is_dir(), "no fixture repository at {source}");
+        let mut pending = vec![source.clone()];
+        while let Some(dir) = pending.pop() {
+            let mut entries: Vec<Utf8PathBuf> = dir
+                .read_dir_utf8()
+                .expect("read fixture directory")
+                .map(|e| e.expect("read fixture entry").into_path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let relative = path.strip_prefix(&source).expect("under the fixture");
+                    let contents = std::fs::read_to_string(&path).expect("read fixture file");
+                    self.write(relative, contents);
+                }
+            }
+        }
+    }
+
     /// Delete a file.
     ///
     /// # Panics

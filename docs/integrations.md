@@ -44,18 +44,18 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | Check | Ecosystem | What it does | Tools | Findings | Baseline |
 |---|---|---|---|---|---|
 | `go.fmt` | go | gofmt | `go` | `path-list` |  |
-| `go.lint` | go | golangci-lint | `golangci-lint` | `located` |  |
-| `go.test` | go | go test | `go` | `exit-code` |  |
-| `go.vuln` | go | govulncheck | `govulncheck` | `exit-code` | yes |
-| `js.biome` | js | biome format and lint | `biome` | `exit-code` |  |
+| `go.lint` | go | golangci-lint | `golangci-lint` | `golangci-lint` |  |
+| `go.test` | go | go test | `go` | `go-test` |  |
+| `go.vuln` | go | govulncheck, called vulnerabilities only | `govulncheck` | `govulncheck` | yes |
+| `js.biome` | js | biome format and lint | `biome` | `biome` |  |
 | `js.install` | js | frozen-lockfile install | `bun`, `npm`, `pnpm` | `exit-code` |  |
 | `js.test` | js | the package's test script | `bun`, `npm`, `pnpm` | `exit-code` |  |
-| `js.typecheck` | js | tsc --noEmit | `bun`, `npm`, `pnpm` | `exit-code` |  |
-| `python.format` | python | ruff format | `ruff` | `exit-code` |  |
-| `python.lint` | python | ruff check | `ruff` | `located` |  |
+| `js.typecheck` | js | tsc --noEmit | `bun`, `npm`, `pnpm` | `tsc` |  |
+| `python.format` | python | ruff format | `ruff` | `ruff` |  |
+| `python.lint` | python | ruff check | `ruff` | `ruff` |  |
 | `python.sync` | python | uv sync --locked | `uv` | `exit-code` |  |
-| `python.test` | python | pytest | `uv` | `exit-code` |  |
-| `python.typecheck` | python | type check | `uv` | `exit-code` |  |
+| `python.test` | python | pytest | `uv` | `pytest` |  |
+| `python.typecheck` | python | type check | `uv` | `located-errors`, `pyright` |  |
 | `repo.actionlint` | repo | actionlint on workflows | `actionlint` | `located` |  |
 | `repo.commits` | repo | conventional commits on the pull request | `convco` | `convco` |  |
 | `repo.dependable` | repo | dependable vulnerability scan | `dependable` | `dependable` | yes |

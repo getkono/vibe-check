@@ -103,7 +103,7 @@ impl Step {
 }
 
 /// How a check's output becomes findings.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFormat {
     /// No findings are extracted; the exit code alone decides.
@@ -111,6 +111,10 @@ pub enum OutputFormat {
     /// `path:line[:col]: message [rule]` lines on stdout or stderr; the
     /// trailing `[rule]` is optional.
     Located,
+    /// [`Self::Located`] lines whose message opens `error:` or `error[`:
+    /// mypy's and ty's, which print non-failing `warning` and `note` lines in
+    /// the same shape.
+    LocatedErrors,
     /// Every non-empty stdout line is a path that needs attention.
     PathList,
     /// SARIF 2.1.0 on stdout.
@@ -128,6 +132,22 @@ pub enum OutputFormat {
     Convco,
     /// dependable's `check --format json` document.
     Dependable,
+    /// biome's `--reporter=github` workflow-command lines.
+    Biome,
+    /// tsc's `path(line,col): error TSnnnn: message` lines.
+    Tsc,
+    /// ruff's `--output-format json` array, from `check` and `format --check`.
+    Ruff,
+    /// pyright's `--outputjson` document.
+    Pyright,
+    /// pytest's short test summary: `FAILED` and `ERROR` lines.
+    Pytest,
+    /// golangci-lint's `--output.json.path=stdout` document.
+    GolangciLint,
+    /// `go test`'s `--- FAIL:` and `FAIL <package>` lines.
+    GoTest,
+    /// govulncheck's `-format json` message stream.
+    Govulncheck,
 }
 
 impl OutputFormat {
@@ -137,6 +157,7 @@ impl OutputFormat {
         match self {
             Self::ExitCode => "exit-code",
             Self::Located => "located",
+            Self::LocatedErrors => "located-errors",
             Self::PathList => "path-list",
             Self::Sarif => "sarif",
             Self::CargoJson => "cargo-json",
@@ -145,6 +166,14 @@ impl OutputFormat {
             Self::Taplo => "taplo",
             Self::Convco => "convco",
             Self::Dependable => "dependable",
+            Self::Biome => "biome",
+            Self::Tsc => "tsc",
+            Self::Ruff => "ruff",
+            Self::Pyright => "pyright",
+            Self::Pytest => "pytest",
+            Self::GolangciLint => "golangci-lint",
+            Self::GoTest => "go-test",
+            Self::Govulncheck => "govulncheck",
         }
     }
 }
@@ -668,18 +697,24 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "js.biome",
                 "biome format and lint",
-                vec![Step::new("biome", "biome", &["ci", "."])],
+                vec![Step::new(
+                    "biome",
+                    "biome",
+                    &["ci", "--reporter=github", "--colors=off", "."],
+                )],
                 js_inputs(),
             );
+            def.output = OutputFormat::Biome;
             def.fix = vec![Step::new("biome", "biome", &["check", "--write", "."])];
         }
         if js.typecheck == JsTypecheck::Tsc {
             let def = b.add(
                 "js.typecheck",
                 "tsc --noEmit",
-                vec![Step::new(pm, pm, exec).lits(&["tsc", "--noEmit"])],
+                vec![Step::new(pm, pm, exec).lits(&["tsc", "--noEmit", "--pretty", "false"])],
                 all_files(),
             );
+            def.output = OutputFormat::Tsc;
             def.requires = vec![install_id.clone()];
         }
         if js.test == JsTest::Script {
@@ -722,9 +757,14 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "python.format",
                 "ruff format",
-                vec![Step::new("ruff", "ruff", &["format", "--check"])],
+                vec![Step::new(
+                    "ruff",
+                    "ruff",
+                    &["format", "--check", "--output-format", "json"],
+                )],
                 inputs(),
             );
+            def.output = OutputFormat::Ruff;
             def.fix = vec![Step::new("ruff", "ruff", &["format"])];
             let def = b.add(
                 "python.lint",
@@ -732,35 +772,53 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
                 vec![Step::new(
                     "ruff",
                     "ruff",
-                    &["check", "--output-format", "concise"],
+                    &["check", "--output-format", "json"],
                 )],
                 inputs(),
             );
-            def.output = OutputFormat::Located;
+            def.output = OutputFormat::Ruff;
             def.fix = vec![Step::new("ruff", "ruff", &["check", "--fix"])];
         }
-        let typecheck: Option<&[&str]> = match py.typecheck {
+        // mypy's `path:line: error: message  [code]` and ty's concise
+        // `path:line:col: error[rule] message` are both located lines, read
+        // for their errors only: the `warning` and `note` lines printed in
+        // the same shape do not fail the run, and a new one must not block
+        // a run whose every error is pre-existing. pyright has no line
+        // format, only its JSON document.
+        let typecheck: Option<(&[&str], OutputFormat)> = match py.typecheck {
             PythonTypecheck::None => None,
-            PythonTypecheck::Mypy => Some(&["run", "mypy", "."]),
-            PythonTypecheck::Pyright => Some(&["run", "pyright"]),
-            PythonTypecheck::Ty => Some(&["run", "ty", "check"]),
+            PythonTypecheck::Mypy => Some((
+                &["run", "mypy", "--no-color-output", "."],
+                OutputFormat::LocatedErrors,
+            )),
+            PythonTypecheck::Pyright => {
+                Some((&["run", "pyright", "--outputjson"], OutputFormat::Pyright))
+            }
+            PythonTypecheck::Ty => Some((
+                &["run", "ty", "check", "--output-format", "concise"],
+                OutputFormat::LocatedErrors,
+            )),
         };
-        if let Some(args) = typecheck {
+        if let Some((args, output)) = typecheck {
             let def = b.add(
                 "python.typecheck",
                 "type check",
                 vec![Step::new("uv", "uv", args)],
                 all_files(),
             );
+            def.output = output;
             def.requires = vec![sync_id.clone()];
         }
         if py.test == PythonTest::Pytest {
             let def = b.add(
                 "python.test",
                 "pytest",
-                vec![Step::new("uv", "uv", &["run", "pytest"])],
+                // `-rfE` keeps the short summary's FAILED and ERROR lines,
+                // which the parser reads, whatever `addopts` says.
+                vec![Step::new("uv", "uv", &["run", "pytest", "-rfE"])],
                 all_files(),
             );
+            def.output = OutputFormat::Pytest;
             def.requires = vec![sync_id.clone()];
         }
         defs.append(&mut b.defs);
@@ -796,10 +854,29 @@ fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
             let def = b.add(
                 "go.lint",
                 "golangci-lint",
-                vec![Step::new("golangci-lint", "golangci-lint", &["run"])],
+                vec![Step::new(
+                    "golangci-lint",
+                    "golangci-lint",
+                    // JSON on stdout for the parser, the text report on
+                    // stderr for the log; absolute paths, because by default
+                    // they are relative to the config file, which may sit
+                    // above the scope. No per-linter or per-text issue caps:
+                    // an issue the tool does not print cannot be told apart
+                    // from one on the merge base, so a baseline would pass
+                    // a run whose new issue was the one cut.
+                    &[
+                        "run",
+                        "--output.json.path=stdout",
+                        "--output.text.path=stderr",
+                        "--path-mode=abs",
+                        "--show-stats=false",
+                        "--max-issues-per-linter=0",
+                        "--max-same-issues=0",
+                    ],
+                )],
                 all_files(),
             );
-            def.output = OutputFormat::Located;
+            def.output = OutputFormat::GolangciLint;
             def.fix = vec![Step::new(
                 "golangci-lint",
                 "golangci-lint",
@@ -807,20 +884,29 @@ fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
             )];
         }
         if go.test {
-            b.add(
+            let def = b.add(
                 "go.test",
                 "go test",
                 vec![Step::new("go", "go", &["test", "./..."])],
                 all_files(),
             );
+            def.output = OutputFormat::GoTest;
         }
         if go.vuln {
             let def = b.add(
                 "go.vuln",
-                "govulncheck",
-                vec![Step::new("govulncheck", "govulncheck", &["./..."])],
+                "govulncheck, called vulnerabilities only",
+                vec![Step::new(
+                    "govulncheck",
+                    "govulncheck",
+                    &["-format", "json", "./..."],
+                )],
                 Inputs::Uncacheable,
             );
+            def.output = OutputFormat::Govulncheck;
+            // govulncheck exits 0 under `-format json` whatever it found:
+            // the findings decide.
+            def.pass_when = PassWhen::ExitZeroAndNoFindings;
             def.baseline_default = true;
         }
         defs.append(&mut b.defs);
@@ -1236,6 +1322,57 @@ command = ["cargo", "run", "--", "schema"]
             find("repo.dependable").steps[0]
                 .display()
                 .ends_with("--fail-on vulnerable")
+        );
+        // govulncheck exits 0 under `-format json` whatever it found.
+        let defs = build(&Config::parse("version = 1\n[go]\n").unwrap());
+        let vuln = defs.iter().find(|d| d.check == "go.vuln").unwrap();
+        assert_eq!(vuln.pass_when, PassWhen::ExitZeroAndNoFindings);
+        assert_eq!(vuln.output, OutputFormat::Govulncheck);
+        assert!(vuln.baseline_default);
+    }
+
+    #[test]
+    fn golangci_lint_prints_every_issue() {
+        // Its default caps (50 per linter, 3 per text) hide issues, and a
+        // hidden new issue would pass under a baseline.
+        let defs = build(&Config::parse("version = 1\n[go]\n").unwrap());
+        let lint = defs.iter().find(|d| d.check == "go.lint").unwrap();
+        let argv = lint.steps[0].display();
+        assert!(argv.contains("--max-issues-per-linter=0"), "{argv}");
+        assert!(argv.contains("--max-same-issues=0"), "{argv}");
+    }
+
+    #[test]
+    fn each_python_type_checker_is_read_in_its_own_format() {
+        let output = |typecheck: &str| {
+            let config = format!("version = 1\n[python]\ntypecheck = \"{typecheck}\"\n");
+            let defs = build(&Config::parse(&config).unwrap());
+            let def = defs
+                .into_iter()
+                .find(|d| d.check == "python.typecheck")
+                .unwrap();
+            (def.output, def.steps[0].display())
+        };
+        assert_eq!(
+            output("mypy"),
+            (
+                OutputFormat::LocatedErrors,
+                "uv run mypy --no-color-output .".to_owned()
+            )
+        );
+        assert_eq!(
+            output("pyright"),
+            (
+                OutputFormat::Pyright,
+                "uv run pyright --outputjson".to_owned()
+            )
+        );
+        assert_eq!(
+            output("ty"),
+            (
+                OutputFormat::LocatedErrors,
+                "uv run ty check --output-format concise".to_owned()
+            )
         );
     }
 

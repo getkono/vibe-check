@@ -1,0 +1,15 @@
+version = 1
+
+[js]
+package-manager = "bun"
+check = "biome"
+typecheck = "tsc"
+test = "script"
+
+[repo]
+commits = "none"
+actions = []
+shell = []
+toml = "none"
+typos = false
+deps = "none"

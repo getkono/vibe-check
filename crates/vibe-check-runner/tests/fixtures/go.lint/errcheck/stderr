@@ -1,0 +1,3 @@
+/repo/pkg/calc/calc.go:6:11: Error return value of `os.Remove` is not checked (errcheck)
+	os.Remove("x")
+	         ^
