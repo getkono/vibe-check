@@ -61,8 +61,24 @@ const UV: &str = r#"case "$1" in
   *) exit 64 ;;
 esac"#;
 
-/// ruff: everything is formatted and clean.
+/// ruff: everything is formatted, and `ruff check` reports each `.py` file
+/// with an `import os` line by absolute path, as `--output-format json`
+/// does. A `ruff-broken` file at the root makes `ruff check` fail with no
+/// output, as a run that could not read the project does.
 const RUFF: &str = r#"if [ "$1" = "--version" ]; then echo "ruff 0.0.0-stub"; exit 0; fi
+if [ "$1" = "check" ]; then
+  [ -e ruff-broken ] && exit 2
+  found=$(grep -rlx --include='*.py' 'import os' . | sed 's|^\./||' | sort)
+  if [ -n "$found" ]; then
+    sep='['
+    for f in $found; do
+      printf '%s{"code":"F401","message":"`os` imported but unused","filename":"%s/%s","location":{"row":1,"column":8}}' "$sep" "$(pwd)" "$f"
+      sep=','
+    done
+    echo ']'
+    exit 1
+  fi
+fi
 echo '[]'"#;
 
 /// go: `go test` fails when a test named `TestBroken` exists.
@@ -104,6 +120,8 @@ struct Fixture {
     /// `PATH` for the run: the stubs, then the host's `/usr/bin:/bin`
     /// unless [`Fixture::without_host_path`] narrowed it.
     path: String,
+    /// `TMPDIR` for the run, where [`Fixture::symlinked_tmpdir`] set one.
+    tmpdir: Option<camino::Utf8PathBuf>,
 }
 
 impl Fixture {
@@ -132,7 +150,31 @@ impl Fixture {
             stubs,
             home: tempfile::tempdir().unwrap(),
             path,
+            tmpdir: None,
         }
+    }
+
+    /// The fixture `name` with `config` appended to its `vibe-check.toml`,
+    /// committed on `master`.
+    fn configured(name: &str, config: &str) -> Self {
+        let mut f = Self::new(name);
+        let toml = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+        f.repo.write("vibe-check.toml", format!("{toml}{config}"));
+        f.repo.commit("chore: configure");
+        f
+    }
+
+    /// Run with `TMPDIR` reached through a symlink, as on a host whose
+    /// temporary directory is linked elsewhere (macOS's `/var` is
+    /// `/private/var`): the merge-base checkout is made under it, and the
+    /// tools there report real paths.
+    fn symlinked_tmpdir(&mut self) {
+        let home = Utf8Path::from_path(self.home.path()).unwrap();
+        let real = home.join("real-tmp");
+        std::fs::create_dir(&real).unwrap();
+        let link = home.join("tmp");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        self.tmpdir = Some(link);
     }
 
     /// Narrow `PATH` to the stub directory alone, with links to the few
@@ -153,11 +195,16 @@ impl Fixture {
 
     fn vibe_check(&self, args: &[&str]) -> Output {
         let home = Utf8Path::from_path(self.home.path()).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_vibe-check"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vibe-check"));
+        command
             .env_clear()
             .env("PATH", &self.path)
             .env("HOME", home.as_str())
-            .env("XDG_CACHE_HOME", home.join("cache").as_str())
+            .env("XDG_CACHE_HOME", home.join("cache").as_str());
+        if let Some(tmpdir) = &self.tmpdir {
+            command.env("TMPDIR", tmpdir.as_str());
+        }
+        command
             .current_dir(self.repo.root())
             .args(args)
             .output()
@@ -544,4 +591,109 @@ fn an_untouched_scope_is_served_from_the_cache() {
         ["go.fmt@api", "python.format@tools", "python.lint@tools"]
     );
     assert_eq!(result(&third, "js.biome@web")["outcome"], "pass");
+}
+
+/// `src/index.ts` with a `debugger` statement biome reports.
+const DEBUGGER_TS: &str =
+    "export function add(a: number, b: number): number {\n\tdebugger;\n\treturn a + b;\n}\n";
+
+#[test]
+fn a_biome_finding_already_on_the_merge_base_is_pre_existing_under_a_symlinked_tmpdir() {
+    let mut f = Fixture::configured("js", "\n[baseline]\n\"js.biome\" = true\n");
+    f.symlinked_tmpdir();
+    f.repo.write("src/index.ts", DEBUGGER_TS);
+    f.repo.commit("feat: a debugger statement on master");
+    f.repo.branch("feature");
+    f.repo.write("README.md", "unrelated\n");
+    f.repo.commit("docs: unrelated");
+    let (code, report) = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code, 0, "{report}");
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "pre-existing", "{biome}");
+    assert_eq!(
+        findings(biome),
+        [(
+            "src/index.ts".to_owned(),
+            "lint/suspicious/noDebugger".to_owned(),
+            true
+        )]
+    );
+
+    // A second one the pull request adds blocks, and the summary says the
+    // baseline ran and what it matched.
+    f.repo.write("src/other.ts", "debugger;\n");
+    f.repo.commit("feat: another debugger statement");
+    let (code, report) = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "fail", "{biome}");
+    let summary = biome["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("baseline ran: 1 of 2 finding(s) already on the merge base"),
+        "{summary}"
+    );
+    assert_eq!(
+        findings(biome),
+        [
+            (
+                "src/index.ts".to_owned(),
+                "lint/suspicious/noDebugger".to_owned(),
+                true
+            ),
+            (
+                "src/other.ts".to_owned(),
+                "lint/suspicious/noDebugger".to_owned(),
+                false
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_ruff_finding_already_on_the_merge_base_is_pre_existing_under_a_symlinked_tmpdir() {
+    let mut f = Fixture::configured("python", "\n[baseline]\n\"python.lint\" = true\n");
+    f.symlinked_tmpdir();
+    f.repo.write("src/fixture_py/io.py", "import os\n");
+    f.repo.commit("feat: an unused import on master");
+    f.repo.branch("feature");
+    f.repo.write("README.md", "unrelated\n");
+    f.repo.commit("docs: unrelated");
+    let (code, report) = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code, 0, "{report}");
+    let lint = result(&report, "python.lint");
+    assert_eq!(lint["outcome"], "pre-existing", "{lint}");
+    assert_eq!(
+        findings(lint),
+        [("src/fixture_py/io.py".to_owned(), "F401".to_owned(), true)]
+    );
+}
+
+#[test]
+fn a_merge_base_run_that_fails_with_no_finding_leaves_the_baseline_unavailable() {
+    // As in a merge base that cannot build because a submodule it needs is
+    // not checked out there: its run fails, and nothing in its output says
+    // which head findings are old.
+    let mut f = Fixture::configured("python", "\n[baseline]\n\"python.lint\" = true\n");
+    f.repo.write("src/fixture_py/io.py", "import os\n");
+    f.repo.write("ruff-broken", "");
+    f.repo
+        .commit("feat: an unused import on a master ruff cannot read");
+    f.repo.branch("feature");
+    f.repo.remove("ruff-broken");
+    f.repo.commit("fix: let ruff read the project");
+    let (code, report) = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let lint = result(&report, "python.lint");
+    assert_eq!(lint["outcome"], "error", "{lint}");
+    let summary = lint["summary"].as_str().unwrap();
+    assert!(
+        summary.contains(
+            "baseline unavailable: the merge base run failed with no finding read from its output"
+        ),
+        "{summary}"
+    );
+    assert_eq!(
+        findings(lint),
+        [("src/fixture_py/io.py".to_owned(), "F401".to_owned(), false)]
+    );
 }

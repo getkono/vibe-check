@@ -686,7 +686,7 @@ fn a_baseline_whose_merge_base_lacks_the_tsconfig_is_unavailable_and_the_head_bl
     let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
     assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
     let result = result_of(&out, "js.typecheck");
-    assert_eq!(result["outcome"], "fail", "{result}");
+    assert_eq!(result["outcome"], "error", "{result}");
     let summary = result["summary"].as_str().unwrap();
     assert!(summary.contains("baseline unavailable"), "{summary}");
     assert!(summary.contains("no `tsconfig.json`"), "{summary}");

@@ -335,6 +335,22 @@ fn incomparable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
     None
 }
 
+/// Why a merge-base run says nothing about which head findings are new, if
+/// it does not: it errored, or it failed without a finding read from it
+/// while the head has findings (a base that cannot build, say, because a
+/// submodule it needs is not checked out there). Treated as an empty base,
+/// either would call every head finding new without saying why.
+fn unavailable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
+    match base.outcome {
+        Outcome::Error => Some(format!("the merge base run errored ({})", base.summary)),
+        Outcome::Fail if base.findings.is_empty() && !head.findings.is_empty() => Some(format!(
+            "the merge base run failed with no finding read from its output ({})",
+            base.summary
+        )),
+        _ => None,
+    }
+}
+
 impl Engine {
     fn head_sha(&self) -> Option<&str> {
         self.prepared.head.as_ref().map(|h| h.sha.as_str())
@@ -654,8 +670,15 @@ impl Engine {
                     .ok_or_else(|| "no merge base".to_owned())?;
                 let dir =
                     tempfile::tempdir().map_err(|e| format!("no temporary directory: {e}"))?;
+                // Canonical, as the head root is: a tool reports the real
+                // path of the directory it runs in, and with `TMPDIR` reached
+                // through a symlink (or macOS's `/var` → `/private/var`) a
+                // path under the symlink would not prefix it, so no
+                // merge-base finding would ever match a head one.
                 let at = Utf8Path::from_path(dir.path())
                     .ok_or_else(|| "temporary directory is not UTF-8".to_owned())?
+                    .canonicalize_utf8()
+                    .map_err(|e| format!("cannot resolve the temporary directory: {e}"))?
                     .join("base");
                 let root = self.prepared.root.clone();
                 let target = at.clone();
@@ -672,11 +695,16 @@ impl Engine {
             .clone()
     }
 
+    /// Compare a head failure with the same check on the merge base. A
+    /// baseline that cannot be established (no merge-base checkout, a base
+    /// run that errored, or one that failed with no finding read from it
+    /// while the head has some) is an error, never an empty base that
+    /// would call every finding new without saying so.
     async fn baseline(&self, def: &CheckDef, head: &StepsOutcome, result: &mut CheckResult) {
         let tree = match self.base_tree().await {
             Ok(tree) => tree,
             Err(e) => {
-                result.summary = format!("{}; baseline unavailable: {e}", result.summary);
+                result.baseline_unavailable(&e);
                 return;
             }
         };
@@ -693,7 +721,7 @@ impl Engine {
         let at_base: BTreeSet<Utf8PathBuf> = match listed {
             Ok(files) => files.into_iter().collect(),
             Err(e) => {
-                result.summary = format!("{}; baseline unavailable: {e}", result.summary);
+                result.baseline_unavailable(&e);
                 return;
             }
         };
@@ -709,18 +737,12 @@ impl Engine {
             return;
         }
         let base = self.run_steps(def, false, &tree, &files).await;
-        match base.outcome {
-            Outcome::Error => {
-                result.summary = format!(
-                    "{}; baseline unavailable: the merge base run errored ({})",
-                    result.summary, base.summary
-                );
-            }
-            _ => {
-                let reason = incomparable(head, &base);
-                result.apply_baseline(&fingerprint_counts(&base.findings), reason.as_deref());
-            }
+        if let Some(why) = unavailable(head, &base) {
+            result.baseline_unavailable(&why);
+            return;
         }
+        let reason = incomparable(head, &base);
+        result.apply_baseline(&fingerprint_counts(&base.findings), reason.as_deref());
     }
 
     async fn run_check(
@@ -1049,13 +1071,20 @@ async fn install_rust_toolchain(
 
 /// Run every planned check and build the report.
 pub async fn run(
-    prepared: Prepared,
+    mut prepared: Prepared,
     provisioner: Provisioner,
     exec: Arc<dyn Exec>,
     cache: ResultCache,
     options: RunOptions,
 ) -> Report {
     let stopwatch = Stopwatch::start();
+    // Tools report the real path of the directory they run in, and a
+    // finding's path is made repository-relative by stripping the root, so
+    // the root must be real too (the merge-base checkout is made the same
+    // way). A root that cannot be resolved is kept as given: git found it.
+    if let Ok(real) = prepared.root.canonicalize_utf8() {
+        prepared.root = real;
+    }
     let jobs = options.jobs.max(1);
     let mut notices = prepared.notices.clone();
     if provisioner.mode == Provision::Path {
@@ -1229,6 +1258,35 @@ mod tests {
         passed.outcome = Outcome::Pass;
         passed.failed_at = None;
         assert!(incomparable(&failed(0, 1, false), &passed).is_some());
+    }
+
+    #[test]
+    fn a_base_run_with_nothing_to_compare_is_unavailable() {
+        let finding = Finding::new("c", Some("a".into()), None, None, "x".into());
+        let mut head = failed(0, 1, false);
+        head.findings = vec![finding.clone()];
+
+        // Failed with no finding read: nothing says which head finding is new.
+        assert!(unavailable(&head, &failed(0, 1, false)).is_some());
+        assert!(unavailable(&head, &failed(1, 101, false)).is_some());
+        let errored = StepsOutcome::error("no tool".to_owned(), String::new());
+        assert!(unavailable(&head, &errored).is_some());
+
+        // A base that passed, or failed with findings of its own, compares.
+        let mut passed = failed(0, 0, false);
+        passed.outcome = Outcome::Pass;
+        passed.failed_at = None;
+        assert_eq!(unavailable(&head, &passed), None);
+        let mut with_findings = failed(0, 1, false);
+        with_findings.findings = vec![finding];
+        assert_eq!(unavailable(&head, &with_findings), None);
+
+        // A head failure without findings is not compared finding for
+        // finding at all, so a base like it is not unavailable either.
+        assert_eq!(
+            unavailable(&failed(0, 1, false), &failed(0, 1, false)),
+            None
+        );
     }
 
     #[test]
