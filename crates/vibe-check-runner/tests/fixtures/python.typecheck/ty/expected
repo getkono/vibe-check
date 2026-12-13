@@ -1,0 +1,1 @@
+src/fx/__init__.py:5 [-] error[invalid-assignment] Object of type `Literal["s"]` is not assignable to `int`

@@ -11,8 +11,10 @@
 //! problem on the merge base and on the head is recognised as one problem.
 //!
 //! Generic line formats live here; tool-specific ones live in `parse/cargo.rs`
-//! (rustc, clippy, rustdoc, nextest, libtest, cargo-deny) and `parse/repo.rs`
-//! (taplo, convco, dependable).
+//! (rustc, clippy, rustdoc, nextest, libtest, cargo-deny), `parse/repo.rs`
+//! (taplo, convco, dependable), `parse/js.rs` (biome, tsc),
+//! `parse/python.rs` (ruff, pyright, pytest) and `parse/go.rs`
+//! (golangci-lint, `go test`, govulncheck).
 
 use std::collections::BTreeSet;
 
@@ -21,6 +23,9 @@ use vibe_check_core::catalogue::OutputFormat;
 use vibe_check_core::result::Finding;
 
 mod cargo;
+mod go;
+mod js;
+mod python;
 mod repo;
 
 /// Findings kept per check.
@@ -196,6 +201,14 @@ fn located_line(line: &str) -> Option<(&str, u32, &str)> {
     (!message.is_empty()).then_some((path, line_no, message))
 }
 
+/// Whether a located message is an error: mypy's `error: …` or ty's
+/// `error[rule] …`, never a `warning` or `note`.
+fn is_error(message: &str) -> bool {
+    message
+        .strip_prefix("error")
+        .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('['))
+}
+
 /// Parse a check's output.
 #[must_use]
 pub fn findings(
@@ -212,9 +225,12 @@ pub fn findings(
     let mut out = Vec::new();
     match format {
         OutputFormat::ExitCode => {}
-        OutputFormat::Located => {
+        OutputFormat::Located | OutputFormat::LocatedErrors => {
+            let errors_only = format == OutputFormat::LocatedErrors;
             for line in stdout.lines().chain(stderr.lines()) {
-                if let Some((path, line_no, message)) = located_line(line) {
+                if let Some((path, line_no, message)) = located_line(line)
+                    && (!errors_only || is_error(message))
+                {
                     let (message, rule) = split_rule(message);
                     out.push(ctx.finding(Some(path), Some(line_no), rule, message.to_owned()));
                 }
@@ -238,29 +254,55 @@ pub fn findings(
         OutputFormat::Taplo => out = repo::taplo(&ctx, &stdout, &stderr),
         OutputFormat::Convco => out = repo::convco(&ctx, &stdout, &stderr),
         OutputFormat::Dependable => out = repo::dependable(&ctx, &stdout),
+        OutputFormat::Biome => out = js::biome(&ctx, &stdout, &stderr),
+        OutputFormat::Tsc => out = js::tsc(&ctx, &stdout, &stderr),
+        OutputFormat::Ruff => out = python::ruff(&ctx, &stdout),
+        OutputFormat::Pyright => out = python::pyright(&ctx, &stdout),
+        OutputFormat::Pytest => out = python::pytest(&ctx, &stdout, &stderr),
+        OutputFormat::GolangciLint => out = go::golangci_lint(&ctx, &stdout),
+        OutputFormat::GoTest => out = go::go_test(&ctx, &stdout, &stderr),
+        OutputFormat::Govulncheck => out = go::govulncheck(&ctx, &stdout),
     }
     out
 }
 
 /// Whether `stdout` is a document `format` can be read from at all, so that
 /// no findings means the tool found nothing rather than that its output was
-/// unreadable. Only SARIF is one document that can be malformed; a line
-/// format with no matching line is a clean run.
+/// unreadable. This matters only where the findings decide the outcome
+/// (SARIF and govulncheck's stream, whose tools exit 0 over findings); a
+/// line format with no matching line is a clean run.
 #[must_use]
 pub fn readable(format: OutputFormat, stdout: &[u8]) -> bool {
     match format {
         OutputFormat::Sarif => serde_json::from_slice::<serde_json::Value>(stdout)
             .is_ok_and(|doc| doc.get("runs").is_some_and(serde_json::Value::is_array)),
+        OutputFormat::Govulncheck => go::govulncheck_readable(stdout),
         _ => true,
     }
 }
 
 /// A failed check's output as a human reads it: cargo's JSON stream becomes
-/// the diagnostics rustc rendered, and anything else is returned unchanged.
+/// the diagnostics rustc rendered, golangci-lint's one-line document is
+/// dropped (its text report is on stderr), govulncheck's stream of database
+/// records becomes one line per called vulnerability, and anything else is
+/// returned unchanged.
 #[must_use]
 pub fn readable_stdout(format: OutputFormat, stdout: &[u8]) -> Vec<u8> {
     match format {
         OutputFormat::CargoJson => cargo::rendered(&String::from_utf8_lossy(stdout)).into_bytes(),
+        OutputFormat::GolangciLint => Vec::new(),
+        OutputFormat::Govulncheck => {
+            let ctx = Ctx {
+                check: "",
+                root: Utf8Path::new("/"),
+                scope: Utf8Path::new("."),
+            };
+            go::govulncheck(&ctx, &String::from_utf8_lossy(stdout))
+                .iter()
+                .map(|f| format!("{}\n", f.message))
+                .collect::<String>()
+                .into_bytes()
+        }
         _ => stdout.to_vec(),
     }
 }
@@ -350,6 +392,30 @@ mod tests {
                 ("c.rs".into(), 1, None, "absolute".into()),
             ]
         );
+    }
+
+    #[test]
+    fn located_errors_drop_warnings_and_notes() {
+        // mypy's and ty's non-failing lines share the error lines' shape.
+        let found = parse(
+            OutputFormat::LocatedErrors,
+            ".",
+            "a.py:1: error: bad  [assignment]\n\
+             a.py:1: note: See https://mypy.rtfd.io\n\
+             a.py:2:3: error[invalid-assignment] bad\n\
+             a.py:3:1: warning[unused-ignore-comment] unused\n\
+             a.py:4:1: errorish: not an error\n",
+        );
+        let lines: Vec<u32> = found.iter().map(|f| f.line.unwrap()).collect();
+        assert_eq!(lines, [1, 2]);
+        assert_eq!(found[0].rule.as_deref(), Some("assignment"));
+        // The same text read as plain `Located` keeps every line.
+        let all = parse(
+            OutputFormat::Located,
+            ".",
+            "a.py:1: note: n\na.py:3:1: warning[w] w\n",
+        );
+        assert_eq!(all.len(), 2);
     }
 
     #[test]

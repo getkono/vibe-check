@@ -1,0 +1,1 @@
+pkg/calc/calc.go:6 [errcheck] Error return value of `os.Remove` is not checked

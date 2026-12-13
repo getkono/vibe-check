@@ -1,0 +1,30 @@
+{
+    "version": "1.1.414",
+    "time": "1797130652552",
+    "generalDiagnostics": [
+        {
+            "file": "/repo/src/fx/__init__.py",
+            "severity": "error",
+            "message": "Type \"Literal['s']\" is not assignable to declared type \"int\"\n  \"Literal['s']\" is not assignable to \"int\"",
+            "range": {
+                "start": {
+                    "line": 4,
+                    "character": 13
+                },
+                "end": {
+                    "line": 4,
+                    "character": 16
+                }
+            },
+            "rule": "reportAssignmentType"
+        }
+    ],
+    "summary": {
+        "filesAnalyzed": 2,
+        "errorCount": 1,
+        "warningCount": 0,
+        "informationCount": 0,
+        "timeInSec": 1.37
+    }
+}
+

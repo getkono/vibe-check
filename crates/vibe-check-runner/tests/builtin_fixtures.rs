@@ -1,10 +1,13 @@
-//! Every builtin Rust and repository-wide check against real tool output.
+//! Every builtin check against real tool output.
 //!
 //! `tests/fixtures/<check>/<case>/` holds the `stdout` and `stderr` the
 //! check's tool printed for a failing input, captured from the pinned
 //! version and with the capture directory rewritten to `/repo`, and
 //! `expected`: one line per finding the check's parser must produce, as
-//! `path:line [rule] message` with `-` for an absent field.
+//! `path:line [rule] message` with `-` for an absent field. Where the
+//! variants of one check read different formats (`python.typecheck` under
+//! mypy, pyright or ty), a case also holds `format`, the output format it
+//! was captured in, and every format needs a case of its own.
 //!
 //! A check whose output is parsed must have at least one case, and every case
 //! must yield at least one finding: a fixture of a failure that parses to
@@ -17,16 +20,27 @@
 //! and review the diff.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use vibe_check_core::catalogue::{self, CheckDef, OutputFormat};
-use vibe_check_core::ecosystem::Ecosystem;
+use vibe_check_core::catalogue::{self, OutputFormat};
 use vibe_check_core::result::Finding;
 use vibe_check_runner::parse;
 
 /// Checks with no parser, and why none is worth having.
 const EXIT_CODE_ONLY: &[(&str, &str)] = &[
+    (
+        "js.install",
+        "an install either resolves the lockfile or does not",
+    ),
+    (
+        "js.test",
+        "the package's own script, run by whatever test runner it names",
+    ),
+    (
+        "python.sync",
+        "a sync either resolves the lockfile or does not",
+    ),
     (
         "rust.coverage",
         "one number against a threshold; the log says which",
@@ -79,33 +93,59 @@ fn render(findings: &[Finding]) -> String {
         .collect()
 }
 
-/// One definition per Rust and repository-wide check id. Freshness checks
-/// are the repository's own commands, so they have no fixed output.
-fn checks() -> BTreeMap<String, CheckDef> {
-    catalogue::every_variant()
-        .into_iter()
-        .filter(|d| matches!(d.ecosystem, Ecosystem::Rust | Ecosystem::Repo))
-        .filter(|d| !d.check.starts_with("repo.freshness."))
-        .map(|d| (d.check.clone(), d))
-        .collect()
+/// Every output format each builtin check reads, across its variants.
+/// Freshness checks are the repository's own commands, so they have no fixed
+/// output.
+fn checks() -> BTreeMap<String, BTreeSet<OutputFormat>> {
+    let mut out: BTreeMap<String, BTreeSet<OutputFormat>> = BTreeMap::new();
+    for def in catalogue::every_variant() {
+        if !def.check.starts_with("repo.freshness.") {
+            out.entry(def.check).or_default().insert(def.output);
+        }
+    }
+    out
+}
+
+fn format_named(name: &str) -> Option<OutputFormat> {
+    checks()
+        .into_values()
+        .flatten()
+        .find(|f| f.as_str() == name)
 }
 
 #[test]
 fn every_parsed_check_matches_its_fixtures() {
     let bless = std::env::var_os("VIBE_CHECK_BLESS").is_some();
     let mut failures = Vec::new();
-    for (id, def) in checks() {
-        if def.output == OutputFormat::ExitCode {
+    for (id, formats) in checks() {
+        let parsed: BTreeSet<OutputFormat> = formats
+            .iter()
+            .copied()
+            .filter(|f| *f != OutputFormat::ExitCode)
+            .collect();
+        if parsed.is_empty() {
             continue;
         }
-        let cases = sorted_dirs(&fixtures().join(&id));
-        if cases.is_empty() {
-            failures.push(format!("{id}: no fixture under tests/fixtures/{id}/"));
-        }
-        for case in cases {
+        let mut covered = BTreeSet::new();
+        for case in sorted_dirs(&fixtures().join(&id)) {
+            let format = match read(&case.join("format")).trim() {
+                "" if parsed.len() == 1 => parsed.first().copied(),
+                "" => {
+                    failures.push(format!(
+                        "{case}: {id} reads several formats; name this case's in `format`"
+                    ));
+                    continue;
+                }
+                name => format_named(name).filter(|f| parsed.contains(f)),
+            };
+            let Some(format) = format else {
+                failures.push(format!("{case}: `format` names no format {id} reads"));
+                continue;
+            };
+            covered.insert(format);
             let found = parse::findings(
-                def.output,
-                &def.check,
+                format,
+                &id,
                 Utf8Path::new(ROOT),
                 Utf8Path::new("."),
                 read(&case.join("stdout")).as_bytes(),
@@ -123,6 +163,12 @@ fn every_parsed_check_matches_its_fixtures() {
                 ));
             }
         }
+        for missing in parsed.difference(&covered) {
+            failures.push(format!(
+                "{id}: no fixture of its `{}` output under tests/fixtures/{id}/",
+                missing.as_str()
+            ));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -130,9 +176,9 @@ fn every_parsed_check_matches_its_fixtures() {
 #[test]
 fn exit_code_checks_are_exactly_the_listed_ones() {
     let actual: Vec<String> = checks()
-        .into_values()
-        .filter(|d| d.output == OutputFormat::ExitCode)
-        .map(|d| d.check)
+        .into_iter()
+        .filter(|(_, formats)| formats.contains(&OutputFormat::ExitCode))
+        .map(|(id, _)| id)
         .collect();
     let listed: Vec<String> = EXIT_CODE_ONLY
         .iter()

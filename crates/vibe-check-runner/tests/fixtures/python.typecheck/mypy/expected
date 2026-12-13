@@ -1,0 +1,1 @@
+src/fx/__init__.py:5 [assignment] error: Incompatible types in assignment (expression has type "str", variable has type "int")

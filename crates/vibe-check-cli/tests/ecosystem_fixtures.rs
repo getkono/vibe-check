@@ -1,0 +1,469 @@
+//! The JS/TS, Python and Go checks, end to end, against the fixture
+//! repositories in `vibe-check-testkit/fixtures`.
+//!
+//! The fixtures are real projects that pass their pinned tools. The tools
+//! here are stubs that behave like the real ones over those projects (same
+//! arguments, same output formats, same exit codes) and react to one marker
+//! each, so a test can turn a check red by editing the tree. The environment
+//! is as hermetic as `fixture_repos.rs`: cleared, stub tools first on `PATH`,
+//! `--tools path`, and a temporary `HOME` and cache.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::process::{Command, Output};
+
+use camino::Utf8Path;
+use vibe_check_testkit::{TestRepo, ToolStubs};
+
+/// bun: installs nothing, runs the test script, and as `bun x tsc` reports
+/// `const x: number = "…"` the way `tsc --pretty false` does.
+const BUN: &str = r#"case "$1" in
+  --version) echo "1.0.0-stub" ;;
+  install) exit 0 ;;
+  x)
+    found=$(grep -rln --include='*.ts' 'number = "' src | sort)
+    [ -z "$found" ] && exit 0
+    for f in $found; do echo "$f(1,7): error TS2322: Type 'string' is not assignable to type 'number'."; done
+    exit 2 ;;
+  run) exit 0 ;;
+  *) exit 64 ;;
+esac"#;
+
+/// biome: `debugger` in a `.ts` file is an error, reported by absolute path
+/// as `--reporter=github` does.
+const BIOME: &str = r#"if [ "$1" = "--version" ]; then echo "Version: stub"; exit 0; fi
+found=$(grep -rln --include='*.ts' debugger . | sed 's|^\./||' | sort)
+[ -z "$found" ] && exit 0
+for f in $found; do
+  echo "::error title=lint/suspicious/noDebugger,file=$(pwd)/$f,line=1,endLine=1,col=1,endColumn=9::This is an unexpected use of the debugger statement."
+done
+exit 1"#;
+
+/// uv: syncs nothing, type-checks clean, and as `uv run pytest` fails every
+/// test file containing `assert False`.
+const UV: &str = r#"case "$1" in
+  --version) echo "uv 0.0.0-stub" ;;
+  sync) exit 0 ;;
+  run)
+    [ "$2" = "pytest" ] || exit 0
+    found=$(grep -rl 'assert False' tests | sort)
+    [ -z "$found" ] && { echo "1 passed"; exit 0; }
+    for f in $found; do echo "FAILED $f::test_broken - assert False"; done
+    exit 1 ;;
+  *) exit 64 ;;
+esac"#;
+
+/// ruff: everything is formatted and clean.
+const RUFF: &str = r#"if [ "$1" = "--version" ]; then echo "ruff 0.0.0-stub"; exit 0; fi
+echo '[]'"#;
+
+/// go: `go test` fails when a test named `TestBroken` exists.
+const GO: &str = r#"case "$1" in
+  version) echo "go version go0.0.0-stub" ;;
+  test)
+    if grep -rq 'func TestBroken' .; then
+      printf -- '--- FAIL: TestBroken (0.00s)\nFAIL\nFAIL\t%s/calc\t0.01s\nFAIL\n' "$(sed -n 's/^module //p' go.mod)"
+      exit 1
+    fi
+    echo "ok"; exit 0 ;;
+  *) exit 64 ;;
+esac"#;
+
+/// gofmt: everything is formatted.
+const GOFMT: &str = "exit 0";
+
+/// golangci-lint: no issues.
+const GOLANGCI_LINT: &str = r#"if [ "$1" = "--version" ]; then echo "golangci-lint has version stub"; exit 0; fi
+echo '{"Issues":[]}'"#;
+
+/// govulncheck: exits 0 under `-format json` whatever it finds, as the real
+/// one does, and reports a called vulnerability when `go.mod` requires the
+/// affected `golang.org/x/text`.
+const GOVULNCHECK: &str = r#"if [ "$1" = "-version" ]; then echo "Scanner: govulncheck@stub"; exit 0; fi
+echo '{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck"}}'
+if grep -q 'golang.org/x/text v0.3.5' go.mod; then
+  echo '{"finding":{"osv":"GO-2021-0113","fixed_version":"v0.3.7","trace":[{"module":"golang.org/x/text","version":"v0.3.5","package":"golang.org/x/text/language","function":"Parse"}]}}'
+fi
+exit 0"#;
+
+/// A requirement on a `golang.org/x/text` with a vulnerability the code calls.
+const VULNERABLE: &str = "\nrequire golang.org/x/text v0.3.5\n";
+
+struct Fixture {
+    repo: TestRepo,
+    stubs: ToolStubs,
+    home: tempfile::TempDir,
+    /// `PATH` for the run: the stubs, then the host's `/usr/bin:/bin`
+    /// unless [`Fixture::without_host_path`] narrowed it.
+    path: String,
+}
+
+impl Fixture {
+    /// The fixture repository `name`, committed on `master`, with every
+    /// stub tool installed.
+    fn new(name: &str) -> Self {
+        let mut repo = TestRepo::init();
+        repo.copy_fixture(name);
+        repo.commit("chore: fixture");
+        let stubs = ToolStubs::new();
+        for (tool, body) in [
+            ("bun", BUN),
+            ("biome", BIOME),
+            ("uv", UV),
+            ("ruff", RUFF),
+            ("go", GO),
+            ("gofmt", GOFMT),
+            ("golangci-lint", GOLANGCI_LINT),
+            ("govulncheck", GOVULNCHECK),
+        ] {
+            stubs.add(tool, body);
+        }
+        let path = stubs.path();
+        Self {
+            repo,
+            stubs,
+            home: tempfile::tempdir().unwrap(),
+            path,
+        }
+    }
+
+    /// Narrow `PATH` to the stub directory alone, with links to the few
+    /// host utilities the stubs and vibe-check call. A host that installs a
+    /// toolchain in `/usr/bin` (GitHub's Ubuntu runners ship Go there) would
+    /// otherwise stand in for a stub a test removed.
+    fn without_host_path(&mut self) {
+        for tool in ["git", "grep", "sed", "sort"] {
+            let host = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|dir| Utf8Path::new(dir).join(tool))
+                .find(|candidate| candidate.exists())
+                .unwrap_or_else(|| panic!("no host {tool} in /usr/bin or /bin"));
+            std::os::unix::fs::symlink(host, self.stubs.dir().join(tool)).unwrap();
+        }
+        self.path = self.stubs.dir().to_string();
+    }
+
+    fn vibe_check(&self, args: &[&str]) -> Output {
+        let home = Utf8Path::from_path(self.home.path()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_vibe-check"))
+            .env_clear()
+            .env("PATH", &self.path)
+            .env("HOME", home.as_str())
+            .env("XDG_CACHE_HOME", home.join("cache").as_str())
+            .current_dir(self.repo.root())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// `vibe-check run ARGS --tools path --format json`, as its report.
+    fn run(&self, args: &[&str]) -> (i32, serde_json::Value) {
+        let mut all = vec!["run"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--tools", "path", "--format", "json"]);
+        let out = self.vibe_check(&all);
+        let report = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "not JSON ({e}): {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (out.status.code().expect("exited normally"), report)
+    }
+}
+
+/// Instance id to outcome.
+fn outcomes(report: &serde_json::Value) -> BTreeMap<String, String> {
+    report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap().to_owned(),
+                r["outcome"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn result<'a>(report: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} in {report}"))
+}
+
+/// `(path, rule, pre_existing)` of each finding of a result.
+fn findings(result: &serde_json::Value) -> Vec<(String, String, bool)> {
+    result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap_or("-").to_owned(),
+                f["rule"].as_str().unwrap_or("-").to_owned(),
+                f["pre_existing"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn each_fixture_plans_its_ecosystems_checks_in_its_scopes() {
+    let expected: [(&str, &[&str]); 4] = [
+        ("js", &["js.biome", "js.install", "js.test", "js.typecheck"]),
+        (
+            "python",
+            &[
+                "python.format",
+                "python.lint",
+                "python.sync",
+                "python.test",
+                "python.typecheck",
+            ],
+        ),
+        ("go", &["go.fmt", "go.lint", "go.test", "go.vuln"]),
+        (
+            "mixed",
+            &[
+                "go.fmt@api",
+                "go.lint@api",
+                "go.test@api",
+                "go.vuln@api",
+                "js.biome@web",
+                "js.install@web",
+                "js.test@web",
+                "js.typecheck@web",
+                "python.format@tools",
+                "python.lint@tools",
+                "python.sync@tools",
+                "python.test@tools",
+            ],
+        ),
+    ];
+    for (name, ids) in expected {
+        let f = Fixture::new(name);
+        let out = f.vibe_check(&["plan", "--format", "json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let planned: Vec<String> = plan
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let check = p["def"]["check"].as_str().unwrap();
+                match p["def"]["scope"].as_str().unwrap() {
+                    "." => check.to_owned(),
+                    scope => format!("{check}@{scope}"),
+                }
+            })
+            .collect();
+        assert_eq!(planned, ids, "{name}");
+    }
+}
+
+#[test]
+fn each_clean_fixture_passes_every_check() {
+    for name in ["js", "python", "go", "mixed"] {
+        let f = Fixture::new(name);
+        let (code, report) = f.run(&["--no-cache"]);
+        let outcomes = outcomes(&report);
+        assert_eq!(code, 0, "{name}: {report}");
+        assert!(!outcomes.is_empty(), "{name}");
+        assert!(
+            outcomes.values().all(|o| o == "pass"),
+            "{name}: {outcomes:?}"
+        );
+    }
+}
+
+#[test]
+fn js_lint_and_type_errors_block_with_located_findings() {
+    let f = Fixture::new("js");
+    f.repo.write(
+        "src/index.ts",
+        "export function add(a: number, b: number): number {\n\tdebugger;\n\treturn a + b;\n}\nconst x: number = \"s\";\n",
+    );
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let biome = result(&report, "js.biome");
+    assert_eq!(biome["outcome"], "fail");
+    assert_eq!(
+        findings(biome),
+        [(
+            "src/index.ts".to_owned(),
+            "lint/suspicious/noDebugger".to_owned(),
+            false
+        )]
+    );
+    let tsc = result(&report, "js.typecheck");
+    assert_eq!(tsc["outcome"], "fail");
+    assert_eq!(
+        findings(tsc),
+        [("src/index.ts".to_owned(), "TS2322".to_owned(), false)]
+    );
+    assert_eq!(result(&report, "js.test")["outcome"], "pass");
+}
+
+#[test]
+fn a_failing_pytest_test_blocks_and_names_its_file() {
+    let f = Fixture::new("python");
+    f.repo.write(
+        "tests/test_broken.py",
+        "def test_broken() -> None:\n    assert False\n",
+    );
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let test = result(&report, "python.test");
+    assert_eq!(test["outcome"], "fail");
+    assert_eq!(
+        findings(test),
+        [(
+            "tests/test_broken.py".to_owned(),
+            "failed".to_owned(),
+            false
+        )]
+    );
+}
+
+#[test]
+fn a_failing_go_test_blocks_and_names_its_package() {
+    let f = Fixture::new("go");
+    f.repo.write(
+        "calc/broken_test.go",
+        "package calc\n\nimport \"testing\"\n\nfunc TestBroken(t *testing.T) { t.Fatal(\"broken\") }\n",
+    );
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let test = result(&report, "go.test");
+    assert_eq!(test["outcome"], "fail");
+    assert_eq!(
+        findings(test),
+        [("-".to_owned(), "example.com/fixture/calc".to_owned(), false)]
+    );
+}
+
+#[test]
+fn a_missing_go_toolchain_blocks_rather_than_passing() {
+    let mut f = Fixture::new("go");
+    f.without_host_path();
+    std::fs::remove_file(f.stubs.dir().join("go")).unwrap();
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let outcomes = outcomes(&report);
+    assert_eq!(outcomes["go.fmt"], "error");
+    assert_eq!(outcomes["go.test"], "error");
+}
+
+#[test]
+fn a_called_vulnerability_already_on_the_merge_base_is_pre_existing() {
+    let mut f = Fixture::new("go");
+    let go_mod = std::fs::read_to_string(f.repo.root().join("go.mod")).unwrap();
+    f.repo.write("go.mod", format!("{go_mod}{VULNERABLE}"));
+    f.repo.commit("build: an affected dependency on master");
+    f.repo.branch("feature");
+    f.repo.write("README.md", "unrelated\n");
+    f.repo.commit("docs: unrelated");
+    let (code, report) = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code, 0, "{report}");
+    let vuln = result(&report, "go.vuln");
+    assert_eq!(vuln["outcome"], "pre-existing");
+    assert_eq!(
+        findings(vuln),
+        [("go.mod".to_owned(), "GO-2021-0113".to_owned(), true)]
+    );
+}
+
+#[test]
+fn a_called_vulnerability_the_pull_request_adds_blocks() {
+    let mut f = Fixture::new("go");
+    f.repo.branch("feature");
+    let go_mod = std::fs::read_to_string(f.repo.root().join("go.mod")).unwrap();
+    f.repo.write("go.mod", format!("{go_mod}{VULNERABLE}"));
+    f.repo.commit("build: an affected dependency");
+    let (code, report) = f.run(&["--base", "master", "--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let vuln = result(&report, "go.vuln");
+    assert_eq!(vuln["outcome"], "fail");
+    assert_eq!(
+        findings(vuln),
+        [("go.mod".to_owned(), "GO-2021-0113".to_owned(), false)]
+    );
+}
+
+#[test]
+fn a_finding_in_one_scope_blocks_only_that_scope() {
+    let f = Fixture::new("mixed");
+    let index = std::fs::read_to_string(f.repo.root().join("web/src/index.ts")).unwrap();
+    f.repo
+        .write("web/src/index.ts", format!("{index}debugger;\n"));
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let failing: Vec<String> = outcomes(&report)
+        .into_iter()
+        .filter(|(_, o)| o != "pass")
+        .map(|(id, o)| format!("{id}={o}"))
+        .collect();
+    assert_eq!(failing, ["js.biome@web=fail"]);
+    assert_eq!(
+        findings(result(&report, "js.biome@web")),
+        [(
+            "web/src/index.ts".to_owned(),
+            "lint/suspicious/noDebugger".to_owned(),
+            false
+        )]
+    );
+}
+
+#[test]
+fn an_untouched_scope_is_served_from_the_cache() {
+    let f = Fixture::new("mixed");
+    let (code, first) = f.run(&[]);
+    assert_eq!(code, 0, "{first}");
+    assert!(outcomes(&first).values().all(|o| o == "pass"), "{first}");
+
+    // Nothing changed: every cacheable check is served from the cache, and
+    // the vulnerability scan, whose database moves without the tree, runs.
+    let (_, second) = f.run(&[]);
+    for (id, outcome) in outcomes(&second) {
+        let want = if id == "go.vuln@api" {
+            "pass"
+        } else {
+            "cached"
+        };
+        assert_eq!(outcome, want, "{id}");
+    }
+
+    // A change in `web` re-runs the checks that read it. Format and lint in
+    // the other scopes read only their own files, so they stay cached;
+    // installs, type checks and tests read the whole repository (a path
+    // dependency may point anywhere), so they run again.
+    let index = std::fs::read_to_string(f.repo.root().join("web/src/index.ts")).unwrap();
+    f.repo.write(
+        "web/src/index.ts",
+        format!("{index}export const one = 1;\n"),
+    );
+    let (code, third) = f.run(&[]);
+    assert_eq!(code, 0, "{third}");
+    let cached: Vec<String> = outcomes(&third)
+        .into_iter()
+        .filter(|(_, o)| o == "cached")
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        cached,
+        ["go.fmt@api", "python.format@tools", "python.lint@tools"]
+    );
+    assert_eq!(result(&third, "js.biome@web")["outcome"], "pass");
+}
