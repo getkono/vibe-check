@@ -94,11 +94,26 @@ impl Fixture {
     }
 
     fn run(&self) -> Report {
-        self.run_with_path(&self.stubs.path())
+        self.run_with_path(&self.stubs.path(), false)
     }
 
-    /// Run with `path` as every check's `PATH`.
-    fn run_with_path(&self, path: &str) -> Report {
+    /// Replace the `cargo` stub with one that runs `body` (after logging
+    /// the call) for every `cargo fmt` invocation.
+    fn cargo_fmt(&self, body: &str) {
+        let warning = WARNING.replace('`', "\\`");
+        let body = body.replace("WARNING", &warning);
+        self.stubs.add(
+            "cargo",
+            &format!(
+                "echo \"cargo $*\" >> {}/log\ncase \"$*\" in\n  --version) echo \"cargo 1.0.0-stub\" \
+                 ;;\n  fmt*) {body} ;;\nesac\nexit 0",
+                self.state()
+            ),
+        );
+    }
+
+    /// Run with `path` as every check's `PATH`, with or without `--fix`.
+    fn run_with_path(&self, path: &str, fix: bool) -> Report {
         let prepared = prepare::prepare(&Request {
             root: self.repo.root().to_owned(),
             select: vec!["rust".to_owned()],
@@ -114,10 +129,10 @@ impl Fixture {
         )
         .unwrap();
         let options = RunOptions {
+            fix,
             jobs: 4,
             timeout: Duration::from_secs(60),
             path_var: Some(path.into()),
-            ..RunOptions::default()
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(engine::run(
@@ -156,6 +171,48 @@ fn nightly_only_options_ignored_on_stable_are_an_error_not_a_pass() {
         f.log()
             .contains(&"cargo fmt --all --check -- --files-with-diff".to_owned()),
         "{:#?}",
+        f.log()
+    );
+}
+
+#[test]
+fn unformatted_files_with_ignored_options_are_an_error_not_a_fail() {
+    let f = Fixture::new("true");
+    // rustfmt found a file to reformat (exit 1, the path on stdout) while
+    // dropping a nightly-only option: the diff is not the configured one.
+    f.cargo_fmt("echo src/lib.rs; echo \"WARNING\" >&2; exit 1");
+    let report = f.run();
+    let fmt = result(&report, "rust.fmt");
+    assert_eq!(fmt.outcome, Outcome::Error, "{report:#?}");
+    assert!(
+        fmt.summary
+            .contains("`imports_granularity = Crate` (nightly-only)"),
+        "{}",
+        fmt.summary
+    );
+    assert!(fmt.findings.is_empty(), "{:#?}", fmt.findings);
+}
+
+#[test]
+fn a_fix_step_that_ignores_options_is_an_error() {
+    let f = Fixture::new("true");
+    // The fix step (`cargo fmt --all`) drops the option; the check step
+    // after it is clean and silent, so only the fix step can make the error.
+    f.cargo_fmt("case \"$*\" in\n    \"fmt --all\") echo \"WARNING\" >&2 ;;\n  esac\n  exit 0");
+    let report = f.run_with_path(&f.stubs.path(), true);
+    let fmt = result(&report, "rust.fmt");
+    assert_eq!(fmt.outcome, Outcome::Error, "{report:#?}");
+    assert!(fmt.summary.starts_with("--fix: "), "{}", fmt.summary);
+    assert!(
+        fmt.summary
+            .contains("`imports_granularity = Crate` (nightly-only)"),
+        "{}",
+        fmt.summary
+    );
+    assert!(
+        !f.log()
+            .contains(&"cargo fmt --all --check -- --files-with-diff".to_owned()),
+        "the check step never ran after the failed fix: {:#?}",
         f.log()
     );
 }
@@ -226,7 +283,7 @@ fn the_nightly_choice_without_rustup_is_an_error() {
     let f = Fixture::new("\"nightly\"");
     std::fs::remove_file(f.stubs.dir().join("rustup")).unwrap();
     // Only the stubs: no system directory that could hold a real rustup.
-    let report = f.run_with_path(f.stubs.dir().as_str());
+    let report = f.run_with_path(f.stubs.dir().as_str(), false);
     let fmt = result(&report, "rust.fmt");
     assert_eq!(fmt.outcome, Outcome::Error, "{report:#?}");
     assert!(
