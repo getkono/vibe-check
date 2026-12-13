@@ -124,11 +124,34 @@ workspace's `exclude`, or give each workspace its own `rust.scope`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. |
+| `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. bun and pnpm run through mise at the version the repository pins for each scope, by the precedence in [Package manager versions](#package-manager-versions); npm comes with node, which the repository provides. |
 | `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome. |
 | `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. |
 | `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |
 | `js.scope` | array of tables | the root | Packages checked as separate units; see [Scopes](#scopes). |
+
+### Package manager versions
+
+With mise on PATH, bun and pnpm always run through mise. For each scope, the
+first of these that pins the package manager wins:
+
+1. Any mise configuration file in the scope or a directory above it, up to the
+   root: `mise.toml`, `.mise.toml`, `.config/mise.toml`,
+   `.config/mise/config.toml`, `mise/config.toml`, `.mise/config.toml` or
+   `.tool-versions`. mise reads the version from them.
+2. The `packageManager` field of the nearest `package.json` that has one, such
+   as `"bun@1.3.0"` or `"pnpm@9.1.0+sha512.…"`. The `+…` hash is ignored. A
+   field that names another package manager pins nothing.
+3. For bun only, the nearest `.bun-version`, such as `1.3.0` or `v1.3.0`.
+4. Otherwise, the version listed in [integrations](integrations.md).
+
+A bun or pnpm already on PATH is never used under mise, because its version
+differs from machine to machine. A `packageManager` or `.bun-version` must name
+one exact version. A range such as `^1.2`, a tag such as `latest`, or a partial
+version such as `1.2` is an error that names the file. So is a pin file that
+cannot be read or parsed, or that is larger than 1 MiB. The checks in that
+scope error and do not run. With `--tools path`, or without mise on PATH, no
+pin is read and the package manager runs from PATH.
 
 ## `[python]`
 

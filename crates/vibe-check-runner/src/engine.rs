@@ -106,7 +106,9 @@ struct Engine {
     exec: Arc<dyn Exec>,
     cache: ResultCache,
     options: RunOptions,
-    tools: Mutex<BTreeMap<String, Result<String, String>>>,
+    /// Per tool and the directory it was probed in
+    /// ([`Provisioner::probe_scope`]), its version or why it is unavailable.
+    tools: Mutex<BTreeMap<(String, Utf8PathBuf), Result<String, String>>>,
     /// Per Rust check instance id, why its toolchain could not be
     /// provisioned.
     toolchain_errors: BTreeMap<String, String>,
@@ -264,23 +266,31 @@ impl Engine {
         out
     }
 
-    /// Probe a tool once per run: present, and what version.
-    async fn tool_version(&self, tool: &str) -> Result<String, String> {
-        if let Some(known) = self.tools.lock().ok().and_then(|t| t.get(tool).cloned()) {
+    /// Probe a tool once per run and directory it is probed in: present,
+    /// and what version, for a check scoped at `scope`.
+    async fn tool_version(&self, tool: &str, scope: &Utf8Path) -> Result<String, String> {
+        let at = (
+            tool.to_owned(),
+            self.provisioner.probe_scope(scope, tool).to_owned(),
+        );
+        if let Some(known) = self.tools.lock().ok().and_then(|t| t.get(&at).cloned()) {
             return known;
         }
         let _guard = self.probe_lock.lock().await;
-        if let Some(known) = self.tools.lock().ok().and_then(|t| t.get(tool).cloned()) {
+        if let Some(known) = self.tools.lock().ok().and_then(|t| t.get(&at).cloned()) {
             return known;
         }
-        let result = self.probe(tool).await;
+        let result = self.probe(tool, &at.1).await;
         if let Ok(mut t) = self.tools.lock() {
-            t.insert(tool.to_owned(), result.clone());
+            t.insert(at, result.clone());
         }
         result
     }
 
-    async fn probe(&self, tool: &str) -> Result<String, String> {
+    async fn probe(&self, tool: &str, scope: &Utf8Path) -> Result<String, String> {
+        if let Some(e) = self.provisioner.pin_error(scope, Some(tool)) {
+            return Err(e.to_owned());
+        }
         let hint = self.provisioner.install_hint(tool);
         let Some(def) = self.provisioner.map().get(tool) else {
             return Err(format!("`{tool}` is not in the tool map"));
@@ -290,12 +300,12 @@ impl Engine {
         {
             return Err(format!("`{}` is not on PATH; {hint}", def.bin));
         }
-        let Some(command) = self.provisioner.version_command(tool) else {
+        let Some(command) = self.provisioner.version_command(scope, tool) else {
             return Err(format!("`{tool}` has no version command"));
         };
-        let mut plan = self
-            .provisioner
-            .plan(Some(tool), command, self.prepared.root.clone());
+        let mut plan =
+            self.provisioner
+                .plan(scope, Some(tool), command, self.prepared.root.join(scope));
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
             Ok(out) if out.succeeded() => {
@@ -382,9 +392,15 @@ impl Engine {
                 }
             };
             let tool = step.tool.as_deref();
-            let command = self.provisioner.command(tool, &step.program, &args);
-            let via_mise = self.provisioner.via_mise(tool);
-            let mut plan = self.provisioner.plan(tool, command, tree.join(&def.scope));
+            let scope = def.scope.as_path();
+            if let Some(e) = self.provisioner.pin_error(scope, tool) {
+                return StepsOutcome::error(e.to_owned(), String::new());
+            }
+            let command = self.provisioner.command(scope, tool, &step.program, &args);
+            let via_mise = self.provisioner.via_mise(scope, tool);
+            let mut plan = self
+                .provisioner
+                .plan(scope, tool, command, tree.join(scope));
             plan.env.extend(step.env.clone());
             plan.timeout = self.options.timeout;
             let output = match self.exec.run(&plan).await {
@@ -657,7 +673,7 @@ impl Engine {
         };
         let mut versions = Vec::new();
         for tool in steps_tools {
-            match self.tool_version(tool).await {
+            match self.tool_version(tool, &def.scope).await {
                 Ok(version) => versions.push((tool.to_owned(), version)),
                 Err(e) => return make(Outcome::Error, e),
             }
@@ -876,7 +892,12 @@ async fn install_rust_toolchain(
             Utf8Path::new(""),
         ),
     };
-    let mut plan = provisioner.plan(Some(tool), command, prepared.root.join(dir));
+    let mut plan = provisioner.plan(
+        Utf8Path::new("."),
+        Some(tool),
+        command,
+        prepared.root.join(dir),
+    );
     plan.timeout = timeout;
     let shown = if dir.as_str().is_empty() {
         "the repository root".to_owned()

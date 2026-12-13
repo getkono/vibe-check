@@ -156,7 +156,17 @@ fn provisioner(
         }
     }
     let pins = tools::repo_mise_pins(&mise_files).map_err(Failure::Usage)?;
-    Provisioner::new(mode, map, pins, &prepared.root).map_err(Failure::Usage)
+    let uses = prepared.planned.iter().flat_map(|planned| {
+        planned
+            .def
+            .tools()
+            .into_iter()
+            .map(|tool| (planned.def.scope.clone(), tool.to_owned()))
+    });
+    let root = prepared.root.clone();
+    Ok(Provisioner::new(mode, map, pins, &prepared.root)
+        .map_err(Failure::Usage)?
+        .resolve_fallbacks(uses, &|path| tools::read_pin_file(&root, path)))
 }
 
 fn default_jobs() -> usize {
@@ -386,7 +396,11 @@ fn render_tools(format: ToolsFormat) -> Result<String, Failure> {
             out.push_str(
                 "Check tools are provisioned through mise at the version below, unless the \
                  repository's own `mise.toml` pins the same tool. Toolchains come from their \
-                 native installer, driven by the repository's pin files.\n\n",
+                 native installer, driven by the repository's pin files. Fallback toolchains \
+                 run through mise at the version the repository pins for the scope (its mise \
+                 configuration, `packageManager` field or `.bun-version`; see \
+                 [configuration](configuration.md#package-manager-versions)), and otherwise \
+                 at the version below.\n\n",
             );
             out.push_str("| Tool | Kind | Source | Version | Used by |\n|---|---|---|---|---|\n");
             for (id, def) in map.iter() {
@@ -397,6 +411,14 @@ fn render_tools(format: ToolsFormat) -> Result<String, Failure> {
                         def.floats.as_ref().map_or_else(
                             || "repository pin".to_owned(),
                             |channel| format!("floats with {channel}"),
+                        ),
+                    ),
+                    ToolKind::Fallback => (
+                        "fallback toolchain",
+                        format!("`{}`", def.mise.clone().unwrap_or_default()),
+                        format!(
+                            "{}, unless the repository pins it",
+                            def.pin.clone().unwrap_or_default()
                         ),
                     ),
                     ToolKind::Check => (

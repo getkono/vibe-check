@@ -7,13 +7,13 @@ embedded tool map and the check catalogue.
 
 ## Tools
 
-Check tools are provisioned through mise at the version below, unless the repository's own `mise.toml` pins the same tool. Toolchains come from their native installer, driven by the repository's pin files.
+Check tools are provisioned through mise at the version below, unless the repository's own `mise.toml` pins the same tool. Toolchains come from their native installer, driven by the repository's pin files. Fallback toolchains run through mise at the version the repository pins for the scope (its mise configuration, `packageManager` field or `.bun-version`; see [configuration](configuration.md#package-manager-versions)), and otherwise at the version below.
 
 | Tool | Kind | Source | Version | Used by |
 |---|---|---|---|---|
 | [actionlint](https://github.com/rhysd/actionlint) | check | `aqua:rhysd/actionlint` | 1.7.12 | `repo.actionlint` |
 | [biome](https://biomejs.dev) | check | `aqua:biomejs/biome` | 2.6.10 | `js.biome` |
-| [bun](https://bun.sh) | toolchain | native installer | repository pin | `js.install`, `js.test`, `js.typecheck` |
+| [bun](https://bun.sh) | fallback toolchain | `core:bun` | 1.4.5, unless the repository pins it | `js.install`, `js.test`, `js.typecheck` |
 | [cargo](https://rustup.rs) | toolchain | native installer | repository pin | `rust.clippy`, `rust.docs`, `rust.fmt`, `rust.test` |
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | check | `aqua:EmbarkStudios/cargo-deny` | 0.22.3 | `rust.advisories`, `rust.deny` |
 | [cargo-hack](https://github.com/taiki-e/cargo-hack) | check | `github:taiki-e/cargo-hack` | 0.6.48 | `rust.msrv`, `rust.powerset` |
@@ -29,7 +29,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | [golangci-lint](https://golangci-lint.run) | check | `aqua:golangci/golangci-lint` | 2.16.0 | `go.lint` |
 | [govulncheck](https://go.dev/doc/security/vuln) | check | `go:golang.org/x/vuln/cmd/govulncheck` | 1.11.0 | `go.vuln` |
 | [npm](https://docs.npmjs.com/cli) | toolchain | native installer | repository pin | `js.install`, `js.test`, `js.typecheck` |
-| [pnpm](https://pnpm.io) | toolchain | native installer | repository pin | `js.install`, `js.test`, `js.typecheck` |
+| [pnpm](https://pnpm.io) | fallback toolchain | `aqua:pnpm/pnpm` | 12.29.0, unless the repository pins it | `js.install`, `js.test`, `js.typecheck` |
 | [ruff](https://docs.astral.sh/ruff) | check | `aqua:astral-sh/ruff` | 0.17.7 | `python.format`, `python.lint` |
 | [shellcheck](https://www.shellcheck.net) | check | `aqua:koalaman/shellcheck` | 0.12.0 | `repo.shellcheck` |
 | [shfmt](https://github.com/mvdan/sh) | check | `aqua:mvdan/sh` | 3.15.0 | `repo.shfmt` |
