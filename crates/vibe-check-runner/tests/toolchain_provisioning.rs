@@ -115,7 +115,6 @@ impl Fixture {
             Provision::Path,
             ToolMap::builtin().unwrap(),
             Default::default(),
-            false,
         );
         let options = RunOptions {
             jobs: 8,

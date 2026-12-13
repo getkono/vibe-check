@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
+use crate::exec::ProcessPlan;
+
 /// The tool map, compiled in.
 pub const TOOLS_TOML: &str = include_str!("tools.toml");
 
@@ -79,14 +81,40 @@ pub enum Provision {
 }
 
 /// Turns steps into command lines.
+///
+/// Under mise, every command names the one tool it needs: `mise exec KEY --`
+/// where the repository pins the tool (KEY as its `mise.toml` writes it, so
+/// mise reads the version and options from there), `mise exec BACKEND@PIN --`
+/// for a check tool it does not pin, and the bare program, run from `PATH`,
+/// for a toolchain it does not pin or a program no tool-map entry provides.
+/// Never a bare `mise exec --`: that installs every tool the repository's
+/// mise configuration pins, so one unrelated pin that does not resolve fails
+/// every check. Naming tools makes mise install those tools only; the
+/// repository's other installed tools and its `[env]` are still applied.
 #[derive(Clone, Debug)]
 pub struct Provisioner {
     /// The mode in force.
     pub mode: Provision,
     map: ToolMap,
-    repo_pins: BTreeSet<String>,
-    repo_has_mise: bool,
+    /// Tool name to the `[tools]` key the repository pins it under.
+    repo_pins: BTreeMap<String, String>,
 }
+
+/// A path that names no file. mise is pointed at it for its global and
+/// system configuration, so the user's own configuration (its `conf.d`
+/// included) cannot change what a check sees: a `TMPDIR` or a tool set in
+/// `~/.config/mise` would otherwise make a local run disagree with CI.
+/// `/dev/null` will not do: mise refuses it as an unknown config file type.
+pub const NO_MISE_CONFIG: &str = "/nonexistent/vibe-check/mise-config.toml";
+
+/// Variables every `mise` command runs with. Settings the user keeps in
+/// their global configuration, `trusted_config_paths` among them, no longer
+/// apply; settings in the environment (`MISE_*`) and in the repository's own
+/// configuration still do.
+pub const MISE_ISOLATION: &[(&str, &str)] = &[
+    ("MISE_GLOBAL_CONFIG_FILE", NO_MISE_CONFIG),
+    ("MISE_SYSTEM_CONFIG_FILE", NO_MISE_CONFIG),
+];
 
 /// The name a mise tools key refers to: `aqua:EmbarkStudios/cargo-deny` and
 /// `cargo-deny` are both `cargo-deny`.
@@ -97,16 +125,20 @@ fn mise_key_name(key: &str) -> &str {
         .map_or(after_backend, |(_, rest)| rest)
 }
 
-/// Tool names the repository's own mise configuration pins.
+/// The tools the repository's own mise configuration pins: each tool's name
+/// to the `[tools]` key it is pinned under, the first file's key winning.
 #[must_use]
-pub fn repo_mise_pins(files: &[(Utf8PathBuf, String)]) -> BTreeSet<String> {
-    let mut pins = BTreeSet::new();
+pub fn repo_mise_pins(files: &[(Utf8PathBuf, String)]) -> BTreeMap<String, String> {
+    let mut pins = BTreeMap::new();
     for (_, text) in files {
         let Ok(doc) = toml::from_str::<toml::Table>(text) else {
             continue;
         };
         if let Some(toml::Value::Table(tools)) = doc.get("tools") {
-            pins.extend(tools.keys().map(|k| mise_key_name(k).to_owned()));
+            for key in tools.keys() {
+                pins.entry(mise_key_name(key).to_owned())
+                    .or_insert_with(|| key.clone());
+            }
         }
     }
     pins
@@ -115,17 +147,11 @@ pub fn repo_mise_pins(files: &[(Utf8PathBuf, String)]) -> BTreeSet<String> {
 impl Provisioner {
     /// A provisioner over `map`, knowing what the repository pins itself.
     #[must_use]
-    pub fn new(
-        mode: Provision,
-        map: ToolMap,
-        repo_pins: BTreeSet<String>,
-        repo_has_mise: bool,
-    ) -> Self {
+    pub fn new(mode: Provision, map: ToolMap, repo_pins: BTreeMap<String, String>) -> Self {
         Self {
             mode,
             map,
             repo_pins,
-            repo_has_mise,
         }
     }
 
@@ -135,11 +161,18 @@ impl Provisioner {
         &self.map
     }
 
-    fn pinned_by_repo(&self, id: &str, def: &ToolDef) -> bool {
-        self.repo_pins.contains(id)
-            || self.repo_pins.contains(&def.bin)
-            || (id == "cargo" && self.repo_pins.contains("rust"))
-            || (id == "npm" && self.repo_pins.contains("node"))
+    /// The `[tools]` key the repository pins `id` under, if it does.
+    fn repo_key(&self, id: &str, def: &ToolDef) -> Option<&str> {
+        let alias = match id {
+            "cargo" => Some("rust"),
+            "npm" => Some("node"),
+            _ => None,
+        };
+        [Some(id), Some(def.bin.as_str()), alias]
+            .into_iter()
+            .flatten()
+            .find_map(|name| self.repo_pins.get(name))
+            .map(String::as_str)
     }
 
     /// The command line for `program args` provided by `tool`.
@@ -154,21 +187,31 @@ impl Provisioner {
         if self.mode == Provision::Path {
             return direct();
         }
-        let mut wrapped = vec!["exec".to_owned()];
-        match tool.and_then(|t| self.map.get(t).map(|d| (t, d))) {
-            Some((id, def)) if self.pinned_by_repo(id, def) => {}
-            Some((_, def)) if def.kind == ToolKind::Check => {
-                if let (Some(backend), Some(pin)) = (&def.mise, &def.pin) {
-                    wrapped.push(format!("{backend}@{pin}"));
-                }
-            }
-            _ if self.repo_has_mise => {}
+        let Some((id, def)) = tool.and_then(|t| self.map.get(t).map(|d| (t, d))) else {
+            return direct();
+        };
+        let spec = match (self.repo_key(id, def), def.kind, &def.mise, &def.pin) {
+            (Some(key), ..) => key.to_owned(),
+            (None, ToolKind::Check, Some(backend), Some(pin)) => format!("{backend}@{pin}"),
             _ => return direct(),
-        }
-        wrapped.push("--".to_owned());
-        wrapped.push(program.to_owned());
+        };
+        let mut wrapped = vec!["exec".to_owned(), spec, "--".to_owned(), program.to_owned()];
         wrapped.extend(args.iter().cloned());
         ("mise".to_owned(), wrapped)
+    }
+
+    /// A process plan for a command line [`Self::command`] built, run in
+    /// `cwd`: a `mise` one runs isolated from the user's mise configuration
+    /// ([`MISE_ISOLATION`]).
+    #[must_use]
+    pub fn plan(&self, (program, args): (String, Vec<String>), cwd: Utf8PathBuf) -> ProcessPlan {
+        let mut plan = ProcessPlan::new(program, args, cwd);
+        if self.mode == Provision::Mise && plan.program == "mise" {
+            for (key, value) in MISE_ISOLATION {
+                plan.env.insert((*key).to_owned(), (*value).to_owned());
+            }
+        }
+        plan
     }
 
     /// The command that reports a tool's version, or `None` for an unknown
@@ -238,11 +281,14 @@ pub fn rust_toolchain_dir(
     })
 }
 
-/// Lines only a failure to provision a tool prints: mise failing to install
-/// or resolve one, and rustup failing to install a toolchain or component
+/// What mise prints when it, not the program it runs, fails. mise `exec`s the
+/// program, so a program that runs and fails never adds such a line; only a
+/// command vibe-check routed through mise is read for it.
+const MISE_MARKER: &str = "mise ERROR";
+
+/// Lines only rustup failing to install a toolchain or component prints
 /// (concurrent installs racing on `~/.rustup/downloads` among them).
-const PROVISIONING_MARKERS: &[&str] = &[
-    "mise ERROR",
+const RUSTUP_MARKERS: &[&str] = &[
     "component download failed",
     "could not rename 'downloaded' file",
     "detected conflict: '",
@@ -251,15 +297,62 @@ const PROVISIONING_MARKERS: &[&str] = &[
     "Missing manifest in toolchain",
 ];
 
-/// The first line of `stderr` saying a tool could not be provisioned, if
-/// one does: the process that failed never got as far as checking anything,
-/// so its exit code is no finding about the code.
+/// Why a process whose stderr is `stderr` could not provision a tool, if it
+/// says so: the process never got as far as checking anything, so its exit
+/// code is no finding about the code. `via_mise` is whether vibe-check ran it
+/// through mise; a program run directly that prints mise's marker (a
+/// repository command that itself calls mise) has run, and failed.
 #[must_use]
-pub fn provisioning_failure(stderr: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(stderr)
+pub fn provisioning_failure(stderr: &[u8], via_mise: bool) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .any(|line| {
+            (via_mise && line.contains(MISE_MARKER))
+                || RUSTUP_MARKERS.iter().any(|m| line.contains(m))
+        })
+        .then(|| error_excerpt(&text))
+}
+
+/// Lines of a failure kept by [`error_excerpt`], and characters per line.
+const EXCERPT_LINES: usize = 8;
+const EXCERPT_LINE_CHARS: usize = 300;
+
+/// Lines mise prints after every error, which say nothing about the cause.
+const MISE_BOILERPLATE: &[&str] = &["Run with --verbose", "mise ERROR Version: "];
+
+/// A bounded excerpt of a failed process's output, on one line: its error
+/// lines (mise's `ERROR` lines, rustup's `error:` lines), or, where it
+/// printed none, its last lines; never mise's "run with --verbose" footer
+/// alone, which hides the cause.
+#[must_use]
+pub fn error_excerpt(output: &str) -> String {
+    let lines: Vec<&str> = output
         .lines()
-        .find(|line| PROVISIONING_MARKERS.iter().any(|m| line.contains(m)))
-        .map(|line| line.trim().to_owned())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !MISE_BOILERPLATE.iter().any(|b| l.contains(b)))
+        .collect();
+    let errors: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains("ERROR") || l.starts_with("error"))
+        .take(EXCERPT_LINES)
+        .collect();
+    let chosen = if errors.is_empty() {
+        &lines[lines.len().saturating_sub(EXCERPT_LINES)..]
+    } else {
+        &errors[..]
+    };
+    if chosen.is_empty() {
+        return "no output".to_owned();
+    }
+    chosen
+        .iter()
+        .map(|l| match l.char_indices().nth(EXCERPT_LINE_CHARS) {
+            Some((cut, _)) => format!("{}…", &l[..cut]),
+            None => (*l).to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Find `bin` on `PATH`.
@@ -361,7 +454,7 @@ mod tests {
 
     #[test]
     fn mise_mode_pins_check_tools_and_leaves_toolchains_alone() {
-        let p = Provisioner::new(Provision::Mise, map(), BTreeSet::new(), false);
+        let p = Provisioner::new(Provision::Mise, map(), BTreeMap::new());
         let (program, args) = p.command(Some("cargo-deny"), "cargo", &["deny".into()]);
         assert_eq!(program, "mise");
         assert_eq!(
@@ -381,30 +474,92 @@ mod tests {
     }
 
     #[test]
-    fn the_repository_pin_wins() {
+    fn the_repository_pin_wins_and_names_only_its_own_tool() {
         let pins = repo_mise_pins(&[(
             "mise.toml".into(),
-            "[tools]\n\"aqua:EmbarkStudios/cargo-deny\" = \"0.20.0\"\ngo = \"1.23\"\n".into(),
+            "[tools]\n\"aqua:EmbarkStudios/cargo-deny\" = \"0.20.0\"\ngo = \"1.23\"\n\
+             java = \"temurin-21.0.12+101.0.LTS\"\nnode = { version = \"22\" }\n"
+                .into(),
         )]);
         assert_eq!(
             pins,
-            BTreeSet::from(["cargo-deny".to_owned(), "go".to_owned()])
+            BTreeMap::from(
+                [
+                    ("cargo-deny", "aqua:EmbarkStudios/cargo-deny"),
+                    ("go", "go"),
+                    ("java", "java"),
+                    ("node", "node"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            )
         );
-        let p = Provisioner::new(Provision::Mise, map(), pins, true);
+        let p = Provisioner::new(Provision::Mise, map(), pins);
         let (_, args) = p.command(Some("cargo-deny"), "cargo", &["deny".into()]);
-        assert_eq!(args, ["exec", "--", "cargo", "deny"]);
-        let (program, args) = p.command(Some("go"), "go", &["test".into()]);
-        assert_eq!((program.as_str(), args[0].as_str()), ("mise", "exec"));
-        let (program, _) = p.command(None, "make", &[]);
         assert_eq!(
-            program, "mise",
-            "a repository mise config supplies the environment"
+            args,
+            [
+                "exec",
+                "aqua:EmbarkStudios/cargo-deny",
+                "--",
+                "cargo",
+                "deny"
+            ]
+        );
+        let (_, args) = p.command(Some("go"), "go", &["test".into()]);
+        assert_eq!(args, ["exec", "go", "--", "go", "test"]);
+        let (_, args) = p.command(Some("npm"), "npm", &["ci".into()]);
+        assert_eq!(args, ["exec", "node", "--", "npm", "ci"]);
+        let (_, args) = p.command(Some("ruff"), "ruff", &[]);
+        assert_eq!(args, ["exec", "aqua:astral-sh/ruff@0.17.7", "--", "ruff"]);
+        assert_eq!(
+            p.command(Some("cargo"), "cargo", &[]),
+            ("cargo".to_owned(), Vec::new()),
+            "a toolchain the repository does not pin runs from PATH"
+        );
+        assert_eq!(
+            p.command(None, "make", &[]),
+            ("make".to_owned(), Vec::new()),
+            "a program no tool provides runs from PATH"
         );
     }
 
     #[test]
+    fn no_command_is_a_bare_mise_exec() {
+        let pins = repo_mise_pins(&[(
+            "mise.toml".into(),
+            "[tools]\nrust = \"1.90\"\njava = \"21\"\n".into(),
+        )]);
+        let p = Provisioner::new(Provision::Mise, map(), pins);
+        let map = map();
+        let tools = map.iter().map(|(id, _)| Some(id.clone())).chain([None]);
+        for tool in tools {
+            let (program, args) = p.command(tool.as_deref(), "x", &[]);
+            if program == "mise" {
+                assert_eq!(args[0], "exec", "{tool:?}");
+                assert_ne!(args[1], "--", "{tool:?} names no tool: {args:?}");
+                assert_eq!(args[2], "--", "{tool:?} names one tool: {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mise_runs_without_the_users_own_configuration() {
+        let p = Provisioner::new(Provision::Mise, map(), BTreeMap::new());
+        let cwd = Utf8PathBuf::from("/repo");
+        let plan = p.plan(
+            p.command(Some("cargo-deny"), "cargo", &["deny".into()]),
+            cwd.clone(),
+        );
+        for key in ["MISE_GLOBAL_CONFIG_FILE", "MISE_SYSTEM_CONFIG_FILE"] {
+            assert_eq!(plan.env.get(key).map(String::as_str), Some(NO_MISE_CONFIG));
+        }
+        let plan = p.plan(p.command(Some("cargo"), "cargo", &[]), cwd);
+        assert!(!plan.env.contains_key("MISE_GLOBAL_CONFIG_FILE"));
+    }
+
+    #[test]
     fn path_mode_runs_directly() {
-        let p = Provisioner::new(Provision::Path, map(), BTreeSet::new(), true);
+        let p = Provisioner::new(Provision::Path, map(), BTreeMap::new());
         assert_eq!(
             p.command(Some("cargo-deny"), "cargo", &["deny".into()]),
             ("cargo".to_owned(), vec!["deny".to_owned()])
@@ -442,7 +597,7 @@ mod tests {
 
     #[test]
     fn the_toolchain_installs_through_the_same_route_as_cargo() {
-        let p = Provisioner::new(Provision::Mise, map(), BTreeSet::new(), false);
+        let p = Provisioner::new(Provision::Mise, map(), BTreeMap::new());
         assert_eq!(
             p.rust_toolchain_install(),
             (
@@ -454,11 +609,11 @@ mod tests {
                 ]
             )
         );
-        let pins = BTreeSet::from(["rust".to_owned()]);
-        let p = Provisioner::new(Provision::Mise, map(), pins, true);
+        let pins = BTreeMap::from([("rust".to_owned(), "rust".to_owned())]);
+        let p = Provisioner::new(Provision::Mise, map(), pins);
         let (program, args) = p.rust_toolchain_install();
         assert_eq!(program, "mise");
-        assert_eq!(args[..3], ["exec", "--", "rustup"]);
+        assert_eq!(args[..4], ["exec", "rust", "--", "rustup"]);
     }
 
     #[test]
@@ -471,13 +626,51 @@ mod tests {
         ] {
             let stderr = format!("info: syncing channel updates\n{line}\n");
             assert_eq!(
-                provisioning_failure(stderr.as_bytes()).as_deref(),
+                provisioning_failure(stderr.as_bytes(), true).as_deref(),
                 Some(line)
             );
         }
         assert_eq!(
-            provisioning_failure(b"error[E0308]: mismatched types\nerror: could not compile `a`\n"),
+            provisioning_failure(
+                b"error[E0308]: mismatched types\nerror: could not compile `a`\n",
+                true
+            ),
             None
+        );
+        assert_eq!(
+            provisioning_failure(b"mise ERROR task failed\n", false),
+            None,
+            "only a command vibe-check routed through mise is read for mise's errors"
+        );
+    }
+
+    #[test]
+    fn a_mise_failure_keeps_its_cause_not_its_footer() {
+        let stderr = "mise WARN  some warning\n\
+                      mise ERROR Failed to install github:a/b@1.0.0: option `exe` is not used \
+                      by the github backend\n\
+                      mise ERROR Version: 2026.11.14 linux-x64 (2026-11-24)\n\
+                      mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information\n";
+        assert_eq!(
+            provisioning_failure(stderr.as_bytes(), true).as_deref(),
+            Some(
+                "mise ERROR Failed to install github:a/b@1.0.0: option `exe` is not used by \
+                 the github backend"
+            )
+        );
+        assert_eq!(
+            error_excerpt("a\nb\nmise ERROR Run with --verbose or MISE_VERBOSE=1\n"),
+            "a; b"
+        );
+        assert_eq!(error_excerpt(""), "no output");
+        let many: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(error_excerpt(&many).split("; ").count(), EXCERPT_LINES);
+        assert!(error_excerpt(&many).ends_with("line 19"));
+        let long = format!("ERROR {}", "é".repeat(1000));
+        assert_eq!(
+            error_excerpt(&long).chars().count(),
+            EXCERPT_LINE_CHARS + 1,
+            "bounded per line, cut on a character boundary"
         );
     }
 

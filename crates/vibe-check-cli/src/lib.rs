@@ -149,12 +149,10 @@ fn provisioner(
             std::fs::read_to_string(&path).ok().map(|t| (path, t))
         })
         .collect();
-    let has_mise = !mise_files.is_empty();
     Ok(Provisioner::new(
         mode,
         map,
         tools::repo_mise_pins(&mise_files),
-        has_mise,
     ))
 }
 

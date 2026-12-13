@@ -6,7 +6,11 @@
 //! 2. Needs a merge base and has none → error in CI, skipped locally.
 //! 3. A prerequisite did not pass → error.
 //! 4. A Rust check whose toolchain could not be provisioned → error.
-//! 5. A tool is unavailable → error, with how to install it.
+//! 5. A tool is unavailable → error, with how to install it and the failing
+//!    command's own error lines. Each tool is probed through mise scoped to
+//!    that tool alone ([`Provisioner`]), so a pin no check needs cannot fail
+//!    a check, and a tool that could not be provisioned is never a pass or a
+//!    failure.
 //! 6. Inputs unchanged since a cached pass → cached.
 //! 7. Run `--fix` steps if asked, then the check's steps. A step that failed
 //!    because a tool could not be provisioned is an error, not a failure.
@@ -43,13 +47,15 @@ use vibe_check_core::plan::PlannedCheck;
 use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
 
 use crate::clock::Stopwatch;
-use crate::exec::{Exec, ExecError, ProcessOutput, ProcessPlan, keyed_env};
+use crate::exec::{Exec, ExecError, ProcessOutput, keyed_env};
 use crate::git;
 use crate::guard::caught;
 use crate::parse;
 use crate::prepare::Prepared;
 use crate::store::ResultCache;
-use crate::tools::{Provision, Provisioner, provisioning_failure, rust_toolchain_dir, which};
+use crate::tools::{
+    Provision, Provisioner, error_excerpt, provisioning_failure, rust_toolchain_dir, which,
+};
 
 /// Report format version.
 pub const REPORT_VERSION: u32 = 1;
@@ -235,10 +241,10 @@ impl Engine {
         {
             return Err(format!("`{}` is not on PATH; {hint}", def.bin));
         }
-        let Some((program, args)) = self.provisioner.version_command(tool) else {
+        let Some(command) = self.provisioner.version_command(tool) else {
             return Err(format!("`{tool}` has no version command"));
         };
-        let mut plan = ProcessPlan::new(program, args, self.prepared.root.clone());
+        let mut plan = self.provisioner.plan(command, self.prepared.root.clone());
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
             Ok(out) if out.succeeded() => {
@@ -257,10 +263,7 @@ impl Engine {
             Ok(out) => Err(format!(
                 "`{}` is unavailable ({}); {hint}",
                 plan.display(),
-                tail(&out, OutputFormat::ExitCode)
-                    .lines()
-                    .last()
-                    .unwrap_or("no output")
+                error_excerpt(&tail(&out, OutputFormat::ExitCode))
             )),
             Err(e) => Err(format!("{e}; {hint}")),
         }
@@ -318,10 +321,11 @@ impl Engine {
                     );
                 }
             };
-            let (program, args) =
-                self.provisioner
-                    .command(step.tool.as_deref(), &step.program, &args);
-            let mut plan = ProcessPlan::new(program, args, tree.join(&def.scope));
+            let command = self
+                .provisioner
+                .command(step.tool.as_deref(), &step.program, &args);
+            let via_mise = self.provisioner.mode == Provision::Mise && command.0 == "mise";
+            let mut plan = self.provisioner.plan(command, tree.join(&def.scope));
             plan.env.extend(step.env.clone());
             plan.timeout = self.options.timeout;
             let output = match self.exec.run(&plan).await {
@@ -356,13 +360,13 @@ impl Engine {
                     &output.stderr,
                 );
                 if findings.is_empty()
-                    && let Some(line) = provisioning_failure(&output.stderr)
+                    && let Some(why) = provisioning_failure(&output.stderr, via_mise)
                 {
                     // The tool never ran, so its exit code says nothing
                     // about the code: this check could not run.
                     return StepsOutcome::error(
                         format!(
-                            "`{}` could not run: a tool failed to provision ({line})",
+                            "`{}` could not run: a tool failed to provision ({why})",
                             step.display()
                         ),
                         tail(&output, def.output),
@@ -770,8 +774,10 @@ async fn install_rust_toolchain(
     timeout: Duration,
     dir: &Utf8Path,
 ) -> Result<(), String> {
-    let (program, args) = provisioner.rust_toolchain_install();
-    let mut plan = ProcessPlan::new(program, args, prepared.root.join(dir));
+    let mut plan = provisioner.plan(
+        provisioner.rust_toolchain_install(),
+        prepared.root.join(dir),
+    );
     plan.timeout = timeout;
     let shown = if dir.as_str().is_empty() {
         "the repository root".to_owned()
@@ -791,14 +797,8 @@ async fn install_rust_toolchain(
             let code = out
                 .exit_code
                 .map_or_else(|| "a signal".to_owned(), |c| format!("exit {c}"));
-            let last = tail(&out, OutputFormat::ExitCode)
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("no output")
-                .trim()
-                .to_owned();
-            Err(failed(&format!("failed ({code}): {last}")))
+            let why = error_excerpt(&tail(&out, OutputFormat::ExitCode));
+            Err(failed(&format!("failed ({code}): {why}")))
         }
         Err(ExecError::NotFound { .. }) => {
             tracing::debug!("rustup is not installed; the Rust toolchain is not provisioned");
