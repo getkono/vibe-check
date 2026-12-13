@@ -53,8 +53,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # rust-toolchain.toml pins the channel and components; `rustup show`
-      # materializes it so the pin is what actually runs.
+      # rust-toolchain.toml names the channel and components; `rustup show`
+      # materializes them so that file is what actually runs.
       - name: Install Rust toolchain
         run: rustup show
       - name: Run release-plz
@@ -131,8 +131,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # rust-toolchain.toml pins the channel and components; `rustup show`
-      # materializes it so the pin is what actually runs.
+      # rust-toolchain.toml names the channel and components; `rustup show`
+      # materializes them so that file is what actually runs.
       - name: Install Rust toolchain
         run: rustup show
       - name: Run release-plz

@@ -41,8 +41,8 @@ jobs:
           # history, not a shallow clone.
           fetch-depth: 0
           persist-credentials: false
-      # rust-toolchain.toml pins the channel and components; `rustup show`
-      # materializes it so the pin is what actually runs.
+      # rust-toolchain.toml names the channel and components; `rustup show`
+      # materializes them so that file is what actually runs.
       - name: Install Rust toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@v2
@@ -82,7 +82,7 @@ jobs:
     #
     # `cargo check`, not `mise run check`: the claim under test is that the
     # workspace *builds* at the floor. Formatting, clippy, and test outcomes
-    # belong to the pinned toolchain in `quality`; gating them here would turn
+    # belong to the stable toolchain in `quality`; gating them here would turn
     # every lint the older clippy happens to disagree about into an MSRV
     # failure. No `--ignore-rust-version` either — the dependency floors cargo
     # enforces are half of what this job is measuring.

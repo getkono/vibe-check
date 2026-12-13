@@ -137,11 +137,10 @@ jobs:
           ref: ${{ needs.resolve.outputs.tag }}
           persist-credentials: false
 
-      # `dtolnay/rust-toolchain@stable`, which the other binary-shipping repos
-      # in this org use, would install a different compiler than every other job
-      # here. rust-toolchain.toml states why that is not a matter of taste: the
-      # toolchain is an input to every verdict.
-      - name: Install the pinned toolchain
+      # `rustup show` materializes rust-toolchain.toml, so the release builds
+      # with the same channel and components as every other job here rather
+      # than whatever a separate toolchain action would choose.
+      - name: Install the toolchain
         shell: bash
         run: |
           set -euo pipefail
