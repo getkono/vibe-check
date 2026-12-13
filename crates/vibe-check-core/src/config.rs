@@ -336,6 +336,102 @@ impl JsonSchema for RustFmt {
     }
 }
 
+/// Which resolutions `rust.msrv` builds at the declared `rust-version`:
+/// `false`, `"locked"`, `"fresh"` or `"both"`.
+///
+/// The committed `Cargo.lock` is what this repository builds; a downstream
+/// user of a published library builds a fresh resolution instead, and one
+/// building says nothing about the other. `true` is kept as `"locked"`, the
+/// key's meaning before the other modes existed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Msrv {
+    /// `false`: no MSRV check.
+    #[default]
+    Off,
+    /// `"locked"` (or `true`): `rust.msrv`, against the committed lockfile.
+    Locked,
+    /// `"fresh"`: `rust.msrv-fresh`, against a lockfile generated in a
+    /// throwaway copy of the tree.
+    Fresh,
+    /// `"both"`: `rust.msrv` and `rust.msrv-fresh`.
+    Both,
+}
+
+impl Msrv {
+    /// Whether `rust.msrv` (the committed lockfile) runs.
+    #[must_use]
+    pub const fn locked(self) -> bool {
+        matches!(self, Self::Locked | Self::Both)
+    }
+
+    /// Whether `rust.msrv-fresh` (a fresh resolution) runs.
+    #[must_use]
+    pub const fn fresh(self) -> bool {
+        matches!(self, Self::Fresh | Self::Both)
+    }
+}
+
+impl Serialize for Msrv {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Locked => serializer.serialize_str("locked"),
+            Self::Fresh => serializer.serialize_str("fresh"),
+            Self::Both => serializer.serialize_str("both"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Msrv {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Msrv;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("false, \"locked\", \"fresh\" or \"both\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Msrv, E> {
+                Ok(if v { Msrv::Locked } else { Msrv::Off })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Msrv, E> {
+                match v {
+                    "locked" => Ok(Msrv::Locked),
+                    "fresh" => Ok(Msrv::Fresh),
+                    "both" => Ok(Msrv::Both),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl JsonSchema for Msrv {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Msrv".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Which resolutions `rust.msrv` builds at the declared rust-version.",
+            "anyOf": [
+                {
+                    "type": "boolean",
+                    "description": "`false`: no MSRV check; `true`: the same as `\"locked\"`."
+                },
+                {
+                    "type": "string",
+                    "enum": ["locked", "fresh", "both"],
+                    "description": "`\"locked\"`: against the committed `Cargo.lock` (`rust.msrv`); `\"fresh\"`: against a freshly generated, MSRV-aware lockfile in a throwaway copy (`rust.msrv-fresh`); `\"both\"`: both checks."
+                }
+            ]
+        })
+    }
+}
+
 /// `[rust]`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -362,9 +458,10 @@ pub struct RustConfig {
     /// `cargo deny check advisories` (baseline-aware by default).
     #[serde(default = "yes")]
     pub advisories: bool,
-    /// Opt-in: build at the declared `rust-version`.
+    /// Opt-in: build at the declared `rust-version`, against the committed
+    /// lockfile, a fresh MSRV-aware resolution, or both.
     #[serde(default)]
-    pub msrv: bool,
+    pub msrv: Msrv,
     /// Opt-in: `cargo semver-checks` against the merge base.
     #[serde(default)]
     pub semver: bool,
@@ -1304,6 +1401,36 @@ until = 2027-01-15
             let json = serde_json::to_value(value).unwrap();
             assert_eq!(serde_json::from_value::<RustFmt>(json).unwrap(), value);
         }
+    }
+
+    #[test]
+    fn rust_msrv_takes_a_bool_or_a_resolution_mode() {
+        let msrv = |value: &str| {
+            Config::parse(&format!("version = 1\n[rust]\n{value}"))
+                .map(|c| c.rust.unwrap().msrv)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(msrv(""), Ok(Msrv::Off));
+        assert_eq!(msrv("msrv = false\n"), Ok(Msrv::Off));
+        assert_eq!(msrv("msrv = true\n"), Ok(Msrv::Locked));
+        assert_eq!(msrv("msrv = \"locked\"\n"), Ok(Msrv::Locked));
+        assert_eq!(msrv("msrv = \"fresh\"\n"), Ok(Msrv::Fresh));
+        assert_eq!(msrv("msrv = \"both\"\n"), Ok(Msrv::Both));
+        for bad in ["msrv = \"stable\"\n", "msrv = 1\n"] {
+            let err = msrv(bad).unwrap_err();
+            assert!(
+                err.contains("false, \"locked\", \"fresh\" or \"both\""),
+                "{bad}: {err}"
+            );
+        }
+        for value in [Msrv::Off, Msrv::Locked, Msrv::Fresh, Msrv::Both] {
+            let json = serde_json::to_value(value).unwrap();
+            assert_eq!(serde_json::from_value::<Msrv>(json).unwrap(), value);
+        }
+        assert!(Msrv::Locked.locked() && !Msrv::Locked.fresh());
+        assert!(!Msrv::Fresh.locked() && Msrv::Fresh.fresh());
+        assert!(Msrv::Both.locked() && Msrv::Both.fresh());
+        assert!(!Msrv::Off.locked() && !Msrv::Off.fresh());
     }
 
     fn env(body: &str) -> Result<Config, String> {
