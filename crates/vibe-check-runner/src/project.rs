@@ -14,6 +14,14 @@
 //! it, never a plain project: the plain run could be the one that checks
 //! nothing and passes.
 //!
+//! `files` and `include` are inherited through `extends`, so a file with
+//! `references` and no input list of its own takes them from its bases, which
+//! are followed when named by a relative path within the repository. Where
+//! the inputs cannot be known that way (a base that is a package, lies
+//! outside the repository or in `node_modules`, cannot be read, or forms a
+//! cycle), a file with `references` is an error naming it, for the same
+//! reason. `references` itself is never inherited.
+//!
 //! tsconfig files are JSON with comments and trailing commas, which tsc
 //! accepts; both are removed before parsing. The file is the pull request's
 //! own content, so it is read with a size cap.
@@ -75,41 +83,166 @@ pub(crate) fn find(def: &CheckDef, tree: &Utf8Path) -> Result<Option<ProjectFile
         relative.push("..");
     }
     relative.push(path.file_name().unwrap_or_default());
-    let solution = !def.solution_steps.is_empty() && is_solution(&tree.join(&path), &path)?;
+    let solution = !def.solution_steps.is_empty() && is_solution(tree, &path)?;
     Ok(Some(ProjectFile { relative, solution }))
 }
 
-/// Whether the tsconfig at `full` (shown as `shown`) is solution-style.
-fn is_solution(full: &Utf8Path, shown: &Utf8Path) -> Result<bool, String> {
-    let why = |e: &dyn std::fmt::Display| {
-        format!("cannot read `{shown}` to tell whether tsc checks any file from it: {e}")
-    };
-    let file = std::fs::File::open(full).map_err(|e| why(&e))?;
-    let mut text = String::new();
-    file.take(PROJECT_FILE_CAP + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| why(&e))?;
-    if text.len() as u64 > PROJECT_FILE_CAP {
-        return Err(why(&format!("larger than {PROJECT_FILE_CAP} bytes")));
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(&strict_json(&text)).map_err(|e| why(&e))?;
-    let Some(object) = value.as_object() else {
-        return Err(why(&"not a JSON object"));
-    };
-    let empty_or_absent = |key: &str| {
-        object
-            .get(key)
-            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-    };
+/// Whether the tsconfig at `path` (relative to `tree`) is solution-style.
+fn is_solution(tree: &Utf8Path, path: &Utf8Path) -> Result<bool, String> {
+    let object = read_object(&tree.join(path)).map_err(|e| {
+        format!("cannot read `{path}` to tell whether tsc checks any file from it: {e}")
+    })?;
+    // `references` is never inherited through `extends`, so only the file's
+    // own list counts, and without one its inputs do not matter.
     let has_references = object
         .get("references")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|r| !r.is_empty());
+    if !has_references {
+        return Ok(false);
+    }
+    let input = |key: &str| {
+        inherited(tree, path, &object, key, &mut Vec::new()).map_err(|e| {
+            format!(
+                "cannot tell which files `{path}` gives tsc, so its `references` could go \
+                 unchecked: {e}; give it its own `files` and `include`, or extend a \
+                 tsconfig by a relative path within the repository"
+            )
+        })
+    };
+    let files = input("files")?;
+    let include = input("include")?;
+    let empty_or_absent = |v: &Option<serde_json::Value>| {
+        v.as_ref()
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+    };
     // With neither `files` nor `include`, tsc includes every file below the
     // project, so only an explicitly empty input list checks nothing.
-    let names_inputs = object.contains_key("files") || object.contains_key("include");
-    Ok(has_references && names_inputs && empty_or_absent("files") && empty_or_absent("include"))
+    let names_inputs = files.is_some() || include.is_some();
+    Ok(names_inputs && empty_or_absent(&files) && empty_or_absent(&include))
+}
+
+/// How many `extends` hops are followed before the inputs count as unknown.
+const EXTENDS_DEPTH: usize = 16;
+
+/// The value of `key` (`files` or `include`) that the tsconfig `object` at
+/// `path` ends up with: its own, or else the one it inherits through
+/// `extends`, where a later base in an array overrides an earlier one, as in
+/// tsc. `chain` holds the bases being followed, to catch a cycle. An error
+/// means the value cannot be known: a base that is a package, lies outside
+/// the repository, or cannot be read.
+fn inherited(
+    tree: &Utf8Path,
+    path: &Utf8Path,
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    chain: &mut Vec<Utf8PathBuf>,
+) -> Result<Option<serde_json::Value>, String> {
+    if let Some(value) = object.get(key) {
+        return Ok(Some(value.clone()));
+    }
+    let bases: Vec<&str> = match object.get("extends") {
+        None => return Ok(None),
+        Some(serde_json::Value::String(base)) => vec![base.as_str()],
+        Some(serde_json::Value::Array(bases)) => bases
+            .iter()
+            .map(|b| {
+                b.as_str()
+                    .ok_or_else(|| format!("`{path}` has an `extends` entry that is not a string"))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(format!("`{path}` has an `extends` that is not a string")),
+    };
+    for spec in bases.into_iter().rev() {
+        let base = resolve_extends(tree, path, spec)?;
+        if chain.contains(&base) {
+            return Err(format!("`{path}` extends `{base}`, which extends it back"));
+        }
+        if chain.len() >= EXTENDS_DEPTH {
+            return Err(format!(
+                "`{path}` is more than {EXTENDS_DEPTH} `extends` deep"
+            ));
+        }
+        let base_object =
+            read_object(&tree.join(&base)).map_err(|e| format!("cannot read `{base}`: {e}"))?;
+        chain.push(base.clone());
+        let value = inherited(tree, &base, &base_object, key, chain);
+        chain.pop();
+        if let Some(value) = value? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+/// The tsconfig, relative to `tree`, that `spec` in the `extends` of the one
+/// at `from` names. Only a relative path within the repository and outside
+/// `node_modules` is followed: a package's tsconfig is not the repository's
+/// own content and may not be installed yet.
+fn resolve_extends(tree: &Utf8Path, from: &Utf8Path, spec: &str) -> Result<Utf8PathBuf, String> {
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        return Err(format!(
+            "`{from}` extends `{spec}`, a package or absolute path vibe-check does not follow"
+        ));
+    }
+    let outside = || format!("`{from}` extends `{spec}`, which is outside the repository");
+    let mut resolved = Utf8PathBuf::new();
+    for part in from
+        .parent()
+        .unwrap_or(Utf8Path::new(""))
+        .join(spec)
+        .components()
+    {
+        match part {
+            camino::Utf8Component::Normal(name) => resolved.push(name),
+            camino::Utf8Component::ParentDir => {
+                if !resolved.pop() {
+                    return Err(outside());
+                }
+            }
+            camino::Utf8Component::CurDir => {}
+            camino::Utf8Component::RootDir | camino::Utf8Component::Prefix(_) => {
+                return Err(outside());
+            }
+        }
+    }
+    if resolved.components().any(|c| c.as_str() == "node_modules") {
+        return Err(format!(
+            "`{from}` extends `{spec}`, which is in node_modules"
+        ));
+    }
+    // tsc tries the name as written, then with `.json` added.
+    if !tree.join(&resolved).is_file() && resolved.extension() != Some("json") {
+        resolved.set_extension(match resolved.extension() {
+            Some(ext) => format!("{ext}.json"),
+            None => "json".to_owned(),
+        });
+    }
+    // A symlink must not lead the read out of the repository.
+    if let (Ok(root), Ok(target)) = (
+        tree.canonicalize_utf8(),
+        tree.join(&resolved).canonicalize_utf8(),
+    ) && !target.starts_with(&root)
+    {
+        return Err(outside());
+    }
+    Ok(resolved)
+}
+
+/// The JSON object in the tsconfig at `full`, read with a size cap.
+fn read_object(full: &Utf8Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let file = std::fs::File::open(full).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    file.take(PROJECT_FILE_CAP + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > PROJECT_FILE_CAP {
+        return Err(format!("larger than {PROJECT_FILE_CAP} bytes"));
+    }
+    match serde_json::from_str(&strict_json(&text)).map_err(|e| e.to_string())? {
+        serde_json::Value::Object(object) => Ok(object),
+        _ => Err("not a JSON object".to_owned()),
+    }
 }
 
 /// `text` without the comments and trailing commas tsc accepts in a
@@ -283,6 +416,144 @@ mod tests {
         let why = solution(r#"{"files": [], "references": [{"path": "./a"}]"#).unwrap_err();
         assert!(why.contains("cannot read `tsconfig.json`"), "{why}");
         assert!(solution("[]").is_err());
+    }
+
+    #[test]
+    fn inputs_inherited_through_relative_extends_decide_a_solution() {
+        let defs = defs("version = 1\n[js]\n");
+        let def = typecheck(&defs, ".");
+        let (_dir, tree) = tree();
+        let write = |path: &str, text: &str| {
+            let full = tree.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        let solution = |text: &str| {
+            write("tsconfig.json", text);
+            find(def, &tree).map(|p| p.unwrap().solution)
+        };
+        let refs = r#""references": [{"path": "./a"}]"#;
+
+        // `"files": []` inherited from a base, with or without `.json`, and
+        // through a chain of bases in other directories.
+        write("base.json", r#"{"files": []}"#);
+        assert_eq!(
+            solution(&format!(r#"{{"extends": "./base.json", {refs}}}"#)),
+            Ok(true)
+        );
+        assert_eq!(
+            solution(&format!(r#"{{"extends": "./base", {refs}}}"#)),
+            Ok(true)
+        );
+        write("config/mid.json", r#"{"extends": "../base.json"}"#);
+        assert_eq!(
+            solution(&format!(r#"{{"extends": "./config/mid.json", {refs}}}"#)),
+            Ok(true)
+        );
+
+        // Inherited inputs, or the file's own, are checked by plain tsc.
+        write("src.json", r#"{"include": ["src"]}"#);
+        assert_eq!(
+            solution(&format!(r#"{{"extends": "./src.json", {refs}}}"#)),
+            Ok(false)
+        );
+        assert_eq!(
+            solution(&format!(
+                r#"{{"extends": "./base.json", "include": ["src"], {refs}}}"#
+            )),
+            Ok(false)
+        );
+        // A later base in an array overrides an earlier one.
+        write("none.json", r#"{"include": []}"#);
+        assert_eq!(
+            solution(&format!(
+                r#"{{"extends": ["./src.json", "./none.json"], {refs}}}"#
+            )),
+            Ok(true)
+        );
+        assert_eq!(
+            solution(&format!(
+                r#"{{"extends": ["./none.json", "./src.json"], {refs}}}"#
+            )),
+            Ok(false)
+        );
+        // A base with no input list: tsc checks every file below it.
+        write("opts.json", r#"{"compilerOptions": {"strict": true}}"#);
+        assert_eq!(
+            solution(&format!(r#"{{"extends": "./opts.json", {refs}}}"#)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_tsconfig_with_references_whose_inputs_cannot_be_known_is_an_error() {
+        let defs = defs("version = 1\n[js]\n");
+        let def = typecheck(&defs, ".");
+        let (_dir, tree) = tree();
+        let write = |path: &str, text: &str| {
+            let full = tree.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        let solution = |text: &str| {
+            write("tsconfig.json", text);
+            find(def, &tree).map(|p| p.unwrap().solution)
+        };
+        let refs = r#""references": [{"path": "./a"}]"#;
+        let unknown = |text: &str, cause: &str| {
+            let why = solution(text).unwrap_err();
+            assert!(
+                why.contains("cannot tell which files `tsconfig.json` gives tsc"),
+                "{why}"
+            );
+            assert!(why.contains(cause), "{cause}: {why}");
+        };
+
+        write(
+            "node_modules/@tsconfig/base/tsconfig.json",
+            r#"{"files": []}"#,
+        );
+        unknown(
+            &format!(r#"{{"extends": "@tsconfig/base/tsconfig.json", {refs}}}"#),
+            "a package",
+        );
+        unknown(
+            &format!(r#"{{"extends": "./node_modules/@tsconfig/base/tsconfig.json", {refs}}}"#),
+            "in node_modules",
+        );
+        unknown(
+            &format!(r#"{{"extends": "../outside.json", {refs}}}"#),
+            "outside the repository",
+        );
+        unknown(
+            &format!(r#"{{"extends": "./missing.json", {refs}}}"#),
+            "cannot read `missing.json`",
+        );
+        write("bad.json", r#"{"files": "#);
+        unknown(
+            &format!(r#"{{"extends": "./bad.json", {refs}}}"#),
+            "cannot read `bad.json`",
+        );
+        write("loop-a.json", r#"{"extends": "./loop-b.json"}"#);
+        write("loop-b.json", r#"{"extends": "./loop-a.json"}"#);
+        unknown(
+            &format!(r#"{{"extends": "./loop-a.json", {refs}}}"#),
+            "extends it back",
+        );
+        unknown(&format!(r#"{{"extends": 1, {refs}}}"#), "not a string");
+
+        // Bases are not read when the answer does not depend on them: no
+        // `references`, or both input lists of the file's own.
+        assert_eq!(
+            solution(r#"{"extends": "@tsconfig/node20/tsconfig.json"}"#),
+            Ok(false)
+        );
+        assert_eq!(
+            solution(&format!(
+                r#"{{"extends": "@tsconfig/node20", "files": [], "include": [], {refs}}}"#
+            )),
+            Ok(true)
+        );
     }
 
     #[test]

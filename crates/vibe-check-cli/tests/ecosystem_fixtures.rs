@@ -374,6 +374,27 @@ fn a_tsconfig_that_cannot_be_read_blocks_rather_than_passing() {
 }
 
 #[test]
+fn a_tsconfig_with_references_extending_a_package_blocks_rather_than_passing() {
+    // Its inputs come from a base vibe-check does not follow, so whether tsc
+    // checks any file from it cannot be told.
+    let f = Fixture::new("js");
+    f.repo.write(
+        "tsconfig.json",
+        "{\"extends\": \"@acme/tsconfig/solution.json\", \
+         \"references\": [{\"path\": \"./packages/app\"}]}\n",
+    );
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let tsc = result(&report, "js.typecheck");
+    assert_eq!(tsc["outcome"], "error");
+    let summary = tsc["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("cannot tell which files `tsconfig.json` gives tsc"),
+        "{summary}"
+    );
+}
+
+#[test]
 fn a_failing_pytest_test_blocks_and_names_its_file() {
     let f = Fixture::new("python");
     f.repo.write(
