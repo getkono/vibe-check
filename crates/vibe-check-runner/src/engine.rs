@@ -9,7 +9,10 @@
 //! 5. Inputs unchanged since a cached pass → cached.
 //! 6. Run `--fix` steps if asked, then the check's steps.
 //! 7. A failure with baseline on → re-run on the merge base; findings that
-//!    exist there are pre-existing, and if all are, the result is too.
+//!    exist there (as many copies as there) are pre-existing, and if all are,
+//!    the result is too — unless either output was truncated or the base did
+//!    not fail at the same step with the same exit code, which keeps it
+//!    blocking.
 //! 8. A blocking result with a live waiver → waived.
 //!
 //! Checks run concurrently up to `jobs`, except that checks sharing an
@@ -17,7 +20,7 @@
 //! waits for its prerequisites. Results are sorted by id, so completion order
 //! never reaches the report.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +29,7 @@ use tokio::sync::{OnceCell, Semaphore};
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{Arg, CheckDef, Inputs, PassWhen, Step};
 use vibe_check_core::plan::PlannedCheck;
-use vibe_check_core::result::{CheckResult, Finding, Outcome, Report};
+use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
 
 use crate::clock::Stopwatch;
 use crate::exec::{Exec, ExecError, ProcessOutput, ProcessPlan};
@@ -111,6 +114,46 @@ struct StepsOutcome {
     summary: String,
     findings: Vec<Finding>,
     log: String,
+    /// Which step decided the outcome, and its exit code: a baseline compares
+    /// only failures of the same step with the same code.
+    failed_at: Option<(usize, Option<i32>)>,
+    /// Output was cut at [`crate::exec::OUTPUT_CAP`] or findings at
+    /// [`parse::MAX_FINDINGS`], so the findings are not the whole story.
+    incomplete: bool,
+}
+
+impl StepsOutcome {
+    fn error(summary: String, log: String) -> Self {
+        Self {
+            outcome: Outcome::Error,
+            summary,
+            findings: Vec::new(),
+            log,
+            failed_at: None,
+            incomplete: false,
+        }
+    }
+}
+
+/// Why a head failure and a merge-base run cannot be compared finding for
+/// finding, if they cannot.
+fn incomparable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
+    if head.incomplete {
+        return Some("the output was truncated, so not every finding was read".to_owned());
+    }
+    if base.incomplete {
+        return Some(
+            "the merge-base output was truncated, so not every finding was read".to_owned(),
+        );
+    }
+    if base.outcome != Outcome::Fail || base.failed_at != head.failed_at {
+        return Some(
+            "the merge base did not fail the same way (step and exit code), so the failure \
+             may hold something no finding names"
+                .to_owned(),
+        );
+    }
+    None
 }
 
 impl Engine {
@@ -243,16 +286,14 @@ impl Engine {
     ) -> StepsOutcome {
         let base = self.prepared.merge_base.as_deref();
         let mut last: Option<ProcessOutput> = None;
-        for step in steps {
+        for (index, step) in steps.iter().enumerate() {
             let args = match self.expand(def, step, base, files) {
                 Ok(args) => args,
                 Err(e) => {
-                    return StepsOutcome {
-                        outcome: Outcome::Error,
-                        summary: format!("cannot build `{}`: {e}", step.display()),
-                        findings: Vec::new(),
-                        log: String::new(),
-                    };
+                    return StepsOutcome::error(
+                        format!("cannot build `{}`: {e}", step.display()),
+                        String::new(),
+                    );
                 }
             };
             let (program, args) =
@@ -270,25 +311,18 @@ impl Engine {
                         }
                         _ => String::new(),
                     };
-                    return StepsOutcome {
-                        outcome: Outcome::Error,
-                        summary: format!("{e}{hint}"),
-                        findings: Vec::new(),
-                        log: String::new(),
-                    };
+                    return StepsOutcome::error(format!("{e}{hint}"), String::new());
                 }
             };
             if output.timed_out {
-                return StepsOutcome {
-                    outcome: Outcome::Error,
-                    summary: format!(
+                return StepsOutcome::error(
+                    format!(
                         "`{}` timed out after {}s",
                         step.display(),
                         self.options.timeout.as_secs()
                     ),
-                    findings: Vec::new(),
-                    log: tail(&output),
-                };
+                    tail(&output),
+                );
             }
             if !output.succeeded() {
                 let findings = parse::findings(
@@ -309,19 +343,16 @@ impl Engine {
                     } else {
                         format!("{} finding(s) ({code})", findings.len())
                     },
+                    incomplete: output.truncated || findings.len() >= parse::MAX_FINDINGS,
                     findings,
                     log: tail(&output),
+                    failed_at: Some((index, output.exit_code)),
                 };
             }
             last = Some(output);
         }
         let Some(output) = last else {
-            return StepsOutcome {
-                outcome: Outcome::Error,
-                summary: "the check has no steps".to_owned(),
-                findings: Vec::new(),
-                log: String::new(),
-            };
+            return StepsOutcome::error("the check has no steps".to_owned(), String::new());
         };
         let findings = parse::findings(
             def.output,
@@ -335,8 +366,10 @@ impl Engine {
             return StepsOutcome {
                 outcome: Outcome::Fail,
                 summary: format!("{} finding(s)", findings.len()),
+                incomplete: output.truncated || findings.len() >= parse::MAX_FINDINGS,
                 findings,
                 log: tail(&output),
+                failed_at: Some((steps.len(), output.exit_code)),
             };
         }
         StepsOutcome {
@@ -344,6 +377,8 @@ impl Engine {
             summary: "passed".to_owned(),
             findings: Vec::new(),
             log: String::new(),
+            failed_at: None,
+            incomplete: false,
         }
     }
 
@@ -376,7 +411,7 @@ impl Engine {
             .clone()
     }
 
-    async fn baseline(&self, def: &CheckDef, result: &mut CheckResult) {
+    async fn baseline(&self, def: &CheckDef, head: &StepsOutcome, result: &mut CheckResult) {
         let tree = match self.base_tree().await {
             Ok(tree) => tree,
             Err(e) => {
@@ -394,9 +429,8 @@ impl Engine {
                 );
             }
             _ => {
-                let fingerprints: BTreeSet<String> =
-                    base.findings.into_iter().map(|f| f.fingerprint).collect();
-                result.apply_baseline(&fingerprints);
+                let reason = incomparable(head, &base);
+                result.apply_baseline(&fingerprint_counts(&base.findings), reason.as_deref());
             }
         }
     }
@@ -513,12 +547,12 @@ impl Engine {
         let ran = self
             .run_steps(def, &def.steps, &self.prepared.root, &files)
             .await;
-        let mut result = make(ran.outcome, ran.summary);
-        result.findings = ran.findings;
-        result.log = ran.log;
+        let mut result = make(ran.outcome, ran.summary.clone());
+        result.findings = ran.findings.clone();
+        result.log = ran.log.clone();
 
         if result.outcome == Outcome::Fail && planned.baseline {
-            self.baseline(def, &mut result).await;
+            self.baseline(def, &ran, &mut result).await;
         }
         if result.outcome.is_blocking()
             && let Some(waiver) = self.prepared.waivers.for_check(def)
@@ -698,6 +732,33 @@ pub async fn run(
 mod tests {
     use super::*;
     use vibe_check_core::config::Config;
+
+    fn failed(step: usize, code: i32, incomplete: bool) -> StepsOutcome {
+        StepsOutcome {
+            outcome: Outcome::Fail,
+            summary: String::new(),
+            findings: Vec::new(),
+            log: String::new(),
+            failed_at: Some((step, Some(code))),
+            incomplete,
+        }
+    }
+
+    #[test]
+    fn only_the_same_complete_failure_is_comparable() {
+        assert_eq!(
+            incomparable(&failed(0, 1, false), &failed(0, 1, false)),
+            None
+        );
+        assert!(incomparable(&failed(0, 1, true), &failed(0, 1, false)).is_some());
+        assert!(incomparable(&failed(0, 1, false), &failed(0, 1, true)).is_some());
+        assert!(incomparable(&failed(0, 101, false), &failed(0, 1, false)).is_some());
+        assert!(incomparable(&failed(1, 1, false), &failed(0, 1, false)).is_some());
+        let mut passed = failed(0, 0, false);
+        passed.outcome = Outcome::Pass;
+        passed.failed_at = None;
+        assert!(incomparable(&failed(0, 1, false), &passed).is_some());
+    }
 
     #[test]
     fn prerequisites_run_in_an_earlier_wave() {

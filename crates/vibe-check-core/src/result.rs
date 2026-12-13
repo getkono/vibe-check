@@ -4,7 +4,7 @@
 //! [`Outcome::Error`], and an error blocks exactly like a failure. Nothing
 //! that went wrong is ever reported as a pass.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -167,23 +167,66 @@ impl CheckResult {
     /// Mark findings that also exist on the merge base, and downgrade a
     /// failure to [`Outcome::PreExisting`] when every finding does.
     ///
-    /// A failure with no findings cannot be compared, so it keeps blocking:
-    /// "we could not tell what is new" is not "nothing is new".
-    pub fn apply_baseline(&mut self, base_fingerprints: &BTreeSet<String>) {
+    /// `base_counts` is how many times each fingerprint occurs on the merge
+    /// base. A fingerprint carries no line number, so the head may repeat one
+    /// the base has: only as many head copies as the base has are
+    /// pre-existing, and every copy beyond that is new.
+    ///
+    /// `incomparable` is the caller's reason the two runs cannot be compared
+    /// finding for finding: an output cut at a cap, or a base run that failed
+    /// differently (another step or exit code), so the head failure may hold
+    /// something no parser turned into a finding. Findings are still marked,
+    /// but the failure keeps blocking.
+    ///
+    /// A failure with no findings cannot be compared either, so it keeps
+    /// blocking: "we could not tell what is new" is not "nothing is new".
+    pub fn apply_baseline(
+        &mut self,
+        base_counts: &BTreeMap<String, usize>,
+        incomparable: Option<&str>,
+    ) {
+        let mut left = base_counts.clone();
         for finding in &mut self.findings {
-            finding.pre_existing = base_fingerprints.contains(&finding.fingerprint);
+            finding.pre_existing = match left.get_mut(&finding.fingerprint) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    true
+                }
+                _ => false,
+            };
         }
-        if self.outcome == Outcome::Fail
-            && !self.findings.is_empty()
-            && self.findings.iter().all(|f| f.pre_existing)
+        if self.outcome != Outcome::Fail
+            || self.findings.is_empty()
+            || !self.findings.iter().all(|f| f.pre_existing)
         {
-            self.outcome = Outcome::PreExisting;
-            self.summary = format!(
-                "{} finding(s), all already present on the merge base",
-                self.findings.len()
-            );
+            return;
+        }
+        match incomparable {
+            Some(reason) => {
+                self.summary = format!(
+                    "{}; every finding is on the merge base, but it still blocks: {reason}",
+                    self.summary
+                );
+            }
+            None => {
+                self.outcome = Outcome::PreExisting;
+                self.summary = format!(
+                    "{} finding(s), all already present on the merge base",
+                    self.findings.len()
+                );
+            }
         }
     }
+}
+
+/// How many times each fingerprint occurs in `findings`.
+#[must_use]
+pub fn fingerprint_counts(findings: &[Finding]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for finding in findings {
+        *counts.entry(finding.fingerprint.clone()).or_insert(0) += 1;
+    }
+    counts
 }
 
 /// A configuration change that makes checking weaker than on the merge base.
@@ -243,7 +286,7 @@ impl Report {
     /// How many results have each outcome, in outcome order.
     #[must_use]
     pub fn tally(&self) -> Vec<(Outcome, usize)> {
-        let mut counts = std::collections::BTreeMap::new();
+        let mut counts = BTreeMap::new();
         for result in &self.results {
             *counts.entry(result.outcome).or_insert(0_usize) += 1;
         }
@@ -310,23 +353,55 @@ mod tests {
     fn baseline_downgrades_only_when_every_finding_is_old() {
         let old = Finding::new("c", Some("a".into()), None, None, "old".into());
         let new = Finding::new("c", Some("a".into()), None, None, "new".into());
-        let base = BTreeSet::from([old.fingerprint.clone()]);
+        let base = fingerprint_counts(std::slice::from_ref(&old));
 
         let mut all_old = failing(vec![old.clone()]);
-        all_old.apply_baseline(&base);
+        all_old.apply_baseline(&base, None);
         assert_eq!(all_old.outcome, Outcome::PreExisting);
 
         let mut mixed = failing(vec![old, new]);
-        mixed.apply_baseline(&base);
+        mixed.apply_baseline(&base, None);
         assert_eq!(mixed.outcome, Outcome::Fail);
         assert!(mixed.findings[0].pre_existing);
         assert!(!mixed.findings[1].pre_existing);
     }
 
     #[test]
+    fn a_repeat_beyond_the_base_count_is_new() {
+        let at_1 = Finding::new("c", Some("a".into()), Some(1), None, "x".into());
+        let at_9 = Finding::new("c", Some("a".into()), Some(9), None, "x".into());
+        assert_eq!(at_1.fingerprint, at_9.fingerprint);
+        let base = fingerprint_counts(std::slice::from_ref(&at_1));
+
+        let mut repeated = failing(vec![at_1.clone(), at_9]);
+        repeated.apply_baseline(&base, None);
+        assert_eq!(repeated.outcome, Outcome::Fail);
+        assert_eq!(
+            repeated.findings.iter().filter(|f| f.pre_existing).count(),
+            1
+        );
+
+        let both = fingerprint_counts(&[at_1.clone(), at_1.clone()]);
+        let mut same = failing(vec![at_1.clone(), at_1]);
+        same.apply_baseline(&both, None);
+        assert_eq!(same.outcome, Outcome::PreExisting);
+    }
+
+    #[test]
+    fn an_incomparable_run_keeps_blocking_even_when_every_finding_is_old() {
+        let old = Finding::new("c", Some("a".into()), None, None, "old".into());
+        let base = fingerprint_counts(std::slice::from_ref(&old));
+        let mut result = failing(vec![old]);
+        result.apply_baseline(&base, Some("the head output was truncated"));
+        assert_eq!(result.outcome, Outcome::Fail);
+        assert!(result.findings[0].pre_existing);
+        assert!(result.summary.contains("truncated"), "{}", result.summary);
+    }
+
+    #[test]
     fn a_failure_without_findings_cannot_be_baselined() {
         let mut result = failing(Vec::new());
-        result.apply_baseline(&BTreeSet::new());
+        result.apply_baseline(&BTreeMap::new(), None);
         assert_eq!(result.outcome, Outcome::Fail);
     }
 }
