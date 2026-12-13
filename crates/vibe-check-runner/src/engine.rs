@@ -658,6 +658,7 @@ impl Engine {
             && let Some(waiver) = self.prepared.waivers.for_check(def)
         {
             result.summary = format!("{} (waived)", result.summary);
+            result.waived_outcome = Some(result.outcome);
             result.outcome = Outcome::Waived;
             result.waiver = Some(waiver.clone());
         }
