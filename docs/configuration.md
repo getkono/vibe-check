@@ -126,7 +126,7 @@ workspace's `exclude`, or give each workspace its own `rust.scope`.
 |---|---|---|---|
 | `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. |
 | `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome. |
-| `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. |
+| `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. |
 | `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |
 | `js.scope` | array of tables | the root | Packages checked as separate units; see [Scopes](#scopes). |
 
@@ -165,7 +165,9 @@ workspace's `exclude`, or give each workspace its own `rust.scope`.
 ### `[[repo.freshness]]`
 
 Runs a command, then fails if `git diff --exit-code` shows a change. Use it for
-generated files that are committed.
+generated files that are committed. A command that exits non-zero also fails.
+A command whose program is not installed, or whose toolchain a mise shim could
+not start, is an error naming the cause, never a stale-file failure.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

@@ -449,8 +449,9 @@ const MISE_EXEC_MARKERS: &[&str] = &[
 /// code is no finding about the code. `via_mise` is whether vibe-check ran it
 /// through mise; a program run directly that prints mise's marker (a
 /// repository command that itself calls mise) has run, and failed, unless
-/// the line is one of [`MISE_EXEC_MARKERS`]: mise could not start the
-/// program, whoever called it.
+/// the line says mise could not start a program at all (a shim whose tool is
+/// not installed, has no version set, or cannot be executed): that program
+/// never started, whoever called it.
 #[must_use]
 pub fn provisioning_failure(stderr: &[u8], via_mise: bool) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
