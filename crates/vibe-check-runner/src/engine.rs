@@ -9,6 +9,9 @@
 //! 5. A tool that reads its project from a file that is in neither the
 //!    scope nor a directory above it (tsc with no `tsconfig.json`, which
 //!    prints its help and exits 1) → error naming the file; nothing runs.
+//!    So is one that cannot be read to tell whether it is a solution-style
+//!    project; one that is runs the check's solution steps (`tsc -b`)
+//!    rather than steps that would check no file (the `project` module).
 //!    Checked again in the merge-base checkout before a baseline run.
 //! 6. A tool is unavailable → error, with how to install it and the failing
 //!    command's own error lines. Each tool is probed through mise scoped to
@@ -64,6 +67,7 @@ use crate::git;
 use crate::guard::caught;
 use crate::parse;
 use crate::prepare::Prepared;
+use crate::project::{self, ProjectFile};
 use crate::store::ResultCache;
 use crate::tools::{
     NIGHTLY_TOOL, Provision, Provisioner, error_excerpt, provisioning_failure, rust_toolchain_dir,
@@ -197,41 +201,6 @@ fn incomparable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
     None
 }
 
-/// Why `def` cannot run in `tree` (the worktree root, or the merge-base
-/// checkout), if a file its tool reads its project from
-/// ([`CheckDef::project_files`]) is in neither its scope nor any directory
-/// above it within `tree`. Looked for on disk, as the tool looks for it.
-fn missing_project_file(def: &CheckDef, tree: &Utf8Path) -> Option<String> {
-    if def.project_files.is_empty() {
-        return None;
-    }
-    let scope = if def.scope == "." {
-        Utf8Path::new("")
-    } else {
-        def.scope.as_path()
-    };
-    let found = scope.ancestors().any(|dir| {
-        def.project_files
-            .iter()
-            .any(|name| tree.join(dir).join(name).is_file())
-    });
-    if found {
-        return None;
-    }
-    let names = def
-        .project_files
-        .iter()
-        .map(|n| format!("`{n}`"))
-        .collect::<Vec<_>>()
-        .join(" or ");
-    let program = def.steps.first().map_or_else(String::new, Step::display);
-    Some(format!(
-        "no {names} in `{}` or a directory above it in the repository, so `{program}` \
-         has no project to check; add one, or turn the check off in vibe-check.toml",
-        def.scope
-    ))
-}
-
 impl Engine {
     fn head_sha(&self) -> Option<&str> {
         self.prepared.head.as_ref().map(|h| h.sha.as_str())
@@ -339,6 +308,7 @@ impl Engine {
         tree: &Utf8Path,
         base: Option<&str>,
         files: &[Utf8PathBuf],
+        project: Option<&ProjectFile>,
     ) -> Result<Vec<String>, String> {
         let head = self.head_sha();
         let mut args = Vec::new();
@@ -363,26 +333,39 @@ impl Engine {
                 Arg::ExcludeWithoutRustVersion => args.extend(
                     cargo_workspace::exclude_without_rust_version(&tree.join(&def.scope))?,
                 ),
+                Arg::ProjectFile => {
+                    args.push(project.ok_or("no project file")?.relative.to_string());
+                }
             }
         }
         Ok(args)
     }
 
-    /// Run steps in `tree` (the worktree root, or the merge-base checkout).
+    /// Run the check's fix steps, or its steps, in `tree` (the worktree
+    /// root, or the merge-base checkout). The steps are its solution steps
+    /// where the project file found in `tree` is a solution-style project.
     async fn run_steps(
         &self,
         def: &CheckDef,
-        steps: &[Step],
+        fix: bool,
         tree: &Utf8Path,
         files: &[Utf8PathBuf],
     ) -> StepsOutcome {
-        if let Some(why) = missing_project_file(def, tree) {
-            return StepsOutcome::error(why, String::new());
-        }
+        let project = match project::find(def, tree) {
+            Ok(project) => project,
+            Err(why) => return StepsOutcome::error(why, String::new()),
+        };
+        let steps = if fix {
+            &def.fix
+        } else if project.as_ref().is_some_and(|p| p.solution) {
+            &def.solution_steps
+        } else {
+            &def.steps
+        };
         let base = self.prepared.merge_base.as_deref();
         let mut last: Option<ProcessOutput> = None;
         for (index, step) in steps.iter().enumerate() {
-            let args = match self.expand(def, step, tree, base, files) {
+            let args = match self.expand(def, step, tree, base, files, project.as_ref()) {
                 Ok(args) => args,
                 Err(e) => {
                     return StepsOutcome::error(
@@ -590,7 +573,7 @@ impl Engine {
             result.apply_baseline(&BTreeMap::new(), None);
             return;
         }
-        let base = self.run_steps(def, &def.steps, &tree, &files).await;
+        let base = self.run_steps(def, false, &tree, &files).await;
         match base.outcome {
             Outcome::Error => {
                 result.summary = format!(
@@ -659,7 +642,7 @@ impl Engine {
         }
         // Before the cache: a project file need not be tracked, so removing
         // one can leave the cache key unchanged.
-        if let Some(why) = missing_project_file(def, &self.prepared.root) {
+        if let Err(why) = project::find(def, &self.prepared.root) {
             return make(Outcome::Error, why);
         }
 
@@ -718,15 +701,13 @@ impl Engine {
         }
 
         if self.options.fix && !def.fix.is_empty() {
-            let fixed = self
-                .run_steps(def, &def.fix, &self.prepared.root, &files)
-                .await;
+            let fixed = self.run_steps(def, true, &self.prepared.root, &files).await;
             if fixed.outcome == Outcome::Error {
                 return make(Outcome::Error, format!("--fix: {}", fixed.summary));
             }
         }
         let ran = self
-            .run_steps(def, &def.steps, &self.prepared.root, &files)
+            .run_steps(def, false, &self.prepared.root, &files)
             .await;
         let mut result = make(ran.outcome, ran.summary.clone());
         result.findings = ran.findings.clone();
@@ -1077,44 +1058,6 @@ mod tests {
         passed.outcome = Outcome::Pass;
         passed.failed_at = None;
         assert!(incomparable(&failed(0, 1, false), &passed).is_some());
-    }
-
-    #[test]
-    fn a_project_file_is_found_in_the_scope_or_above_it_and_named_when_missing() {
-        let config = Config::parse(
-            "version = 1\n[js]\n[[js.scope]]\npath = \"packages/a\"\n\
-             [[js.scope]]\npath = \"packages/b\"\n",
-        )
-        .unwrap();
-        let defs = vibe_check_core::catalogue::build(&config);
-        let typecheck = |scope: &str| {
-            defs.iter()
-                .find(|d| d.check == "js.typecheck" && d.scope == scope)
-                .unwrap()
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let tree = Utf8Path::from_path(dir.path()).unwrap();
-        std::fs::create_dir_all(tree.join("packages/a")).unwrap();
-        std::fs::create_dir_all(tree.join("packages/b")).unwrap();
-
-        let why = missing_project_file(typecheck("packages/a"), tree).unwrap();
-        assert!(why.contains("no `tsconfig.json` in `packages/a`"), "{why}");
-
-        std::fs::write(tree.join("packages/a/tsconfig.json"), "{}").unwrap();
-        assert_eq!(missing_project_file(typecheck("packages/a"), tree), None);
-        assert!(missing_project_file(typecheck("packages/b"), tree).is_some());
-
-        // tsc walks up from where it runs, so a root tsconfig.json serves
-        // every scope below it.
-        std::fs::write(tree.join("tsconfig.json"), "{}").unwrap();
-        assert_eq!(missing_project_file(typecheck("packages/b"), tree), None);
-
-        // A check that reads no project file never asks.
-        let install = defs.iter().find(|d| d.check == "js.install").unwrap();
-        assert_eq!(
-            missing_project_file(install, Utf8Path::new("/nonexistent")),
-            None
-        );
     }
 
     #[test]

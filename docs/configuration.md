@@ -126,7 +126,7 @@ workspace's `exclude`, or give each workspace its own `rust.scope`.
 |---|---|---|---|
 | `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. bun and pnpm run through mise at the version the repository pins for each scope, by the precedence in [Package manager versions](#package-manager-versions); npm comes with node, which the repository provides. |
 | `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome. |
-| `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. |
+| `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. When that `tsconfig.json` is solution-style (`references`, with `"files": []` or `"include": []` and no other inputs), `tsc --noEmit` would check no file, so the check runs `tsc -b <tsconfig> --noEmit` instead, which checks every referenced project and needs TypeScript 5.6 or later (an older one fails with TS5094). A `tsconfig.json` that cannot be parsed is an error. |
 | `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |
 | `js.scope` | array of tables | the root | Packages checked as separate units; see [Scopes](#scopes). |
 

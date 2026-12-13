@@ -17,12 +17,19 @@ use camino::Utf8Path;
 use vibe_check_testkit::{TestRepo, ToolStubs};
 
 /// bun: installs nothing, runs the test script, and as `bun x tsc` reports
-/// `const x: number = "…"` the way `tsc --pretty false` does.
+/// `const x: number = "…"` the way `tsc --pretty false` does. Like tsc, it
+/// checks no file from a solution-style `tsconfig.json` (`"files": []`)
+/// unless in build mode (`-b`), which checks every referenced project.
 const BUN: &str = r#"case "$1" in
   --version) echo "1.0.0-stub" ;;
   install) exit 0 ;;
   x)
-    found=$(grep -rln --include='*.ts' 'number = "' src | sort)
+    dirs=src
+    case " $* " in
+      *" -b "*) dirs=packages ;;
+      *) grep -q '"files": \[\]' tsconfig.json && exit 0 ;;
+    esac
+    found=$(grep -rln --include='*.ts' 'number = "' $dirs | sort)
     [ -z "$found" ] && exit 0
     for f in $found; do echo "$f(1,7): error TS2322: Type 'string' is not assignable to type 'number'."; done
     exit 2 ;;
@@ -314,6 +321,56 @@ fn js_lint_and_type_errors_block_with_located_findings() {
         [("src/index.ts".to_owned(), "TS2322".to_owned(), false)]
     );
     assert_eq!(result(&report, "js.test")["outcome"], "pass");
+}
+
+/// A solution-style `tsconfig.json`, as `tsc --init` and Vite write it, over
+/// one referenced project.
+const SOLUTION_TSCONFIG: &str = "{\n  // Checks nothing itself.\n  \"files\": [],\n  \
+     \"references\": [{ \"path\": \"./packages/app\" },],\n}\n";
+
+#[test]
+fn a_type_error_in_a_project_a_solution_tsconfig_references_blocks() {
+    let f = Fixture::new("js");
+    f.repo.write("tsconfig.json", SOLUTION_TSCONFIG);
+    f.repo.write(
+        "packages/app/tsconfig.json",
+        "{\"compilerOptions\": {\"composite\": true, \"strict\": true}}\n",
+    );
+    f.repo
+        .write("packages/app/index.ts", "export const x: number = 1;\n");
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(result(&report, "js.typecheck")["outcome"], "pass");
+
+    // tsc --noEmit would check no file here and pass; build mode checks the
+    // referenced project.
+    f.repo
+        .write("packages/app/index.ts", "export const x: number = \"s\";\n");
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let tsc = result(&report, "js.typecheck");
+    assert_eq!(tsc["outcome"], "fail");
+    assert_eq!(
+        findings(tsc),
+        [(
+            "packages/app/index.ts".to_owned(),
+            "TS2322".to_owned(),
+            false
+        )]
+    );
+}
+
+#[test]
+fn a_tsconfig_that_cannot_be_read_blocks_rather_than_passing() {
+    let f = Fixture::new("js");
+    f.repo
+        .write("tsconfig.json", "{ \"files\": [], \"references\": [\n");
+    let (code, report) = f.run(&["--no-cache"]);
+    assert_eq!(code, 1, "{report}");
+    let tsc = result(&report, "js.typecheck");
+    assert_eq!(tsc["outcome"], "error");
+    let summary = tsc["summary"].as_str().unwrap();
+    assert!(summary.contains("cannot read `tsconfig.json`"), "{summary}");
 }
 
 #[test]
