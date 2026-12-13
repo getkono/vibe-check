@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use crate::config::{
     ActionsTool, Commits, Config, DepsTool, Features, GoLint, JsCheck, JsTest, JsTypecheck,
-    PackageManager, PythonCheck, PythonTest, PythonTypecheck, RepoConfig, RustTest, Scope,
+    PackageManager, PythonCheck, PythonTest, PythonTypecheck, RepoConfig, RustFmt, RustTest, Scope,
     ShellTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
@@ -123,6 +123,11 @@ pub enum OutputFormat {
     LocatedErrors,
     /// Every non-empty stdout line is a path that needs attention.
     PathList,
+    /// `cargo fmt -- --files-with-diff`: [`Self::PathList`] on stdout. A
+    /// stderr warning that rustfmt ignored a configured option (a
+    /// nightly-only one on another toolchain, or one it does not know) makes
+    /// the check an error: it checked less than the repository configured.
+    Rustfmt,
     /// SARIF 2.1.0 on stdout.
     Sarif,
     /// cargo's `--message-format=json` stream: compiler diagnostics from
@@ -165,6 +170,7 @@ impl OutputFormat {
             Self::Located => "located",
             Self::LocatedErrors => "located-errors",
             Self::PathList => "path-list",
+            Self::Rustfmt => "rustfmt",
             Self::Sarif => "sarif",
             Self::CargoJson => "cargo-json",
             Self::RustTests => "rust-tests",
@@ -441,19 +447,24 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             scope,
             defs: Vec::new(),
         };
-        if rust.fmt {
+        if rust.fmt.enabled() {
+            // `cargo-nightly` is rustup's nightly, which the runner installs
+            // once before checks start; `+nightly` overrides the scope's
+            // toolchain file for this one command. The step's tool and
+            // arguments are part of the definition, so the choice is part of
+            // the cache key, and the nightly rustfmt's version is too.
+            let (tool, cargo): (&str, &[&str]) = match rust.fmt {
+                RustFmt::Nightly => ("cargo-nightly", &["+nightly", "fmt", "--all"]),
+                RustFmt::Toolchain | RustFmt::Off => ("cargo", &["fmt", "--all"]),
+            };
             let def = b.add(
                 "rust.fmt",
                 "rustfmt formatting",
-                vec![Step::new(
-                    "cargo",
-                    "cargo",
-                    &["fmt", "--all", "--check", "--", "--files-with-diff"],
-                )],
+                vec![Step::new(tool, "cargo", cargo).lits(&["--check", "--", "--files-with-diff"])],
                 Inputs::files(&["rs"], &["rustfmt.toml", ".rustfmt.toml"]),
             );
-            def.output = OutputFormat::PathList;
-            def.fix = vec![Step::new("cargo", "cargo", &["fmt", "--all"])];
+            def.output = OutputFormat::Rustfmt;
+            def.fix = vec![Step::new(tool, "cargo", cargo)];
         }
         if rust.clippy {
             let def = b.add(
@@ -1127,8 +1138,8 @@ pub fn build(config: &Config) -> Vec<CheckDef> {
 #[must_use]
 pub fn every_variant() -> Vec<CheckDef> {
     use crate::config::{GoConfig, JsConfig, PythonConfig, PythonManager, RustConfig};
-    let rust = |test| RustConfig {
-        fmt: true,
+    let rust = |fmt, test| RustConfig {
+        fmt,
         clippy: true,
         test,
         features: Features::All,
@@ -1162,7 +1173,7 @@ pub fn every_variant() -> Vec<CheckDef> {
     };
     let mut configs = vec![Config {
         version: crate::config::VERSION,
-        rust: Some(rust(RustTest::Nextest)),
+        rust: Some(rust(RustFmt::Toolchain, RustTest::Nextest)),
         js: Some(js(PackageManager::Bun)),
         python: Some(python(PythonTypecheck::Mypy)),
         go: Some(GoConfig {
@@ -1177,7 +1188,7 @@ pub fn every_variant() -> Vec<CheckDef> {
     }];
     configs.push(Config {
         version: crate::config::VERSION,
-        rust: Some(rust(RustTest::Cargo)),
+        rust: Some(rust(RustFmt::Nightly, RustTest::Cargo)),
         js: Some(js(PackageManager::Pnpm)),
         python: Some(python(PythonTypecheck::Pyright)),
         ..Config::default()
@@ -1616,5 +1627,38 @@ command = ["cargo", "run", "--", "schema"]
             !fmt.inputs
                 .matches(scope, Utf8Path::new("shared/src/lib.rs"))
         );
+    }
+
+    fn fmt_def(fmt: &str) -> Option<CheckDef> {
+        build(&Config::parse(&format!("version = 1\n[rust]\nfmt = {fmt}\n")).unwrap())
+            .into_iter()
+            .find(|d| d.check == "rust.fmt")
+    }
+
+    #[test]
+    fn nightly_fmt_runs_cargo_plus_nightly_on_the_nightly_tool() {
+        let def = fmt_def("\"nightly\"").unwrap();
+        assert_eq!(
+            def.steps[0].display(),
+            "cargo +nightly fmt --all --check -- --files-with-diff"
+        );
+        assert_eq!(def.fix[0].display(), "cargo +nightly fmt --all");
+        assert_eq!(def.tools(), ["cargo-nightly"]);
+        assert_eq!(def.output, OutputFormat::Rustfmt);
+
+        let def = fmt_def("true").unwrap();
+        assert_eq!(
+            def.steps[0].display(),
+            "cargo fmt --all --check -- --files-with-diff"
+        );
+        assert_eq!(def.tools(), ["cargo"]);
+        assert_eq!(def.output, OutputFormat::Rustfmt);
+        assert_ne!(
+            Some(def),
+            fmt_def("\"nightly\""),
+            "the choice is in the def"
+        );
+
+        assert_eq!(fmt_def("false"), None);
     }
 }

@@ -394,7 +394,10 @@ fn render_tools(format: ToolsFormat) -> Result<String, Failure> {
                     ToolKind::Toolchain => (
                         "toolchain",
                         "native installer".to_owned(),
-                        "repository pin".to_owned(),
+                        def.floats.as_ref().map_or_else(
+                            || "repository pin".to_owned(),
+                            |channel| format!("floats with {channel}"),
+                        ),
                     ),
                     ToolKind::Check => (
                         "check",
@@ -417,7 +420,11 @@ fn render_tools(format: ToolsFormat) -> Result<String, Failure> {
         }
         ToolsFormat::Human => {
             for (id, def) in map.iter() {
-                let version = def.pin.as_deref().unwrap_or("(repository pin)");
+                let version = match (&def.pin, &def.floats) {
+                    (Some(pin), _) => pin.clone(),
+                    (None, Some(channel)) => format!("({channel})"),
+                    (None, None) => "(repository pin)".to_owned(),
+                };
                 let _ = writeln!(
                     out,
                     "{id:<20} {version:<18} {}  [{}]",
