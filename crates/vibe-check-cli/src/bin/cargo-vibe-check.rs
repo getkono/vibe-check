@@ -11,6 +11,7 @@ use std::ffi::{OsStr, OsString};
 use clap::Parser;
 use color_eyre::config::HookBuilder;
 use eyre::Result;
+use vibe_check::cli::with_default_command;
 use vibe_check::{Cli, panic};
 
 #[tokio::main]
@@ -31,10 +32,11 @@ async fn main() -> Result<()> {
 
     // `args_os`, never `args`. The `String` iterator panics on a non-UTF-8
     // argument, and it is evaluated here — outside the guard — so that panic
-    // would escape as 101 with no bundle, which is the exact hole this crate is
-    // closing. `args_os` hands the bytes to clap, which reports a usage error
+    // would escape as 101, a code the exit table does not describe. `args_os` hands the bytes to clap, which reports a usage error
     // and exits 2 like every other malformed command line.
-    let cli = Cli::parse_from(strip_cargo_subcommand(std::env::args_os()));
+    let cli = Cli::parse_from(with_default_command(strip_cargo_subcommand(
+        std::env::args_os(),
+    )));
     std::process::exit(i32::from(panic::run_guarded(cli).await));
 }
 
@@ -85,10 +87,10 @@ mod tests {
 
     #[test]
     fn does_not_eat_a_real_argument_that_happens_to_match() {
-        // `replay vibe-check` names a file; only position 1 is cargo's.
+        // `--check vibe-check` names a check; only position 1 is cargo's.
         assert_eq!(
-            strip(&["cargo-vibe-check", "replay", "vibe-check"]),
-            ["cargo-vibe-check", "replay", "vibe-check"]
+            strip(&["cargo-vibe-check", "--check", "vibe-check"]),
+            ["cargo-vibe-check", "--check", "vibe-check"]
         );
     }
 
@@ -102,7 +104,7 @@ mod tests {
     fn a_non_utf8_argument_passes_through_instead_of_panicking() {
         // The bug this signature exists to prevent. `std::env::args()` panics
         // on this input, and it panics *before* the guard in `vibe_check::panic`
-        // can turn a crash into exit 1 and a bundle — so the byte sequence has
+        // can turn a crash into exit 1 — so the byte sequence has
         // to survive as far as clap, which rejects it with a usage error.
         use std::os::unix::ffi::OsStringExt;
 

@@ -10,7 +10,7 @@ authors.workspace      = true
 publish     = false
 
 # No I/O, no async, no git, no processes. Everything here is a function of
-# values handed in, which is what makes planning and adjudication testable
+# values handed in, which is what makes planning and result handling testable
 # without a repository or a runtime. Side effects live in `vibe-check-runner`.
 [dependencies]
 blake3     = { workspace = true }

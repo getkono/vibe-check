@@ -1,22 +1,13 @@
-//! A subprocess runner that runs nothing.
-//!
-//! Capability logic is about turning a tool's output into a judgement. Testing
-//! that should not require the tool to be installed — `cargo-mutants`, `miri`,
-//! and `loom` are all things a contributor may not have, and a test suite that
-//! silently changes behaviour depending on what is on `PATH` is worse than one
-//! that skips.
-//!
-//! [`FakeExec`] answers from canned output and records the plans it was given,
-//! so a test can also assert *how* a tool would have been invoked — which is
-//! where the interesting mistakes live, such as forgetting to disable retries.
+//! A fake [`Exec`]: canned output per program, and a record of every plan.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use vibe_check_host::exec::{Exec, ExecError, ProcessOutput, ProcessPlan};
+use vibe_check_runner::exec::{Exec, ExecError, ProcessOutput, ProcessPlan};
 
-/// Canned process output, keyed by program name.
+/// Returns canned output keyed by the full command line (program and
+/// arguments joined by spaces), falling back to the program name.
 #[derive(Debug, Default)]
 pub struct FakeExec {
     responses: BTreeMap<String, ProcessOutput>,
@@ -24,42 +15,46 @@ pub struct FakeExec {
 }
 
 impl FakeExec {
-    /// A runner that knows about no programs.
-    ///
-    /// Running anything returns [`ExecError::NotFound`], which is the honest
-    /// answer: a test that did not say what a tool outputs has not decided what
-    /// the tool does.
+    /// No responses: every program is "not found".
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register output for a program.
+    /// Answer `command` (a program, or a full command line) with `output`.
     #[must_use]
-    pub fn with_output(mut self, program: &str, output: ProcessOutput) -> Self {
-        self.responses.insert(program.to_owned(), output);
+    pub fn with_output(mut self, command: &str, output: ProcessOutput) -> Self {
+        self.responses.insert(command.to_owned(), output);
         self
     }
 
-    /// Register a successful run producing `stdout`.
+    /// Answer `command` with exit 0 and `stdout`.
     #[must_use]
-    pub fn with_success(self, program: &str, stdout: impl Into<Vec<u8>>) -> Self {
+    pub fn with_success(self, command: &str, stdout: impl Into<Vec<u8>>) -> Self {
         self.with_output(
-            program,
+            command,
             ProcessOutput {
                 exit_code: Some(0),
                 stdout: stdout.into(),
-                stderr: Vec::new(),
-                duration_ms: 1,
-                timed_out: false,
+                ..ProcessOutput::default()
             },
         )
     }
 
-    /// The plans that were dispatched, in order.
-    ///
-    /// # Panics
-    /// Panics if the lock was poisoned by a panic in another test thread.
+    /// Answer `command` with `code` and `stdout`.
+    #[must_use]
+    pub fn with_exit(self, command: &str, code: i32, stdout: impl Into<Vec<u8>>) -> Self {
+        self.with_output(
+            command,
+            ProcessOutput {
+                exit_code: Some(code),
+                stdout: stdout.into(),
+                ..ProcessOutput::default()
+            },
+        )
+    }
+
+    /// Every plan run so far.
     #[must_use]
     pub fn calls(&self) -> Vec<ProcessPlan> {
         self.calls.lock().expect("call log lock").clone()
@@ -71,7 +66,8 @@ impl Exec for FakeExec {
     async fn run(&self, plan: &ProcessPlan) -> Result<ProcessOutput, ExecError> {
         self.calls.lock().expect("call log lock").push(plan.clone());
         self.responses
-            .get(&plan.program)
+            .get(&plan.display())
+            .or_else(|| self.responses.get(&plan.program))
             .cloned()
             .ok_or_else(|| ExecError::NotFound {
                 program: plan.program.clone(),
@@ -83,38 +79,40 @@ impl Exec for FakeExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use camino::Utf8PathBuf;
 
-    #[tokio::test]
-    async fn returns_canned_output() {
-        let exec = FakeExec::new().with_success("cargo", b"ok".to_vec());
-        let plan = ProcessPlan::new("cargo", ["test".to_owned()]);
-        let out = exec.run(&plan).await.expect("run");
-        assert!(out.succeeded());
-        assert_eq!(out.stdout, b"ok");
+    fn plan(program: &str, args: &[&str]) -> ProcessPlan {
+        ProcessPlan::new(
+            program,
+            args.iter().map(|a| (*a).to_owned()).collect(),
+            Utf8PathBuf::from("."),
+        )
     }
 
     #[tokio::test]
-    async fn an_unregistered_program_is_an_error_not_a_silent_success() {
-        // If this returned a zero exit code, a capability whose tool was never
-        // configured would look like it passed.
-        let exec = FakeExec::new();
-        let err = exec
-            .run(&ProcessPlan::new("miri", []))
-            .await
-            .expect_err("not found");
+    async fn a_full_command_line_wins_over_the_program() {
+        let exec = FakeExec::new()
+            .with_success("cargo", b"any".to_vec())
+            .with_exit("cargo fmt --check", 1, b"diff".to_vec());
+        assert_eq!(
+            exec.run(&plan("cargo", &["fmt", "--check"]))
+                .await
+                .unwrap()
+                .exit_code,
+            Some(1)
+        );
+        assert!(
+            exec.run(&plan("cargo", &["test"]))
+                .await
+                .unwrap()
+                .succeeded()
+        );
+        assert_eq!(exec.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_program_is_not_found_rather_than_a_success() {
+        let err = FakeExec::new().run(&plan("miri", &[])).await.unwrap_err();
         assert!(matches!(err, ExecError::NotFound { .. }));
-    }
-
-    #[tokio::test]
-    async fn records_how_the_tool_would_have_been_invoked() {
-        // The assertion that catches a flake probe quietly leaving retries on.
-        let exec = FakeExec::new().with_success("cargo", Vec::new());
-        let plan = ProcessPlan::new("cargo", ["nextest".to_owned(), "run".to_owned()]);
-        exec.run(&plan).await.expect("run");
-
-        let calls = exec.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].args, ["nextest", "run"]);
-        assert!(calls[0].determinism.retries_disabled);
     }
 }

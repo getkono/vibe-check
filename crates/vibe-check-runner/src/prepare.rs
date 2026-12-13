@@ -1,0 +1,310 @@
+//! Everything decided before a check runs: configuration, detection, the
+//! merge base and change set, waivers, weakening, and the plan.
+//!
+//! All git reads happen here, on one thread, before anything fans out.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use camino::{Utf8Path, Utf8PathBuf};
+use vibe_check_core::config::{self, Config};
+use vibe_check_core::ecosystem::{Detected, detect};
+use vibe_check_core::plan::{self, PlanRequest, PlannedCheck};
+use vibe_check_core::result::Weakening;
+use vibe_check_core::waiver::{DecisionTime, Waivers, parse_trailers};
+use vibe_check_core::weaken;
+
+use crate::git::{self, HeadCommit};
+
+/// What the caller asks for.
+#[derive(Clone, Debug, Default)]
+pub struct Request {
+    /// The repository root.
+    pub root: Utf8PathBuf,
+    /// `--base`: the revision the change is compared against.
+    pub base: Option<String>,
+    /// `--check` selectors.
+    pub select: Vec<String>,
+    /// `--skip` selectors.
+    pub skip: Vec<String>,
+    /// The process environment, as a snapshot.
+    pub env: BTreeMap<String, String>,
+}
+
+impl Request {
+    /// Whether this is a CI run: `CI` is set to anything but `false` or `0`.
+    #[must_use]
+    pub fn is_ci(&self) -> bool {
+        self.env
+            .get("CI")
+            .is_some_and(|v| !v.is_empty() && v != "false" && v != "0")
+    }
+}
+
+/// Why preparation stopped.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PrepareError {
+    /// The configuration or command line is wrong: exit 2.
+    #[error("{0}")]
+    Usage(String),
+    /// The repository could not be read: exit 1.
+    #[error("{0}")]
+    Failure(String),
+}
+
+/// Everything the engine needs.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    /// Repository root.
+    pub root: Utf8PathBuf,
+    /// Whether this is a CI run.
+    pub ci: bool,
+    /// The configuration.
+    pub config: Config,
+    /// What was detected.
+    pub detected: Detected,
+    /// Tracked and untracked-unignored files.
+    pub tracked: Vec<Utf8PathBuf>,
+    /// The head commit, when there is one.
+    pub head: Option<HeadCommit>,
+    /// The merge base, when one was resolved.
+    pub merge_base: Option<String>,
+    /// Paths the change touched, when the merge base is known.
+    pub changed: Option<BTreeSet<Utf8PathBuf>>,
+    /// The plan.
+    pub planned: Vec<PlannedCheck>,
+    /// `--skip` selectors, validated.
+    pub skip: Vec<String>,
+    /// Waivers in force.
+    pub waivers: Waivers,
+    /// Configuration weakening relative to the merge base.
+    pub weakenings: Vec<Weakening>,
+    /// Lines the report must show.
+    pub notices: Vec<String>,
+}
+
+fn read_config(root: &Utf8Path) -> Result<Config, PrepareError> {
+    let path = root.join(config::FILE_NAME);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PrepareError::Usage(format!(
+                "no {} at {root}; run `vibe-check init` to create one",
+                config::FILE_NAME
+            )));
+        }
+        Err(e) => {
+            return Err(PrepareError::Failure(format!("cannot read {path}: {e}")));
+        }
+    };
+    Config::parse(&text).map_err(|e| PrepareError::Usage(e.to_string()))
+}
+
+/// The base revision to compare against, before computing the merge base.
+fn base_revision(request: &Request, root: &Utf8Path) -> Option<String> {
+    if let Some(base) = &request.base {
+        return Some(base.clone());
+    }
+    if let Some(base_ref) = request.env.get("GITHUB_BASE_REF").filter(|r| !r.is_empty()) {
+        return Some(format!("origin/{base_ref}"));
+    }
+    // Not the branch's upstream: a feature branch tracks its own remote copy,
+    // which is not what it will merge into.
+    karet_vcs::Repository::discover(root.as_std_path())
+        .ok()?
+        .default_base_branch()
+}
+
+/// Resolve the configuration, the change, waivers and the plan.
+///
+/// # Errors
+/// [`PrepareError::Usage`] for a missing or invalid configuration, an
+/// unconfigured ecosystem, an unknown selector, or `--skip` in CI;
+/// [`PrepareError::Failure`] when the repository cannot be read.
+pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
+    let root = request.root.clone();
+    let ci = request.is_ci();
+    let config = read_config(&root)?;
+    let tracked = git::tracked_files(&root).map_err(|e| PrepareError::Failure(e.to_string()))?;
+    let detected = detect(
+        tracked.iter().map(Utf8PathBuf::as_path),
+        &config.ignore_paths,
+    );
+    let mut notices = Vec::new();
+
+    let head = git::commit(&root, "HEAD").map_err(|e| PrepareError::Failure(e.to_string()))?;
+
+    let mut merge_base = None;
+    let mut changed = None;
+    match (base_revision(request, &root), &head) {
+        (Some(base), Some(head)) => match git::merge_base(&root, &base, &head.sha) {
+            Ok(mb) => {
+                match git::changed_paths(&root, &mb, &head.sha) {
+                    Ok(paths) => changed = Some(paths),
+                    Err(e) => notices.push(format!("could not list the changed files: {e}")),
+                }
+                merge_base = Some(mb);
+            }
+            Err(e) => notices.push(format!("no merge base with `{base}`: {e}")),
+        },
+        (None, Some(_)) => notices.push(
+            "no base revision found (pass --base); checks that compare against the merge base \
+             cannot run"
+                .to_owned(),
+        ),
+        (_, None) => notices.push("the repository has no commits yet".to_owned()),
+    }
+
+    let weakenings = match &merge_base {
+        Some(mb) => match git::blob_at_rev(&root, mb, config::FILE_NAME.as_ref()) {
+            Ok(Some(bytes)) => match Config::parse(&String::from_utf8_lossy(&bytes)) {
+                Ok(base_config) => weaken::compare(&base_config, &config),
+                Err(e) => {
+                    notices.push(format!(
+                        "the merge base's {} could not be read ({e}), so weakening is not checked",
+                        config::FILE_NAME
+                    ));
+                    Vec::new()
+                }
+            },
+            Ok(None) => {
+                notices.push(format!(
+                    "{} is new in this change; there is no merge-base configuration to compare",
+                    config::FILE_NAME
+                ));
+                Vec::new()
+            }
+            Err(e) => {
+                notices.push(format!(
+                    "could not read the merge base's configuration: {e}"
+                ));
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let planned = plan::plan(PlanRequest {
+        config: &config,
+        detected: &detected,
+        changed: changed.as_ref(),
+        select: &request.select,
+    })
+    .map_err(|e| PrepareError::Usage(e.to_string()))?;
+    let defs: Vec<_> = planned.iter().map(|p| p.def.clone()).collect();
+
+    if !request.skip.is_empty() && ci {
+        return Err(PrepareError::Usage(
+            "--skip is for local runs and is rejected when CI is set; waive the check in \
+             vibe-check.toml with a reason and an expiry, or with a `Vibe-Check-Waive:` trailer"
+                .to_owned(),
+        ));
+    }
+    let all_defs = vibe_check_core::catalogue::build(&config);
+    for skip in &request.skip {
+        plan::check_target(&all_defs, "--skip", skip, true)
+            .map_err(|e| PrepareError::Usage(e.to_string()))?;
+    }
+
+    let (mut trailers, problems) = head
+        .as_ref()
+        .map(|h| parse_trailers(&h.message))
+        .unwrap_or_default();
+    notices.extend(problems);
+    trailers.retain(|t| {
+        let known = plan::check_target(&defs, "trailer", &t.check, false).is_ok();
+        if !known {
+            notices.push(format!(
+                "ignored `Vibe-Check-Waive: {}`: no planned check has that name",
+                t.check
+            ));
+        }
+        known
+    });
+    let decision = head
+        .as_ref()
+        .map(|h| DecisionTime::from_committer_date(h.committer_date));
+    let waivers = Waivers::evaluate(&config.waive, &trailers, decision);
+    notices.extend(waivers.live_lines());
+    notices.extend(waivers.notices.iter().cloned());
+    for skip in &request.skip {
+        notices.push(format!("`{skip}` skipped with --skip (local runs only)"));
+    }
+
+    Ok(Prepared {
+        root,
+        ci,
+        config,
+        detected,
+        tracked,
+        head,
+        merge_base,
+        changed,
+        planned,
+        skip: request.skip.clone(),
+        waivers,
+        weakenings,
+        notices,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibe_check_testkit::TestRepo;
+
+    fn request(repo: &TestRepo) -> Request {
+        Request {
+            root: repo.root().to_owned(),
+            base: Some("master".into()),
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn a_missing_configuration_points_at_init() {
+        let mut repo = TestRepo::init();
+        repo.write("README.md", "x");
+        repo.commit("chore: init");
+        let err = prepare(&request(&repo)).unwrap_err();
+        assert!(matches!(err, PrepareError::Usage(_)));
+        assert!(err.to_string().contains("vibe-check init"));
+    }
+
+    #[test]
+    fn skip_is_rejected_in_ci() {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        repo.commit("chore: init");
+        let mut req = request(&repo);
+        req.skip = vec!["repo.typos".into()];
+        assert!(prepare(&req).is_ok());
+        req.env.insert("CI".into(), "true".into());
+        let err = prepare(&req).unwrap_err();
+        assert!(err.to_string().contains("--skip"), "{err}");
+        req.env.insert("CI".into(), "false".into());
+        assert!(prepare(&req).is_ok());
+    }
+
+    #[test]
+    fn the_change_set_and_weakening_come_from_the_merge_base() {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        repo.commit("chore: init");
+        repo.branch("feature");
+        repo.write("vibe-check.toml", "version = 1\n[repo]\ntypos = false\n");
+        repo.write("notes.txt", "x");
+        repo.commit("chore: loosen\n\nVibe-Check-Waive: repo.shellcheck (vendored)\nVibe-Check-Waive: nope (x)");
+        let prepared = prepare(&request(&repo)).unwrap();
+        assert_eq!(
+            prepared.changed.unwrap(),
+            BTreeSet::from([Utf8PathBuf::from("notes.txt"), "vibe-check.toml".into()])
+        );
+        assert_eq!(prepared.weakenings[0].kind, "check-disabled");
+        assert!(prepared.notices.iter().any(|n| n.contains("nope")));
+        assert_eq!(
+            prepared.waivers.targets().collect::<Vec<_>>(),
+            ["repo.shellcheck"]
+        );
+    }
+}

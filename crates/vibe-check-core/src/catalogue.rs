@@ -322,21 +322,15 @@ fn scopes(list: &[Scope]) -> Vec<Utf8PathBuf> {
     }
 }
 
-fn rust_inputs() -> Inputs {
-    Inputs::files(
-        &["rs"],
-        &[
-            "Cargo.toml",
-            "Cargo.lock",
-            "rust-toolchain.toml",
-            "rust-toolchain",
-            "rustfmt.toml",
-            ".rustfmt.toml",
-            "clippy.toml",
-            ".clippy.toml",
-            ".cargo/config.toml",
-        ],
-    )
+/// Everything in the scope. Compiling and testing can read any file
+/// (`include_str!`, fixtures, build scripts), so a narrower set would let a
+/// cached pass survive a change that breaks the build.
+fn all_files() -> Inputs {
+    Inputs::Files {
+        dirs: Vec::new(),
+        extensions: Vec::new(),
+        names: Vec::new(),
+    }
 }
 
 fn manifest_inputs(extra: &[&str]) -> Inputs {
@@ -379,7 +373,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     .lits(features)
                     .lits(&["--", "-D", "warnings"]),
                 ],
-                rust_inputs(),
+                all_files(),
             );
             def.fix = vec![
                 Step::new(
@@ -413,7 +407,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                         Step::new("cargo", "cargo", &["test", "--workspace", "--doc"])
                             .lits(features),
                     ],
-                    rust_inputs(),
+                    all_files(),
                 );
                 def.exclusive = Some("cargo".to_owned());
             }
@@ -422,7 +416,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     "rust.test",
                     "tests with cargo test",
                     vec![Step::new("cargo", "cargo", &["test", "--workspace"]).lits(features)],
-                    rust_inputs(),
+                    all_files(),
                 );
                 def.exclusive = Some("cargo".to_owned());
             }
@@ -437,7 +431,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                         .lits(features)
                         .env("RUSTDOCFLAGS", "-D warnings"),
                 ],
-                rust_inputs(),
+                all_files(),
             );
             def.exclusive = Some("cargo".to_owned());
         }
@@ -481,7 +475,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                         "--all-targets",
                     ],
                 )],
-                rust_inputs(),
+                all_files(),
             );
             def.exclusive = Some("cargo".to_owned());
         }
@@ -497,7 +491,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     )
                     .arg(Arg::Base),
                 ],
-                rust_inputs(),
+                all_files(),
             );
             def.needs_base = true;
             def.exclusive = Some("cargo".to_owned());
@@ -511,7 +505,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     "cargo",
                     &["hack", "check", "--feature-powerset", "--workspace"],
                 )],
-                rust_inputs(),
+                all_files(),
             );
             def.exclusive = Some("cargo".to_owned());
         }
@@ -524,7 +518,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                         .lits(features)
                         .lits(&["--fail-under-lines", &percent.to_string()]),
                 ],
-                rust_inputs(),
+                all_files(),
             );
             def.exclusive = Some("cargo".to_owned());
         }
@@ -533,7 +527,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 "rust.unused-deps",
                 "unused dependencies",
                 vec![Step::new("cargo-shear", "cargo", &["shear"])],
-                rust_inputs(),
+                all_files(),
             );
         }
         defs.append(&mut b.defs);
@@ -594,7 +588,7 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
                 "js.typecheck",
                 "tsc --noEmit",
                 vec![Step::new(pm, pm, exec).lits(&["tsc", "--noEmit"])],
-                js_inputs(),
+                all_files(),
             );
             def.requires = vec![install_id.clone()];
         }
@@ -603,7 +597,7 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
                 "js.test",
                 "the package's test script",
                 vec![Step::new(pm, pm, &["run", "test"])],
-                js_inputs(),
+                all_files(),
             );
             def.requires = vec![install_id.clone()];
         }
@@ -664,7 +658,7 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
                 "python.typecheck",
                 "type check",
                 vec![Step::new("uv", "uv", args)],
-                inputs(),
+                all_files(),
             );
             def.requires = vec![sync_id.clone()];
         }
@@ -673,7 +667,7 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
                 "python.test",
                 "pytest",
                 vec![Step::new("uv", "uv", &["run", "pytest"])],
-                inputs(),
+                all_files(),
             );
             def.requires = vec![sync_id.clone()];
         }
@@ -711,7 +705,7 @@ fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
                 "go.lint",
                 "golangci-lint",
                 vec![Step::new("golangci-lint", "golangci-lint", &["run"])],
-                inputs(),
+                all_files(),
             );
             def.output = OutputFormat::Located;
             def.fix = vec![Step::new(
@@ -725,7 +719,7 @@ fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
                 "go.test",
                 "go test",
                 vec![Step::new("go", "go", &["test", "./..."])],
-                inputs(),
+                all_files(),
             );
         }
         if go.vuln {
@@ -832,11 +826,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             "repo.typos",
             "typos spell check",
             vec![Step::new("typos", "typos", &["--format", "brief"])],
-            Inputs::Files {
-                dirs: Vec::new(),
-                extensions: Vec::new(),
-                names: Vec::new(),
-            },
+            all_files(),
         );
         def.output = OutputFormat::Located;
         def.fix = vec![Step::new("typos", "typos", &["--write-changes"])];
@@ -871,11 +861,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                 },
                 Step::new("git", "git", &["diff", "--exit-code", "--stat"]),
             ],
-            Inputs::Files {
-                dirs: Vec::new(),
-                extensions: Vec::new(),
-                names: Vec::new(),
-            },
+            all_files(),
         );
         def.exclusive = Some("worktree".to_owned());
     }
@@ -893,6 +879,85 @@ pub fn build(config: &Config) -> Vec<CheckDef> {
     build_repo(config, &mut defs);
     defs.sort_by_key(CheckDef::instance_id);
     defs
+}
+
+/// Every variant of every check this build can run: each option of each
+/// enumerated choice, at the root scope. For inventories such as
+/// `vibe-check tools`.
+#[must_use]
+pub fn every_variant() -> Vec<CheckDef> {
+    use crate::config::{GoConfig, JsConfig, PythonConfig, PythonManager, RustConfig};
+    let rust = |test| RustConfig {
+        fmt: true,
+        clippy: true,
+        test,
+        features: Features::All,
+        docs: true,
+        deny: true,
+        advisories: true,
+        msrv: true,
+        semver: true,
+        powerset: true,
+        coverage: Some(80),
+        unused_deps: true,
+        scope: Vec::new(),
+    };
+    let js = |package_manager| JsConfig {
+        package_manager,
+        check: JsCheck::Biome,
+        typecheck: JsTypecheck::Tsc,
+        test: JsTest::Script,
+        scope: Vec::new(),
+    };
+    let python = |typecheck| PythonConfig {
+        manager: PythonManager::Uv,
+        check: PythonCheck::Ruff,
+        typecheck,
+        test: PythonTest::Pytest,
+        scope: Vec::new(),
+    };
+    let repo = RepoConfig {
+        shell: vec![ShellTool::Shellcheck, ShellTool::Shfmt],
+        ..RepoConfig::default()
+    };
+    let mut configs = vec![Config {
+        version: crate::config::VERSION,
+        rust: Some(rust(RustTest::Nextest)),
+        js: Some(js(PackageManager::Bun)),
+        python: Some(python(PythonTypecheck::Mypy)),
+        go: Some(GoConfig {
+            fmt: true,
+            lint: GoLint::GolangciLint,
+            test: true,
+            vuln: true,
+            scope: Vec::new(),
+        }),
+        repo: Some(repo),
+        ..Config::default()
+    }];
+    configs.push(Config {
+        version: crate::config::VERSION,
+        rust: Some(rust(RustTest::Cargo)),
+        js: Some(js(PackageManager::Pnpm)),
+        python: Some(python(PythonTypecheck::Pyright)),
+        ..Config::default()
+    });
+    configs.push(Config {
+        version: crate::config::VERSION,
+        js: Some(js(PackageManager::Npm)),
+        python: Some(python(PythonTypecheck::Ty)),
+        ..Config::default()
+    });
+    let mut out: Vec<CheckDef> = Vec::new();
+    for config in &configs {
+        for def in build(config) {
+            if !out.contains(&def) {
+                out.push(def);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.check.cmp(&b.check));
+    out
 }
 
 /// Every check id this build knows, whatever the configuration. Used to
@@ -1073,7 +1138,7 @@ command = ["cargo", "run", "--", "schema"]
 
     #[test]
     fn inputs_match_within_their_scope_only() {
-        let inputs = rust_inputs();
+        let inputs = Inputs::files(&["rs"], &["Cargo.lock", ".cargo/config.toml"]);
         assert!(inputs.matches(Utf8Path::new("."), Utf8Path::new("src/lib.rs")));
         assert!(inputs.matches(Utf8Path::new("."), Utf8Path::new(".cargo/config.toml")));
         assert!(inputs.matches(Utf8Path::new("a"), Utf8Path::new("a/Cargo.lock")));

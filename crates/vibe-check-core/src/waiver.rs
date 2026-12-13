@@ -161,6 +161,26 @@ impl Waivers {
     pub fn targets(&self) -> impl Iterator<Item = &str> {
         self.live.iter().map(|(check, _)| check.as_str())
     }
+
+    /// One line per live waiver, printed whether or not it changed a result:
+    /// a waiver nobody sees is a gate nobody knows is open.
+    #[must_use]
+    pub fn live_lines(&self) -> Vec<String> {
+        self.live
+            .iter()
+            .map(|(check, w)| {
+                format!(
+                    "waiver in force for `{check}` from {}{}: {}",
+                    w.source,
+                    w.until
+                        .as_deref()
+                        .map(|u| format!(" until {u}"))
+                        .unwrap_or_default(),
+                    w.reason
+                )
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

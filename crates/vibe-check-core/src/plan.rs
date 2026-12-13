@@ -291,9 +291,19 @@ mod tests {
             config: &config,
             detected: &detected(&["Cargo.toml"]),
             changed: Some(&changed),
-            select: &["rust.clippy".to_owned()],
+            select: &["rust.fmt".to_owned(), "rust.clippy".to_owned()],
         })
         .unwrap();
-        assert_eq!(planned[0].touched, Some(false));
+        let touched = |id: &str| planned.iter().find(|p| p.def.check == id).unwrap().touched;
+        assert_eq!(
+            touched("rust.fmt"),
+            Some(false),
+            "a README is not Rust source"
+        );
+        assert_eq!(
+            touched("rust.clippy"),
+            Some(true),
+            "a compile check reads every file in its scope"
+        );
     }
 }

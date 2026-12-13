@@ -1,0 +1,223 @@
+# The tool map: every tool a builtin check runs, and where it comes from.
+#
+# `kind = "toolchain"` tools are language toolchains. vibe-check never installs
+# them: they come from their native installer, driven by the repository's own
+# pin file (rustup + rust-toolchain.toml, uv + .python-version, node/bun/go via
+# the repository's mise.toml), and run from PATH.
+#
+# `kind = "check"` tools are provisioned through mise at the version here,
+# unless the repository's own mise.toml pins the same tool, which wins.
+#
+# `version` is the command whose output identifies the installed version; it
+# goes into the result cache key, so upgrading a tool misses the cache.
+
+[cargo]
+kind        = "toolchain"
+bin         = "cargo"
+version     = ["cargo", "--version"]
+description = "Rust toolchain (rustup, pinned by rust-toolchain.toml)"
+url         = "https://rustup.rs"
+
+[cargo-nextest]
+kind        = "check"
+mise        = "aqua:nextest-rs/nextest/cargo-nextest"
+pin         = "0.9.152"
+bin         = "cargo-nextest"
+version     = ["cargo-nextest", "nextest", "--version"]
+description = "Rust test runner"
+url         = "https://nexte.st"
+
+[cargo-deny]
+kind        = "check"
+mise        = "aqua:EmbarkStudios/cargo-deny"
+pin         = "0.22.3"
+bin         = "cargo-deny"
+version     = ["cargo-deny", "--version"]
+description = "Rust dependency bans, licenses, sources and advisories"
+url         = "https://github.com/EmbarkStudios/cargo-deny"
+
+[cargo-hack]
+kind        = "check"
+mise        = "github:taiki-e/cargo-hack"
+pin         = "0.6.48"
+bin         = "cargo-hack"
+version     = ["cargo-hack", "hack", "--version"]
+description = "Rust MSRV and feature powerset builds"
+url         = "https://github.com/taiki-e/cargo-hack"
+
+[cargo-semver-checks]
+kind        = "check"
+mise        = "github:obi1kenobi/cargo-semver-checks"
+pin         = "0.52.0"
+bin         = "cargo-semver-checks"
+version     = ["cargo-semver-checks", "semver-checks", "--version"]
+description = "Rust semver violation detection"
+url         = "https://github.com/obi1kenobi/cargo-semver-checks"
+
+[cargo-llvm-cov]
+kind        = "check"
+mise        = "github:taiki-e/cargo-llvm-cov"
+pin         = "0.9.4"
+bin         = "cargo-llvm-cov"
+version     = ["cargo-llvm-cov", "llvm-cov", "--version"]
+description = "Rust coverage"
+url         = "https://github.com/taiki-e/cargo-llvm-cov"
+
+[cargo-shear]
+kind        = "check"
+mise        = "github:Boshen/cargo-shear"
+pin         = "1.14.1"
+bin         = "cargo-shear"
+version     = ["cargo-shear", "--version"]
+description = "Rust unused dependency detection"
+url         = "https://github.com/Boshen/cargo-shear"
+
+[bun]
+kind        = "toolchain"
+bin         = "bun"
+version     = ["bun", "--version"]
+description = "bun runtime and package manager"
+url         = "https://bun.sh"
+
+[pnpm]
+kind        = "toolchain"
+bin         = "pnpm"
+version     = ["pnpm", "--version"]
+description = "pnpm package manager"
+url         = "https://pnpm.io"
+
+[npm]
+kind        = "toolchain"
+bin         = "npm"
+version     = ["npm", "--version"]
+description = "npm package manager"
+url         = "https://docs.npmjs.com/cli"
+
+[biome]
+kind        = "check"
+mise        = "aqua:biomejs/biome"
+pin         = "2.6.10"
+bin         = "biome"
+version     = ["biome", "--version"]
+description = "JS/TS formatter and linter"
+url         = "https://biomejs.dev"
+
+[uv]
+kind        = "toolchain"
+bin         = "uv"
+version     = ["uv", "--version"]
+description = "Python project manager (pinned by .python-version)"
+url         = "https://docs.astral.sh/uv"
+
+[ruff]
+kind        = "check"
+mise        = "aqua:astral-sh/ruff"
+pin         = "0.17.7"
+bin         = "ruff"
+version     = ["ruff", "--version"]
+description = "Python formatter and linter"
+url         = "https://docs.astral.sh/ruff"
+
+[go]
+kind        = "toolchain"
+bin         = "go"
+version     = ["go", "version"]
+description = "Go toolchain (pinned by go.mod or mise.toml)"
+url         = "https://go.dev"
+
+[golangci-lint]
+kind        = "check"
+mise        = "aqua:golangci/golangci-lint"
+pin         = "2.16.0"
+bin         = "golangci-lint"
+version     = ["golangci-lint", "--version"]
+description = "Go linter aggregator"
+url         = "https://golangci-lint.run"
+
+[govulncheck]
+kind        = "check"
+mise        = "go:golang.org/x/vuln/cmd/govulncheck"
+pin         = "1.11.0"
+bin         = "govulncheck"
+version     = ["govulncheck", "-version"]
+description = "Go vulnerability scanner"
+url         = "https://go.dev/doc/security/vuln"
+
+[git]
+kind        = "toolchain"
+bin         = "git"
+version     = ["git", "--version"]
+description = "git"
+url         = "https://git-scm.com"
+
+[convco]
+kind        = "check"
+mise        = "github:convco/convco"
+pin         = "0.7.2"
+bin         = "convco"
+version     = ["convco", "--version"]
+description = "Conventional Commits checker"
+url         = "https://github.com/convco/convco"
+
+[actionlint]
+kind        = "check"
+mise        = "aqua:rhysd/actionlint"
+pin         = "1.7.12"
+bin         = "actionlint"
+version     = ["actionlint", "-version"]
+description = "GitHub Actions workflow linter"
+url         = "https://github.com/rhysd/actionlint"
+
+[zizmor]
+kind        = "check"
+mise        = "aqua:zizmorcore/zizmor"
+pin         = "1.33.1"
+bin         = "zizmor"
+version     = ["zizmor", "--version"]
+description = "GitHub Actions security auditor"
+url         = "https://docs.zizmor.sh"
+
+[shellcheck]
+kind        = "check"
+mise        = "aqua:koalaman/shellcheck"
+pin         = "0.12.0"
+bin         = "shellcheck"
+version     = ["shellcheck", "--version"]
+description = "Shell script linter"
+url         = "https://www.shellcheck.net"
+
+[shfmt]
+kind        = "check"
+mise        = "aqua:mvdan/sh"
+pin         = "3.15.0"
+bin         = "shfmt"
+version     = ["shfmt", "--version"]
+description = "Shell script formatter"
+url         = "https://github.com/mvdan/sh"
+
+[taplo]
+kind        = "check"
+mise        = "aqua:tamasfe/taplo"
+pin         = "0.10.0"
+bin         = "taplo"
+version     = ["taplo", "--version"]
+description = "TOML formatter"
+url         = "https://taplo.tamasfe.dev"
+
+[typos]
+kind        = "check"
+mise        = "aqua:crate-ci/typos"
+pin         = "1.53.0"
+bin         = "typos"
+version     = ["typos", "--version"]
+description = "Source code spell checker"
+url         = "https://github.com/crate-ci/typos"
+
+[dependable]
+kind        = "check"
+mise        = "cargo:dependable"
+pin         = "0.1.3"
+bin         = "dependable"
+version     = ["dependable", "--version"]
+description = "Dependency vulnerability scanner"
+url         = "https://github.com/getkono/dependable"
