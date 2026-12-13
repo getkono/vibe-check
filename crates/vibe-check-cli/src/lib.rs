@@ -507,11 +507,14 @@ fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
         package_json.insert(unit, text);
     }
     let units: Vec<Utf8PathBuf> = package_json.keys().cloned().collect();
-    let js = init::choose_js_package_manager(
-        tracked.iter().map(Utf8PathBuf::as_path),
-        &units,
-        &package_json,
-    );
+    let js = init::JsChoice {
+        test: init::choose_js_test(&units, &package_json),
+        ..init::choose_js_package_manager(
+            tracked.iter().map(Utf8PathBuf::as_path),
+            &units,
+            &package_json,
+        )
+    };
     let text = init::config_for(&detected, &fixtures, &js);
     // The file written must be one this build accepts.
     Config::parse(&text).map_err(internal)?;
@@ -549,7 +552,7 @@ fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
                 .join(", ")
         );
     }
-    for note in &js.notes {
+    for note in js.notes.iter().chain(&js.test.note) {
         let _ = write!(message, "\nnote: {note}");
     }
     print(&message);

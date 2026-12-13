@@ -776,11 +776,14 @@ fn a_panic_exits_one() {
     );
 }
 
+/// A `package.json` with a `test` script, so `init` proposes `js.test`.
+const WITH_TEST_SCRIPT: &str = r#"{"scripts": {"test": "vitest run"}}"#;
+
 #[test]
 fn init_writes_a_config_that_plans_and_refuses_to_overwrite() {
     let mut repo = TestRepo::init();
     repo.write("Cargo.toml", "[package]\nname = \"x\"\n");
-    repo.write("web/package.json", "{}");
+    repo.write("web/package.json", WITH_TEST_SCRIPT);
     repo.commit("chore: init");
     let f = Fixture {
         repo,
@@ -843,8 +846,10 @@ fn init_takes_the_js_package_manager_from_each_lockfile() {
         ("package-lock.json", "npm"),
     ] {
         let lock = format!("crates/ffi/web/{lockfile}");
-        let (said, written) =
-            init_in(&[("crates/ffi/web/package.json", "{}"), (lock.as_str(), "{}")]);
+        let (said, written) = init_in(&[
+            ("crates/ffi/web/package.json", WITH_TEST_SCRIPT),
+            (lock.as_str(), "{}"),
+        ]);
         assert!(
             written.contains(&format!("package-manager = \"{pm}\"\n")),
             "{lockfile}: {written}"
@@ -878,6 +883,37 @@ fn init_falls_back_to_the_package_manager_field_and_notes_disagreeing_scopes() {
 }
 
 #[test]
+fn init_proposes_js_test_only_when_every_package_has_a_test_script() {
+    let (said, written) = init_in(&[("package.json", WITH_TEST_SCRIPT)]);
+    assert!(written.contains("\ntest = \"script\"\n"), "{written}");
+    assert!(!said.contains("note:"), "{said}");
+
+    let placeholder = r#"{"scripts": {"test": "echo \"Error: no test specified\" && exit 1"}}"#;
+    for manifest in ["{}", placeholder] {
+        let (said, written) = init_in(&[("package.json", manifest)]);
+        assert!(written.contains("\ntest = \"none\"\n"), "{written}");
+        assert!(
+            written.contains("# note: js.test is \"none\" because package.json has no `test`"),
+            "{written}"
+        );
+        assert!(
+            said.contains("note: js.test is \"none\" because package.json"),
+            "{said}"
+        );
+    }
+
+    let (said, written) = init_in(&[
+        ("web/package.json", WITH_TEST_SCRIPT),
+        ("app/package.json", "{\"scripts\": {\"build\": \"tsc\"}}"),
+    ]);
+    assert!(written.contains("\ntest = \"none\"\n"), "{written}");
+    assert!(
+        said.contains("because app/package.json has no `test` script"),
+        "{said}"
+    );
+}
+
+#[test]
 fn init_does_not_take_mise_tool_state_for_a_project() {
     let (said, written) = init_in(&[
         ("Cargo.toml", "[package]\nname = \"x\"\n"),
@@ -902,7 +938,7 @@ fn init_lists_fixtures_and_cargo_excluded_trees_in_ignore_paths() {
     repo.write("crates/a/samples/sample-bun/package.json", "{}");
     repo.write("crates/a/samples/sample-go/go.mod", "module x\n");
     repo.write("bench/fixtures/py/pyproject.toml", "[project]\n");
-    repo.write("web/package.json", "{}");
+    repo.write("web/package.json", WITH_TEST_SCRIPT);
     repo.commit("chore: init");
     let f = Fixture {
         repo,
