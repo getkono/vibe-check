@@ -146,9 +146,20 @@ fn escape_property(s: &str) -> String {
 
 /// GitHub Actions workflow commands: one annotation per new finding of a
 /// blocking or waived check, or one per such check without findings, followed
-/// by the human text.
+/// by the human text with workflow commands switched off.
+///
+/// The human text carries untrusted output — finding messages and the log
+/// tails of failed checks come from tools run over pull-request code — and
+/// the runner treats any line that starts with `::` after leading whitespace
+/// as a command. So it is printed between `::stop-commands::{stop_token}` and
+/// `::{stop_token}::`, and nothing in it is processed as a command.
+///
+/// `stop_token` must be one the tools could not have predicted: a tool that
+/// prints `::{stop_token}::` turns commands back on for the rest of the text.
+/// This crate is pure, so the caller supplies it; it should be non-empty and
+/// freshly random per run.
 #[must_use]
-pub fn github(report: &Report) -> String {
+pub fn github(report: &Report, stop_token: &str) -> String {
     let mut out = String::new();
     for result in &report.results {
         let level = match result.outcome {
@@ -190,7 +201,9 @@ pub fn github(report: &Report) -> String {
             escape_data(&format!("[{}] {}", w.kind, w.detail))
         );
     }
+    let _ = writeln!(out, "::stop-commands::{stop_token}");
     out.push_str(&human(report));
+    let _ = writeln!(out, "::{stop_token}::");
     out
 }
 
@@ -321,7 +334,7 @@ mod tests {
     #[test]
     fn every_format_prints_waivers_weakenings_and_notices() {
         let report = sample();
-        for text in [human(&report), github(&report), markdown(&report)] {
+        for text in [human(&report), github(&report, "token"), markdown(&report)] {
             assert!(text.contains("vendored"), "{text}");
             assert!(text.contains("check-disabled"), "{text}");
             assert!(text.contains("--skip"), "{text}");
@@ -330,9 +343,70 @@ mod tests {
         assert!(json.contains("vendored") && json.contains("check-disabled"));
     }
 
+    /// The workflow commands the Actions runner would process in `text`: it
+    /// trims leading whitespace, treats a line starting `::` as a command, and
+    /// while stopped processes only the line `::{token}::`.
+    fn commands_run(text: &str) -> (Vec<&str>, bool) {
+        let mut stopped: Option<&str> = None;
+        let mut run = Vec::new();
+        for line in text.lines().map(str::trim_start) {
+            if let Some(token) = stopped {
+                if line.strip_prefix("::").and_then(|l| l.strip_suffix("::")) == Some(token) {
+                    stopped = None;
+                    run.push(line);
+                }
+                continue;
+            }
+            if line.starts_with("::") {
+                stopped = line.strip_prefix("::stop-commands::");
+                run.push(line);
+            }
+        }
+        (run, stopped.is_none())
+    }
+
+    #[test]
+    fn tool_output_cannot_run_workflow_commands() {
+        let hostile = "::error file=src/evil.rs,line=1::spoofed\n\
+                       \t ::add-mask::secret\n\
+                       ::stop-commands::guess\n\
+                       ::guess::";
+        let mut report = sample();
+        report.results[0].findings[0].message = hostile.into();
+        let mut logged = CheckResult::new("js.biome", "js.biome", Outcome::Fail, "exit 1");
+        logged.log = hostile.into();
+        report.results.push(logged);
+
+        let token = "t0k3n";
+        let text = github(&report, token);
+        for (shown, why) in [
+            ("  ::error file=src/evil.rs", "finding message"),
+            ("  \t ::add-mask::secret", "log tail"),
+        ] {
+            assert!(text.contains(shown), "{why} is printed: {text}");
+        }
+        let (run, resumed) = commands_run(&text);
+        assert!(resumed, "commands are switched back on: {run:?}");
+        assert_eq!(
+            run[run.len() - 2..],
+            ["::stop-commands::t0k3n", "::t0k3n::"]
+        );
+        for command in &run[..run.len() - 2] {
+            assert!(
+                command.starts_with("::error title=") || command.starts_with("::warning title="),
+                "only vibe-check's own annotations run: {command}"
+            );
+        }
+        assert!(
+            run.iter()
+                .any(|c| c.ends_with("::::error file=src/evil.rs,line=1::spoofed%0A\t ::add-mask::secret%0A::stop-commands::guess%0A::guess::")),
+            "the finding's own annotation carries the hostile text only as escaped data: {run:?}"
+        );
+    }
+
     #[test]
     fn annotations_escape_their_payloads() {
-        let text = github(&sample());
+        let text = github(&sample(), "token");
         assert!(
             text.contains("file=src/a%2Cb.rs,line=3::100%25 wrong%0Areally"),
             "{text}"
