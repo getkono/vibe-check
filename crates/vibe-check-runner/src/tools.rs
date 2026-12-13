@@ -562,7 +562,7 @@ mod tests {
                 "[tools]\ncargo-deny = \"1\"\n".to_owned(),
             ),
         ])
-        .expect_err("an unparseable mise.toml must not be skipped");
+        .expect_err("an unparsable mise.toml must not be skipped");
         assert!(err.starts_with("/work/repo/mise.toml: "), "{err}");
         assert!(err.contains("not valid TOML"), "{err}");
     }
