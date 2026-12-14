@@ -81,17 +81,19 @@ jobs:
           RELEASES: ${{ steps.release-plz.outputs.releases }}
         run: |
           set -euo pipefail
-          # Exactly one package tags and releases (release-plz.toml), so element
-          # zero is the whole story. Asserted rather than assumed: if a second
-          # package is ever release-enabled this must fail here, not silently
-          # publish binaries for one of two tags.
-          count="$(printf '%s' "$RELEASES" | jq 'length')"
-          if [ "$count" != "1" ]; then
-            echo "::error::release-plz reported ${count} releases; release-plz.toml enables exactly one"
+          # `releases` lists every package whose version release-plz released,
+          # including those with tagging and releasing switched off: all of
+          # them carry the shared tag (v0.2.0 listed core, runner and cli, each
+          # as `v0.2.0`). One tag is the invariant, so assert one distinct tag,
+          # not one entry. If a package ever tags differently, this fails here
+          # rather than publishing binaries for one of two tags.
+          tags="$(printf '%s' "$RELEASES" | jq -c '[.[].tag] | unique')"
+          if [ "$(printf '%s' "$tags" | jq 'length')" != "1" ]; then
+            echo "::error::release-plz reported tags ${tags}; release-plz.toml cuts exactly one"
             printf '%s\n' "$RELEASES"
             exit 1
           fi
-          tag="$(printf '%s' "$RELEASES" | jq -er '.[0].tag')"
+          tag="$(printf '%s' "$tags" | jq -er '.[0]')"
           echo "Released ${tag} at ${GITHUB_SHA} as a draft"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
