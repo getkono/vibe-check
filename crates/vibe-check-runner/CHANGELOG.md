@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.2.0](https://github.com/getkono/vibe-check/compare/v0.1.0...v0.2.0) - 2026-12-13
+
+### Features
+
+- *(config)* add a read-only repo.command check that runs in the parallel waves ([#234](https://github.com/getkono/vibe-check/pull/234))
+- *(rust)* check a fresh MSRV-aware resolution with rust.msrv = "fresh" or "both" ([#236](https://github.com/getkono/vibe-check/pull/236))
+- *(config)* pass named host environment variables through to checks ([#220](https://github.com/getkono/vibe-check/pull/220))
+- *(config)* per-scope JS package manager and check choices ([#214](https://github.com/getkono/vibe-check/pull/214))
+- builtin JS/TS, Python and Go checks with fingerprinted parsers ([#145](https://github.com/getkono/vibe-check/pull/145))
+- builtin Rust and repo-wide checks with fingerprinted parsers ([#138](https://github.com/getkono/vibe-check/pull/138))
+
+### Fixes
+
+- *(runner)* name builtin checks in the same wave as possible writers of an untracked file ([#240](https://github.com/getkono/vibe-check/pull/240))
+- *(catalogue)* exempt git-generated revert commits from repo.commits ([#232](https://github.com/getkono/vibe-check/pull/232))
+- *(runner)* run an install whenever a check that requires it misses the cache ([#238](https://github.com/getkono/vibe-check/pull/238))
+- *(js)* run tsc from the scope's installed node_modules/.bin, not the package manager's exec ([#233](https://github.com/getkono/vibe-check/pull/233))
+- *(tools)* read every mise configuration file at the root for check-tool pins ([#222](https://github.com/getkono/vibe-check/pull/222))
+- *(cache)* key each check on every file its tool can read ([#229](https://github.com/getkono/vibe-check/pull/229))
+- *(catalogue)* run every cargo check with --locked so none rewrites Cargo.lock ([#221](https://github.com/getkono/vibe-check/pull/221))
+- *(js)* run biome at the version the project's lockfile pins ([#218](https://github.com/getkono/vibe-check/pull/218))
+- *(git)* list a submodule path that changes type as changed instead of failing the change listing ([#216](https://github.com/getkono/vibe-check/pull/216))
+- *(baseline)* check out the head's submodules in the merge-base worktree ([#213](https://github.com/getkono/vibe-check/pull/213))
+- *(catalogue)* run rust.coverage under the configured test runner ([#212](https://github.com/getkono/vibe-check/pull/212))
+- *(baseline)* resolve symlinked roots and report a baseline that cannot run as an error ([#211](https://github.com/getkono/vibe-check/pull/211))
+- *(tools)* set MISE_CEILING_PATHS from the tree each plan runs in ([#208](https://github.com/getkono/vibe-check/pull/208))
+- *(js)* check a solution-style tsconfig in build mode instead of passing on zero files ([#207](https://github.com/getkono/vibe-check/pull/207))
+- *(tools)* leave tracked files alone when provisioning through mise ([#206](https://github.com/getkono/vibe-check/pull/206))
+- *(tools)* read every mise configuration file when resolving a bun or pnpm pin ([#204](https://github.com/getkono/vibe-check/pull/204))
+- *(tools)* provision bun and pnpm through mise when the repository pins neither ([#201](https://github.com/getkono/vibe-check/pull/201))
+- *(runner)* report a missing tsconfig.json or unstartable toolchain as ERROR ([#199](https://github.com/getkono/vibe-check/pull/199))
+- *(rust)* fail rust.fmt when rustfmt ignores configured options; add fmt = "nightly" ([#198](https://github.com/getkono/vibe-check/pull/198))
+- *(action)* never save the dependency cache from an errored run, and let a warm cache replace a cold one ([#197](https://github.com/getkono/vibe-check/pull/197))
+- *(rust)* skip workspace members without a rust-version in rust.msrv ([#190](https://github.com/getkono/vibe-check/pull/190))
+- *(parse)* carry the failure cause in rust.test findings ([#188](https://github.com/getkono/vibe-check/pull/188))
+- *(runner)* accept a root whose parent holds the path-list separator under --tools path ([#187](https://github.com/getkono/vibe-check/pull/187))
+- *(exec)* leave TZ unset in checks so they see the host's own timezone ([#183](https://github.com/getkono/vibe-check/pull/183))
+- *(runner)* probe and run tools without installing the repository's whole mise toolset ([#170](https://github.com/getkono/vibe-check/pull/170))
+- *(exec)* turn git signing off in checks instead of forwarding the agent ([#173](https://github.com/getkono/vibe-check/pull/173))
+- *(vcs)* open SHA-256 object-format repositories ([#166](https://github.com/getkono/vibe-check/pull/166))
+- *(runner)* provision the Rust toolchain once before checks fan out ([#161](https://github.com/getkono/vibe-check/pull/161))
+- *(detect)* apply Go skip names only below the scope holding a module ([#144](https://github.com/getkono/vibe-check/pull/144))
+- *(cache)* key scoped checks on inputs they read outside their scope ([#139](https://github.com/getkono/vibe-check/pull/139))
+- *(runner)* filter baseline input files to those at the merge base ([#135](https://github.com/getkono/vibe-check/pull/135))
+
+### Other
+
+- gate this repository with vibe-check built from source behind one required check ([#154](https://github.com/getkono/vibe-check/pull/154))
