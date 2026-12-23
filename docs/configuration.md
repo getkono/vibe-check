@@ -178,6 +178,23 @@ manifests fails the check, and so does a missing one: run
 `cargo update --workspace` (`cargo generate-lockfile` where there is none) and
 commit `Cargo.lock`, for a library too. The failing check's summary says so.
 
+### Temporary files
+
+`rust.test` and `rust.coverage` each run with a temporary directory of their
+own: vibe-check creates it inside the caller's, points `TMPDIR`, `TMP` and
+`TEMP` at it, and removes it when the check ends, whether it passed or not. So
+what a test forgets to delete does not pile up on the machine.
+
+- A directory that cannot be removed, such as one holding another user's files,
+  is an error.
+- Its path is a little longer than the caller's `TMPDIR`. A test that binds a
+  Unix socket in it has about 10 bytes less for the name.
+- A background process that outlives the check, such as an sccache server a
+  test build started, keeps pointing at the removed directory. Start it before
+  vibe-check.
+- If mise's `[env]` sets `TMPDIR`, `TMP` or `TEMP`, the checks use what it sets
+  and get no directory of their own.
+
 ### Compiler flags
 
 `rust.rustflags` sets `RUSTFLAGS`, so a local run and CI build with the same

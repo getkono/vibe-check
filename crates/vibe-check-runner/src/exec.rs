@@ -29,6 +29,17 @@
 //! as well; leaving it unset needs neither. vibe-check's own decisions never
 //! read a zone: they compare the head commit's committer date in UTC.
 //!
+//! # Temporary directory
+//!
+//! A check that runs a test suite ([`CheckDef::private_temp`]) gets a
+//! [`PrivateTemp`]: a fresh directory under the caller's own temporary
+//! directory, named by each of [`TEMP_VARS`] and removed when the check ends,
+//! however it ends. What is in it was left by that check, so a concurrent run
+//! or another checkout is never blamed for it. Its path is not in the
+//! result-cache key, as the caller's `TMPDIR` is not.
+//!
+//! [`CheckDef::private_temp`]: vibe_check_core::catalogue::CheckDef::private_temp
+//!
 //! # Git signing
 //!
 //! A test suite that runs `git commit` reads the developer's global git
@@ -161,6 +172,87 @@ pub const NOT_KEYED: &[&str] = &[
     "https_proxy",
     "no_proxy",
 ];
+
+/// The variables a program finds its temporary directory in: `TMPDIR` on
+/// Unix, `TMP` and `TEMP` on Windows. All three are set everywhere, since
+/// some runtimes read the Windows names on Unix as well.
+pub const TEMP_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+
+/// A temporary directory of one check's own. [`Self::remove`] takes it away
+/// and says whether that worked; dropping it removes what it can.
+#[derive(Debug)]
+pub struct PrivateTemp {
+    dir: tempfile::TempDir,
+    path: Utf8PathBuf,
+}
+
+impl PrivateTemp {
+    /// A new, empty directory in the caller's temporary directory. Its name
+    /// is short, because a Unix socket's path may hold about 100 bytes, and
+    /// does not start with a dot, which some tools skip.
+    ///
+    /// # Errors
+    /// Where it cannot be made, or its path is not UTF-8.
+    pub fn create() -> Result<Self, String> {
+        let dir = tempfile::Builder::new()
+            .prefix("vc-")
+            .tempdir()
+            .map_err(|e| format!("no temporary directory: {e}"))?;
+        let path = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| "temporary directory is not UTF-8".to_owned())?
+            .to_owned();
+        Ok(Self { dir, path })
+    }
+
+    /// Where it is.
+    #[must_use]
+    pub fn path(&self) -> &Utf8Path {
+        &self.path
+    }
+
+    /// Remove it with everything in it. A directory a test left without
+    /// write permission is made writable first; one that is already gone is
+    /// removed.
+    ///
+    /// # Errors
+    /// Where something in it cannot be removed.
+    pub fn remove(self) -> Result<(), String> {
+        let removed = || match std::fs::remove_dir_all(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        let result = removed().or_else(|_| {
+            make_writable(&self.path);
+            removed()
+        });
+        // Nothing is left for the drop to do, or nothing it could.
+        drop(self.dir);
+        result.map_err(|e| {
+            format!(
+                "the check's temporary directory {} cannot be removed: {e}",
+                self.path
+            )
+        })
+    }
+}
+
+/// Let the owner list and empty `dir` and each directory below it, following
+/// no link. What cannot be changed is left for the removal to report.
+fn make_writable(dir: &Utf8Path) {
+    if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    for entry in dir.as_std_path().read_dir().into_iter().flatten().flatten() {
+        if let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) {
+            make_writable(&path);
+        }
+    }
+}
 
 /// Git configuration that turns commit and tag signing off, ending the global
 /// config a check sees when the host signs, so a check never needs the
@@ -580,6 +672,34 @@ mod tests {
             env.keys().map(String::as_str).collect::<Vec<_>>(),
             ["LC_ALL", "MISE_DATA_DIR", "PATH"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_temporary_directory_is_removed_whatever_is_left_in_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let outside = tempfile::tempdir().unwrap();
+        let outside = Utf8Path::from_path(outside.path()).unwrap();
+        std::fs::set_permissions(outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let temp = PrivateTemp::create().unwrap();
+        let path = temp.path().to_owned();
+        let locked = path.join("a/locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        std::fs::write(locked.join("inner/file"), "x").unwrap();
+        std::os::unix::fs::symlink(outside, path.join("a/link")).unwrap();
+        for dir in [locked.join("inner"), locked] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        temp.remove().unwrap();
+        assert!(path.symlink_metadata().is_err());
+        let mode = outside.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o500, "a link out of it is not followed");
+
+        // A test may remove it itself.
+        let temp = PrivateTemp::create().unwrap();
+        std::fs::remove_dir_all(temp.path()).unwrap();
+        temp.remove().unwrap();
     }
 
     #[test]

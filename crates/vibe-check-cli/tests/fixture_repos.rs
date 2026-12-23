@@ -13,7 +13,7 @@
 
 use std::process::{Command, Output};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_testkit::{TestRepo, ToolStubs};
 
 /// Only `repo.typos` runs, so each test controls exactly one check.
@@ -1872,6 +1872,93 @@ fn a_baseline_run_uses_the_heads_rustflags() {
         "{}",
         stdout(&out)
     );
+}
+
+/// A Rust crate whose `cargo` is a stub: every step logs its `$TMPDIR`,
+/// `$TMP` and `$TEMP` to `temps` beside the stubs, then runs [`suite`]'s
+/// script. `keys` are lines of `[rust]`; only the checks they turn on run.
+fn stub_suite_fixture(keys: &str) -> Fixture {
+    let mut f = Fixture::new(&format!(
+        "{TYPOS_ONLY}[rust]\nfmt = false\nclippy = false\ndocs = false\ndeny = false\n\
+         advisories = false\n{keys}"
+    ));
+    f.repo
+        .write("Cargo.toml", "[package]\nname = \"fixture\"\n");
+    f.repo.commit("feat: crate");
+    for tool in ["cargo-nextest", "cargo-llvm-cov"] {
+        f.stubs.add(tool, "echo 'stub 1.0'");
+    }
+    suite(&f, "");
+    std::fs::create_dir(caller_temp(&f)).unwrap();
+    f
+}
+
+/// Make `script` what each cargo step of [`stub_suite_fixture`] does.
+fn suite(f: &Fixture, script: &str) {
+    f.stubs.add(
+        "cargo",
+        &format!(
+            "[ \"$1\" = \"--version\" ] && echo 'cargo 0.0.0-stub' && exit 0\n\
+             echo \"$TMPDIR $TMP $TEMP\" >> \"$(dirname \"$0\")/temps\"\n{script}"
+        ),
+    );
+}
+
+/// The `TMPDIR` the caller of [`run_in_temp`] has.
+fn caller_temp(f: &Fixture) -> Utf8PathBuf {
+    Utf8Path::from_path(f.home.path()).unwrap().join("tmp")
+}
+
+/// A JSON run whose caller has a `TMPDIR` of its own.
+fn run_in_temp(f: &Fixture, args: &[&str]) -> Output {
+    let temp = caller_temp(f);
+    f.run_with(
+        &[args, &["--format", "json"]].concat(),
+        &[("TMPDIR", temp.as_str())],
+    )
+}
+
+/// What is in the caller's temporary directory.
+fn left_in_temp(f: &Fixture) -> Vec<String> {
+    let entries = caller_temp(f).read_dir_utf8().unwrap();
+    entries.map(|e| e.unwrap().file_name().to_owned()).collect()
+}
+
+#[test]
+fn a_test_suite_runs_in_a_temporary_directory_removed_however_it_ends() {
+    let f = stub_suite_fixture("test = \"nextest\"\ncoverage = 80\n");
+    for (script, expected) in [
+        ("touch \"$TMPDIR/left\"", "pass"),
+        ("mkdir -p \"$TMPDIR/a/b\"; chmod 500 \"$TMPDIR/a\"", "pass"),
+        ("touch \"$TMPDIR/left\"; exit 1", "fail"),
+        // The next step then has no cargo to run.
+        ("touch \"$TMPDIR/left\"; rm \"$0\"", "error"),
+    ] {
+        for check in ["rust.test", "rust.coverage"] {
+            suite(&f, script);
+            let out = run_in_temp(&f, &["--no-cache", "--check", check]);
+            assert_eq!(outcome_of(&out, check), expected, "{}", stdout(&out));
+            assert_eq!(left_in_temp(&f), [""; 0], "{check}: {script}");
+        }
+    }
+
+    let log = f.stubs.dir().join("temps");
+    std::fs::remove_file(&log).unwrap();
+    suite(&f, "");
+    run_in_temp(&f, &["--no-cache"]);
+    let seen = std::fs::read_to_string(log).unwrap();
+    let mut dirs = Vec::new();
+    for line in seen.lines() {
+        let named: Vec<&str> = line.split(' ').collect();
+        assert_eq!(named, [named[0]; 3], "{seen}");
+        assert_eq!(Utf8Path::new(named[0]).parent(), Some(&*caller_temp(&f)));
+        dirs.push(named[0]);
+    }
+    // nextest and doctests, then coverage and its two reports.
+    assert_eq!(dirs.len(), 5, "{seen}");
+    dirs.sort_unstable();
+    dirs.dedup();
+    assert_eq!(dirs.len(), 2, "one directory for each check: {seen}");
 }
 
 /// A `package.json` with a `test` script, so `init` proposes `js.test`.

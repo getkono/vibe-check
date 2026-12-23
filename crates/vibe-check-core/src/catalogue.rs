@@ -473,6 +473,13 @@ pub struct CheckDef {
     /// adding it moved no other check's cache key.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub isolated: bool,
+    /// Whether the steps run with a temporary directory of the check's own,
+    /// made for it and removed after it: for the checks that run a test
+    /// suite, whose leftovers would otherwise pile up in the caller's. Left
+    /// out of the serialized form when `false`, so adding it moved no other
+    /// check's cache key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private_temp: bool,
     /// For a repository command marked `order = "first"`, its position among
     /// the configuration's commands: it starts before every check of its wave
     /// and group without one, lowest first. It says when the check runs, not
@@ -703,6 +710,7 @@ impl Builder {
             solution_steps: Vec::new(),
             project_tool: None,
             isolated: false,
+            private_temp: false,
             start_first: None,
             description: None,
         });
@@ -1069,6 +1077,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
         }
         for def in &mut b.defs {
             set_rustflags(config, def);
+            def.private_temp = matches!(def.check.as_str(), "rust.test" | "rust.coverage");
         }
         defs.append(&mut b.defs);
     }

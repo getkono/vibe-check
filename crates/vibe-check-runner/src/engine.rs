@@ -63,6 +63,11 @@
 //!    in a throwaway copy of the tree instead, removed when it finishes; a
 //!    copy that cannot be made is an error. Its baseline run gets its own
 //!    copy of the merge-base checkout, which later baseline runs share.
+//!    A check that runs a test suite (`rust.test`, `rust.coverage`) gets a
+//!    temporary directory of its own, shared by its steps and removed when
+//!    they end ([`PrivateTemp`]); one that cannot be made or removed is an
+//!    error. A repository whose mise `[env]` names the temporary directory
+//!    chose one itself, and the check uses that.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -170,7 +175,9 @@ use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint
 
 use crate::cargo_workspace;
 use crate::clock::Stopwatch;
-use crate::exec::{Exec, ExecError, ProcessOutput, ProcessPlan, keyed_env, passed_env};
+use crate::exec::{
+    Exec, ExecError, PrivateTemp, ProcessOutput, ProcessPlan, TEMP_VARS, keyed_env, passed_env,
+};
 use crate::git;
 use crate::guard::caught;
 use crate::parse;
@@ -1404,14 +1411,62 @@ impl Engine {
     }
 
     /// Run the check's fix steps, or its steps, in `tree` (the worktree
-    /// root, or the merge-base checkout). The steps are its solution steps
-    /// where the project file found in `tree` is a solution-style project.
+    /// root, or the merge-base checkout), with a temporary directory of their
+    /// own where the check has one ([`CheckDef::private_temp`]).
     async fn run_steps(
         &self,
         def: &CheckDef,
         fix: bool,
         tree: &Utf8Path,
         files: &[Utf8PathBuf],
+    ) -> StepsOutcome {
+        if !def.private_temp {
+            return self.run_steps_with(def, fix, tree, files, None).await;
+        }
+        let run = (&self.provisioner, self.exec.as_ref());
+        let declared = self
+            .mise_envs
+            .get(run, &self.prepared.root, tree, &def.scope)
+            .await;
+        let declared = match declared {
+            Ok(env) => TEMP_VARS.into_iter().find(|name| env.contains_key(*name)),
+            Err(e) => return StepsOutcome::error(e, String::new()),
+        };
+        // `mise exec` would set the repository's own over ours, and a command
+        // run directly would keep ours: with none of ours, both use it.
+        if declared.is_some() {
+            return self.run_steps_with(def, fix, tree, files, None).await;
+        }
+        let temp = match PrivateTemp::create() {
+            Ok(temp) => temp,
+            Err(e) => return StepsOutcome::error(e, String::new()),
+        };
+        let mut ran = self
+            .run_steps_with(def, fix, tree, files, Some(temp.path()))
+            .await;
+        let removed = tokio::task::spawn_blocking(move || temp.remove())
+            .await
+            .unwrap_or_else(|e| Err(format!("the removal did not complete: {e}")));
+        if let Err(e) = removed {
+            if ran.outcome == Outcome::Pass {
+                return StepsOutcome::error(e, ran.log);
+            }
+            ran.summary = format!("{}; {e}", ran.summary);
+        }
+        ran
+    }
+
+    /// [`Self::run_steps`], with `temp` as every step's temporary directory,
+    /// or the caller's where there is none. The steps are the check's
+    /// solution steps where the project file found in `tree` is a
+    /// solution-style project.
+    async fn run_steps_with(
+        &self,
+        def: &CheckDef,
+        fix: bool,
+        tree: &Utf8Path,
+        files: &[Utf8PathBuf],
+        temp: Option<&Utf8Path>,
     ) -> StepsOutcome {
         let project = match project::find(def, tree) {
             Ok(project) => project,
@@ -1456,6 +1511,10 @@ impl Engine {
                 Err(e) => return StepsOutcome::error(e, String::new()),
             };
             plan.env.extend(step.env.clone());
+            if let Some(temp) = temp {
+                let named = TEMP_VARS.map(|name| (name.to_owned(), temp.to_string()));
+                plan.env.extend(named);
+            }
             if let Err(e) = self.apply_mise_env(tree, scope, via_mise, &mut plan).await {
                 return StepsOutcome::error(e, String::new());
             }

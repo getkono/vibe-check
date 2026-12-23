@@ -708,6 +708,22 @@ fn a_mise_env_that_would_replace_the_configured_rustflags_is_an_error() {
 }
 
 #[test]
+fn a_temporary_directory_the_mise_env_names_is_the_one_tests_use() {
+    let mut f = with_selected_env();
+    f.select = vec!["rust.test".to_owned()];
+    let log = f.state().join("temp");
+    f.stubs.add(
+        "cargo",
+        &format!("[ \"$1\" = test ] && echo \"$TMPDIR|$TMP\" > {log}\nexit 0"),
+    );
+    f.declare_env(r#"{"TMPDIR": "/declared"}"#);
+    assert_eq!(outcome(&f.run(), "rust.test"), Outcome::Pass);
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert!(seen.starts_with("/declared|"), "{seen}");
+    assert!(!seen.contains("/vc-"), "{seen}");
+}
+
+#[test]
 fn a_mise_env_that_cannot_be_read_is_an_error_and_nothing_runs_without_it() {
     let f = with_selected_env();
     std::fs::write(f.state().join("env-fail"), "").unwrap();
