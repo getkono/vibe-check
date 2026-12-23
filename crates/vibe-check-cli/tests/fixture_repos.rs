@@ -1874,6 +1874,97 @@ fn a_baseline_run_uses_the_heads_rustflags() {
     );
 }
 
+/// `rust.test` with cargo and the default features, over a workspace member
+/// `store` with a feature `fault` and one failing test behind it, and a leg
+/// `x` of `package`, `feature` and `checks`.
+fn leg_fixture(package: &str, feature: &str, checks: &str) -> Fixture {
+    let mut f = Fixture::new(&format!(
+        "{TYPOS_ONLY}[rust]\nfmt = false\ntest = \"cargo\"\nfeatures = \"default\"\n\
+         docs = false\ndeny = false\nadvisories = false\n[[rust.leg]]\nname = \"x\"\n\
+         packages = [\"{package}\"]\nfeatures = [\"{feature}\"]\nchecks = [{checks}]\n"
+    ));
+    f.repo.write(".gitignore", "target\n");
+    f.repo.write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"store\"]\n",
+    );
+    f.repo.write(
+        "store/Cargo.toml",
+        "[package]\nname = \"store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [features]\nfault = []\n",
+    );
+    f.repo.write(
+        "Cargo.lock",
+        STALE_LOCK
+            .replace("0.0.9", "0.1.0")
+            .replace("fixture", "store"),
+    );
+    f.repo.write(
+        "store/src/lib.rs",
+        "#[cfg(feature = \"fault\")]\npub fn f() { let unused = 1; }\n\
+         #[test]\nfn holds() {}\n\
+         #[cfg(feature = \"fault\")]\n#[test]\nfn survives() { panic!(\"torn write\") }\n",
+    );
+    f.repo.commit("feat: a store with a fault feature");
+    f
+}
+
+#[test]
+fn a_leg_fails_on_what_only_its_feature_compiles_and_the_whole_scope_passes() {
+    let f = leg_fixture("store", "fault", "\"test\", \"clippy\"");
+    let out = run_cached_with_cargo(&f, &[], None);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    for (id, expected) in [
+        ("rust.test", "pass"),
+        ("rust.clippy", "pass"),
+        ("rust.test#x", "fail"),
+        ("rust.clippy#x", "fail"),
+    ] {
+        assert_eq!(outcome_of(&out, id), expected, "{id}: {}", stdout(&out));
+    }
+    // The name in the finding and the cause in the log, as for `rust.test`.
+    assert_eq!(messages(&out, "rust.test#x"), ["`survives` failed"]);
+    let result = result_of(&out, "rust.test#x");
+    assert!(
+        result["log"].as_str().unwrap().contains("torn write"),
+        "{result}"
+    );
+    let lints = messages(&out, "rust.clippy#x");
+    assert!(lints.iter().any(|m| m.contains("unused")), "{lints:?}");
+
+    // `--skip` takes the leg's id, and leaves the whole check alone.
+    let skip = ["--skip", "rust.test#x", "--skip", "rust.clippy#x"];
+    let out = run_cached_with_cargo(&f, &skip, None);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+}
+
+#[test]
+fn a_leg_naming_an_unknown_package_or_feature_is_a_usage_error() {
+    for (package, feature, named) in [
+        ("shop", "fault", "the package `shop`"),
+        ("store", "chaos", "the feature `chaos`"),
+    ] {
+        let f = leg_fixture(package, feature, "\"test\"");
+        // Whether or not the leg was selected.
+        for args in [&[][..], &["--check", "repo.typos"]] {
+            let out = f.run(args);
+            assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+            assert!(stderr(&out).contains(named), "{}", stderr(&out));
+        }
+    }
+
+    // A manifest that cannot be read does not say, and does not pass.
+    let f = leg_fixture("store", "fault", "\"test\"");
+    std::fs::write(f.repo.root().join("store/Cargo.toml"), "[package").unwrap();
+    let out = f.run(&["--check", "repo.typos"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        stderr(&out).contains("store/Cargo.toml"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// A Rust crate whose `cargo` is a stub: every step logs its `$TMPDIR`,
 /// `$TMP` and `$TEMP` to `temps` beside the stubs, then runs [`suite`]'s
 /// script. `keys` are lines of `[rust]`; only the checks they turn on run.

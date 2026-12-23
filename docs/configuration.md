@@ -172,11 +172,12 @@ Every key is optional once the section exists.
 
 Every Rust check except a [feature leg](#feature-legs) covers every member of
 the workspace (`--workspace`, which cargo-deny also takes, so a root package
-does not narrow its graph), so `[workspace] default-members` does not narrow it. `default-members` chooses
-what a bare `cargo build` builds on a developer's machine. It does not say which
-members are allowed to break, and a gate that followed it would stop checking
-the other members without saying so. To leave a directory out, list it in the
-workspace's `exclude`, or give each workspace its own `rust.scope`.
+does not narrow its graph), so `[workspace] default-members` does not narrow it.
+`default-members` chooses what a bare `cargo build` builds on a developer's
+machine. It does not say which members are allowed to break, and a gate that
+followed it would stop checking the other members without saying so. To leave a
+directory out, list it in the workspace's `exclude`, or give each workspace its
+own `rust.scope`.
 
 Every Rust check except `rust.fmt` runs cargo with `--locked` (`rust.semver`
 runs `cargo fetch --locked` first, as cargo-semver-checks takes no such flag),
@@ -214,6 +215,12 @@ way. `rust.test` and `rust.clippy` run as before.
 | `rust.leg.checks` | list of `"test"`, `"clippy"` | required | What it runs. `"test"` uses the runner `rust.test` names, so it is an error with `rust.test = "none"`. `"clippy"` runs even with `rust.clippy = false`. |
 | `rust.leg.scope` | string | the only scope | The `rust.scope` path the packages are in. Required when there is more than one. |
 
+- vibe-check exits 2 when a leg names a package that is neither the root package
+  nor one `workspace.members` lists, or a feature none of its packages declares.
+  Names are exact: `store/fault-injection`, a version or a glob is refused. If a
+  member's manifest cannot be read, the run fails instead (exit 1). A path
+  dependency cargo adds to the workspace by itself has to be listed in
+  `workspace.members` first.
 - `rust.rustflags` and `rust.test-leaks` apply to a leg too, and it takes its
   turn with the other cargo checks.
 - A waiver, baseline or `--check` that names `rust.test` does not cover

@@ -1,4 +1,5 @@
-//! Which members of a Cargo workspace declare a `rust-version`.
+//! What the members of a Cargo workspace declare: a `rust-version`, for
+//! `rust.msrv`, and their features, for a `[[rust.leg]]` ([`check_legs`]).
 //!
 //! `rust.msrv` builds every member at the `rust-version` it declares, and
 //! cargo-hack refuses `--rust-version` outright on a member that declares
@@ -26,6 +27,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use vibe_check_core::config::RustLeg;
 
 /// The largest manifest read; a larger one is an error.
 pub const MANIFEST_CAP: u64 = 1024 * 1024;
@@ -41,6 +43,7 @@ const DEPTH_CAP: usize = 16;
 struct Member {
     name: String,
     has_rust_version: bool,
+    features: BTreeSet<String>,
 }
 
 /// `--exclude NAME` for each member of the workspace rooted at `root` that
@@ -69,6 +72,93 @@ pub fn exclude_without_rust_version(root: &Utf8Path) -> Result<Vec<String>, Stri
         .into_iter()
         .flat_map(|name| ["--exclude".to_owned(), name.to_owned()])
         .collect())
+}
+
+/// Why a feature leg cannot run.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LegError {
+    /// It names a package or feature that is not there.
+    Unknown(String),
+    /// The workspace's manifests could not be read, so nobody can tell.
+    Unreadable(String),
+}
+
+/// Check that each of `legs` names members of the workspace rooted at
+/// `root`, and features at least one of them declares, which is what cargo
+/// asks of `-p` and `--features`.
+///
+/// Unlike [`exclude_without_rust_version`], this cannot leave a member it
+/// misses to cargo, so one cargo adds implicitly has to be listed in
+/// `workspace.members` before a leg can name it.
+///
+/// # Errors
+///
+/// [`LegError::Unknown`] for a name that is not there, and
+/// [`LegError::Unreadable`] where [`members`] cannot say.
+pub fn check_legs<'a>(
+    root: &Utf8Path,
+    legs: impl Iterator<Item = &'a RustLeg>,
+) -> Result<(), LegError> {
+    let mut legs = legs.peekable();
+    if legs.peek().is_none() {
+        return Ok(());
+    }
+    let members = members(root).map_err(LegError::Unreadable)?;
+    for leg in legs {
+        let mut declared = BTreeSet::new();
+        for package in &leg.packages {
+            let Some(member) = members.iter().find(|m| m.name == *package) else {
+                return Err(LegError::Unknown(format!(
+                    "rust.leg `{}` names the package `{package}`, which is neither the root \
+                     package nor one in `workspace.members`",
+                    leg.name
+                )));
+            };
+            declared.extend(&member.features);
+        }
+        if let Some(feature) = leg.features.iter().find(|f| !declared.contains(f)) {
+            return Err(LegError::Unknown(format!(
+                "rust.leg `{}` names the feature `{feature}`, which none of its packages ({}) \
+                 declares",
+                leg.name,
+                leg.packages.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The features a manifest declares: its `[features]`, and one for each
+/// optional dependency no feature names as `dep:NAME`. A part of the wrong
+/// shape declares nothing; cargo refuses it.
+fn features(manifest: &toml::Table) -> BTreeSet<String> {
+    let table = |parent: &toml::Table, key: &str| {
+        parent
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let explicit = table(manifest, "features");
+    let hidden: BTreeSet<&str> = explicit
+        .values()
+        .filter_map(toml::Value::as_array)
+        .flatten()
+        .filter_map(|v| v.as_str()?.strip_prefix("dep:"))
+        .collect();
+    let targets = table(manifest, "target");
+    let implicit = targets
+        .values()
+        .filter_map(toml::Value::as_table)
+        .chain([manifest])
+        .flat_map(|t| [table(t, "dependencies"), table(t, "build-dependencies")])
+        .flatten()
+        .filter(|(name, dep)| {
+            dep.get("optional").and_then(toml::Value::as_bool) == Some(true)
+                && !hidden.contains(name.as_str())
+        })
+        .map(|(name, _)| name);
+    implicit.chain(explicit.keys().cloned()).collect()
 }
 
 /// Every member of the workspace rooted at `root`: the root package, if
@@ -164,6 +254,7 @@ fn member(manifest: &toml::Table, path: &str, inherited: bool) -> Result<Member,
     Ok(Member {
         name,
         has_rust_version,
+        features: features(manifest),
     })
 }
 
@@ -405,6 +496,63 @@ mod tests {
 
     fn unversioned(name: &str) -> String {
         format!("[package]\nname = \"{name}\"\n")
+    }
+
+    #[test]
+    fn a_leg_names_members_and_features_one_of_them_declares() {
+        let dir = tree(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\n[package]\nname = \"root\"\n\
+                 [features]\nr = []\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\n[features]\nf = [\"dep:hidden\"]\n\
+                 [dependencies]\nplain = \"1\"\nhidden = { version = \"1\", optional = true }\n\
+                 seen = { workspace = true, optional = true }\n\
+                 [target.'cfg(unix)'.build-dependencies]\nunix = { path = \"u\", optional = true }\n",
+            ),
+            ("crates/b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ]);
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let check = |packages: &[&str], features: &[&str]| {
+            let owned = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect();
+            let leg = RustLeg {
+                name: "x".to_owned(),
+                packages: owned(packages),
+                features: owned(features),
+                checks: Vec::new(),
+                scope: None,
+            };
+            check_legs(root, std::iter::once(&leg))
+        };
+        assert_eq!(check(&["a"], &["f", "seen", "unix"]), Ok(()));
+        assert_eq!(check(&["root", "b"], &["r"]), Ok(()));
+        for (packages, features, named) in [
+            (&["a", "c"][..], &["f"][..], "the package `c`"),
+            // A pattern or version is not a name, though cargo's `-p` takes one.
+            (&["*"], &["f"], "the package `*`"),
+            (&["a@1.0.0"], &["f"], "the package `a@1.0.0`"),
+            (&["a"], &["f", "g"], "the feature `g`"),
+            (&["b"], &["f"], "the feature `f`"),
+            (&["a"], &["hidden"], "the feature `hidden`"),
+            (&["a"], &["plain"], "the feature `plain`"),
+            (&["a"], &["a/f"], "the feature `a/f`"),
+        ] {
+            match check(packages, features) {
+                Err(LegError::Unknown(why)) => assert!(why.contains(named), "{why}"),
+                other => panic!("{packages:?} {features:?}: {other:?}"),
+            }
+        }
+
+        std::fs::write(root.join("crates/b/Cargo.toml"), "[package").unwrap();
+        assert!(matches!(
+            check(&["a"], &["f"]),
+            Err(LegError::Unreadable(_))
+        ));
+        // Without a leg nothing is read.
+        assert_eq!(check_legs(root, std::iter::empty()), Ok(()));
     }
 
     #[test]
