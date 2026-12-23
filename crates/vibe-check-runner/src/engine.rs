@@ -55,8 +55,8 @@
 //!    (rustfmt skipping nightly-only options), whatever its exit status.
 //!    That includes a repository's own command (a freshness command) whose
 //!    program is not installed, or is a mise shim that could not start it:
-//!    a freshness failure means the command ran and the tree differs, or
-//!    the command itself failed. A check whose steps rewrite tracked files
+//!    a freshness failure means the command ran and changed a tracked file,
+//!    or the command itself failed. A check whose steps rewrite tracked files
 //!    on purpose (`rust.msrv-fresh`'s `cargo generate-lockfile`) runs them
 //!    in a throwaway copy of the tree instead, removed when it finishes; a
 //!    copy that cannot be made is an error. Its baseline run gets its own
@@ -75,7 +75,8 @@
 //! fresh machine.
 //!
 //! Checks run concurrently up to `jobs`, except that checks sharing an
-//! exclusive resource (cargo's `target/`) run one at a time, a check that
+//! exclusive resource (cargo's `target/`, the `node_modules` of a JS
+//! workspace) run one at a time, a check that
 //! rewrites tracked files (a freshness command) runs alone after all the
 //! others, and a check waits for its prerequisites. Results are sorted by id, so completion order
 //! never reaches the report.
@@ -99,15 +100,36 @@
 //! Either comparison sees only what lasts to the end of a wave. The
 //! guard only reads: it never restores or deletes anything. It stops
 //! before the checks that rewrite tracked files on purpose (freshness
-//! commands, whose own diff reports what they changed), and is off under
+//! commands, whose own results name what they changed), and is off under
 //! `--fix`, whose job is to rewrite them. A state that cannot be read is an
 //! error too: "could not look" is not "nothing changed". Passes are stored
 //! in the result cache only once the run is over, and only when the guard
 //! saw nothing change: a pass keyed on the inputs before a rewrite would
 //! otherwise come back cached on a re-run, which then rewrites nothing and
 //! reports no error.
+//!
+//! Around each freshness command the same state is read, before and after,
+//! and the command is judged by the difference alone: a tracked file it
+//! changed fails it, and a change that was already there does not. The files
+//! it changed that had no uncommitted changes are then put back to `HEAD`,
+//! pass or fail, so a command that failed part-way leaves no half-written
+//! file for the next one, or the next run, to read. A file that had
+//! uncommitted changes is never written, since no copy of them exists
+//! anywhere else, and nothing is ever deleted: untracked files a command
+//! creates stay. A clean path that could not be put back (a submodule, a
+//! file it newly staged, a file it replaced with a directory) is an error
+//! naming it, and so is a `HEAD` it moved. Once a command has left a tracked
+//! file changed, no later pass is cached: it did not run on the files its
+//! key names.
+//!
+//! What is judged is the working tree. A committed file that an earlier
+//! check regenerated is up to date there, so the freshness command changes
+//! nothing and passes. In a plain run [`TREE_CHECK`] names that file. Under
+//! `--fix` nothing does: the rewrite is left for the user to commit, like
+//! every other fix, and a run on the commit without it reports it stale.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -146,24 +168,182 @@ const LOG_LINES: usize = 60;
 /// ran. Not a catalogue check, so nothing selects, skips or waives it.
 pub const TREE_CHECK: &str = "vibe-check.tree";
 
-/// Each tracked file `git status` lists, to its status and a hash of its
-/// content: a file that was already modified and changed again still
-/// differs.
+/// Each tracked file `git status` lists, to its status and what is there
+/// ([`content_state`]): a file that was already modified and changed again
+/// still differs.
 type TreeState = BTreeMap<Utf8PathBuf, String>;
 
 fn tree_state(root: &Utf8Path) -> Result<TreeState, String> {
     let changes = git::tracked_changes(root).map_err(|e| e.to_string())?;
-    Ok(changes
+    changes
         .into_iter()
         .map(|(status, path)| {
-            let content = match std::fs::read(root.join(&path)) {
-                Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_owned(),
-                Err(e) => format!("unreadable ({})", e.kind()),
-            };
-            (path, format!("{status} {content}"))
+            let content = content_state(&root.join(&path))
+                .map_err(|e| format!("cannot read `{path}`: {e}"))?;
+            Ok((path, format!("{status} {content}")))
         })
-        .collect())
+        .collect()
+}
+
+/// What is at `path`, so that two reads differ whenever it changed: a hash of
+/// a file and whether it is executable, a link's target, and for a submodule
+/// its `HEAD` and the state of its own tracked files.
+fn content_state(path: &Utf8Path) -> Result<String, String> {
+    use std::io::ErrorKind;
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok("absent".to_owned());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if meta.is_symlink() {
+        let target = path.read_link_utf8().map_err(|e| e.to_string())?;
+        return Ok(format!("link to {target}"));
+    }
+    if meta.is_dir() {
+        if path.join(".git").symlink_metadata().is_err() {
+            return Ok("directory".to_owned());
+        }
+        let head = head_of(path)?;
+        return Ok(format!("submodule at {head:?} {:?}", tree_state(path)?));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{}{}",
+        blake3::hash(&bytes).to_hex(),
+        if executable(&meta) { " executable" } else { "" }
+    ))
+}
+
+#[cfg(unix)]
+fn executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// The commit checked out at `root`; `None` before the first one.
+fn head_of(root: &Utf8Path) -> Result<Option<String>, String> {
+    git::commit(root, "HEAD")
+        .map(|head| head.map(|head| head.sha))
+        .map_err(|e| e.to_string())
+}
+
+/// The tree before a check that rewrites tracked files ran (module docs).
+struct BeforeWriter {
+    head: Option<String>,
+    state: TreeState,
+}
+
+/// What a check that rewrites tracked files did to them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Written {
+    /// Changed, had no uncommitted changes, and put back.
+    restored: Vec<Utf8PathBuf>,
+    /// Changed over uncommitted changes, and left as they are.
+    uncommitted: Vec<Utf8PathBuf>,
+    /// Changed, had no uncommitted changes, and could not be put back.
+    stuck: Vec<Utf8PathBuf>,
+}
+
+impl BeforeWriter {
+    fn read(root: &Utf8Path) -> Result<Self, String> {
+        Ok(Self {
+            head: head_of(root)?,
+            state: tree_state(root)?,
+        })
+    }
+
+    /// Put back each tracked file that changed since and had no uncommitted
+    /// changes then, and say what happened to every file that changed.
+    fn settle(&self, root: &Utf8Path) -> Result<Written, String> {
+        if head_of(root)? != self.head {
+            return Err("it moved `HEAD`, so what it changed cannot be told".to_owned());
+        }
+        let now = tree_state(root)?;
+        let changed: BTreeSet<&Utf8PathBuf> = self
+            .state
+            .keys()
+            .chain(now.keys())
+            .filter(|path| self.state.get(*path) != now.get(*path))
+            .collect();
+        if changed.is_empty() {
+            return Ok(Written::default());
+        }
+        let clean: Vec<Utf8PathBuf> = changed
+            .iter()
+            .filter(|path| !self.state.contains_key(**path))
+            .map(|path| (*path).clone())
+            .collect();
+        if let Some(head) = &self.head {
+            git::restore(root, head, &clean).map_err(|e| e.to_string())?;
+        }
+        let after = tree_state(root)?;
+        let mut written = Written::default();
+        for path in changed {
+            let list = if self.state.contains_key(path) {
+                &mut written.uncommitted
+            } else if after.contains_key(path) {
+                &mut written.stuck
+            } else {
+                &mut written.restored
+            };
+            list.push(path.clone());
+        }
+        Ok(written)
+    }
+}
+
+/// Up to ten paths in backquotes, and how many more there are.
+fn listed(paths: &[Utf8PathBuf]) -> String {
+    let mut shown: Vec<String> = paths.iter().take(10).map(|p| format!("`{p}`")).collect();
+    if paths.len() > 10 {
+        shown.push(format!("and {} more", paths.len() - 10));
+    }
+    shown.join(", ")
+}
+
+/// Decide the result of a check that rewrites tracked files: `ran`, its
+/// command's own result, and what the command did to them.
+fn judge_writer(command: &str, mut ran: StepsOutcome, written: &Written) -> StepsOutcome {
+    let mut did = Vec::new();
+    if !written.restored.is_empty() {
+        did.push(format!(
+            "`{command}` changed {}, now restored",
+            listed(&written.restored)
+        ));
+    }
+    if !written.uncommitted.is_empty() {
+        did.push(format!(
+            "`{command}` changed {} over uncommitted changes, so nothing restored them",
+            listed(&written.uncommitted)
+        ));
+    }
+    if !written.stuck.is_empty() {
+        did.push(format!(
+            "`{command}` changed {}, which could not be restored: put them back by hand",
+            listed(&written.stuck)
+        ));
+    }
+    if did.is_empty() {
+        return ran;
+    }
+    if ran.outcome == Outcome::Pass {
+        ran.outcome = Outcome::Fail;
+        did.push("run it and commit the result".to_owned());
+    } else {
+        did.insert(0, ran.summary);
+    }
+    if !written.stuck.is_empty() {
+        ran.outcome = Outcome::Error;
+    }
+    ran.summary = did.join("; ");
+    ran
 }
 
 /// Each untracked file that is not ignored, to its metadata: cheap to read
@@ -472,6 +652,9 @@ struct Engine {
     /// Results to store in the cache once the run is over, each under its
     /// key: held back so a run that changed a tracked file stores none.
     pending: Mutex<Vec<(String, CheckResult)>>,
+    /// Whether a check that rewrites tracked files left one changed, or may
+    /// have: from then on no pass is stored (module docs).
+    tree_left_changed: AtomicBool,
 }
 
 /// The first line a version command printed: on stdout, or on stderr where
@@ -1220,6 +1403,52 @@ impl Engine {
         }
     }
 
+    /// Run a check that rewrites tracked files ([`WORKTREE_WRITER`]) in the
+    /// worktree, judge it by the tracked files its command changed, and put
+    /// back those that had no uncommitted changes, whatever the command's
+    /// result. A tree that cannot be read before the command means it does
+    /// not run; one that cannot be read or put back after it is an error.
+    async fn run_writer(&self, def: &CheckDef, files: &[Utf8PathBuf]) -> StepsOutcome {
+        let root = self.prepared.root.clone();
+        let before = tokio::task::spawn_blocking(move || BeforeWriter::read(&root))
+            .await
+            .unwrap_or_else(|e| Err(format!("the read did not complete: {e}")));
+        let before = match before {
+            Ok(before) => before,
+            Err(e) => {
+                return StepsOutcome::error(
+                    format!("the state of the working tree cannot be read, so nothing ran: {e}"),
+                    String::new(),
+                );
+            }
+        };
+        // Until the tree is known to be as it was, it may not be: this also
+        // covers a panic between here and there.
+        let was_changed = self.tree_left_changed.swap(true, Ordering::SeqCst);
+        let ran = self.run_steps(def, false, &self.prepared.root, files).await;
+        let command = def.steps.first().map_or_else(String::new, Step::display);
+        let root = self.prepared.root.clone();
+        let written = tokio::task::spawn_blocking(move || before.settle(&root))
+            .await
+            .unwrap_or_else(|e| Err(format!("the restore did not complete: {e}")));
+        match written {
+            Ok(written) => {
+                if written.uncommitted.is_empty() && written.stuck.is_empty() {
+                    self.tree_left_changed.store(was_changed, Ordering::SeqCst);
+                }
+                judge_writer(&command, ran, &written)
+            }
+            Err(e) => {
+                let mut summary =
+                    format!("the tracked files could not be restored after `{command}`: {e}");
+                if ran.outcome != Outcome::Pass {
+                    summary = format!("{}; {summary}", ran.summary);
+                }
+                StepsOutcome::error(summary, ran.log)
+            }
+        }
+    }
+
     /// A throwaway copy of the tree under test, for an
     /// [`CheckDef::isolated`] check: removed when the returned directory
     /// drops. Canonical, for the reason [`Self::base_tree`] is.
@@ -1584,6 +1813,8 @@ impl Engine {
                 Ok((_dir, tree)) => self.run_steps(def, false, &tree, &files).await,
                 Err(e) => return Some(make(Outcome::Error, e)),
             }
+        } else if def.exclusive.as_deref() == Some(WORKTREE_WRITER) {
+            self.run_writer(def, &files).await
         } else {
             self.run_steps(def, false, &self.prepared.root, &files)
                 .await
@@ -1603,7 +1834,9 @@ impl Engine {
             result.outcome = Outcome::Waived;
             result.waiver = Some(waiver.clone());
         }
-        if let Ok(mut pending) = self.pending.lock() {
+        if !self.tree_left_changed.load(Ordering::SeqCst)
+            && let Ok(mut pending) = self.pending.lock()
+        {
             for key in keys {
                 pending.push((key, result.clone()));
             }
@@ -1892,6 +2125,7 @@ pub async fn run(
         base_tree: OnceCell::new(),
         base_dir: Mutex::new(None),
         pending: Mutex::new(Vec::new()),
+        tree_left_changed: AtomicBool::new(false),
     });
 
     let semaphore = Arc::new(Semaphore::new(jobs));
@@ -2041,6 +2275,248 @@ pub async fn run(
 mod tests {
     use super::*;
     use vibe_check_core::config::Config;
+    use vibe_check_testkit::TestRepo;
+
+    fn paths(list: &[&str]) -> Vec<Utf8PathBuf> {
+        list.iter().map(Utf8PathBuf::from).collect()
+    }
+
+    fn read(repo: &TestRepo, path: &str) -> Option<String> {
+        std::fs::read_to_string(repo.root().join(path)).ok()
+    }
+
+    /// A repository with each of `files` committed.
+    fn committed(files: &[&str]) -> TestRepo {
+        let mut repo = TestRepo::init();
+        for file in files {
+            repo.write(file, "committed\n");
+        }
+        repo.commit("chore: base");
+        repo
+    }
+
+    #[test]
+    fn settling_restores_clean_files_and_touches_nothing_else() {
+        let repo = committed(&["changed", "deleted", "staged", "edited", "untouched"]);
+        repo.write("edited", "mine\n");
+        repo.write("untouched", "mine\n");
+        repo.write("notes", "mine\n");
+        let before = BeforeWriter::read(repo.root()).unwrap();
+
+        repo.write("changed", "half-writ");
+        repo.remove("deleted");
+        repo.write("staged", "output\n");
+        repo.git(&["add", "staged"]);
+        repo.write("edited", "output\n");
+        repo.write("notes", "output\n");
+        repo.write("out/new", "output\n");
+        let written = before.settle(repo.root()).unwrap();
+        assert_eq!(
+            written,
+            Written {
+                restored: paths(&["changed", "deleted", "staged"]),
+                uncommitted: paths(&["edited"]),
+                stuck: Vec::new(),
+            }
+        );
+        for path in ["changed", "deleted", "staged"] {
+            assert_eq!(read(&repo, path).as_deref(), Some("committed\n"), "{path}");
+        }
+        assert_eq!(read(&repo, "untouched").as_deref(), Some("mine\n"));
+        // Neither written back nor removed.
+        for path in ["edited", "notes", "out/new"] {
+            assert_eq!(read(&repo, path).as_deref(), Some("output\n"), "{path}");
+        }
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "");
+    }
+
+    #[test]
+    fn an_edit_put_back_to_the_committed_content_is_still_a_change() {
+        // `git status` no longer lists the file, so only the state before
+        // the command says the edit is gone.
+        let repo = committed(&["edited"]);
+        repo.write("edited", "mine\n");
+        let before = BeforeWriter::read(repo.root()).unwrap();
+        repo.write("edited", "committed\n");
+        let written = before.settle(repo.root()).unwrap();
+        assert_eq!(written.uncommitted, paths(&["edited"]));
+    }
+
+    #[test]
+    fn what_a_command_unignores_is_never_lost() {
+        let mut repo = committed(&["a"]);
+        repo.write(".gitignore", ".env\nsecret/\n");
+        repo.commit("chore: ignore secrets");
+        repo.write(".env", "mine\n");
+        repo.write("secret/key", "mine\n");
+        let before = BeforeWriter::read(repo.root()).unwrap();
+        repo.write(".gitignore", "");
+        let written = before.settle(repo.root()).unwrap();
+        assert_eq!(written.restored, paths(&[".gitignore"]));
+        assert_eq!(read(&repo, ".env").as_deref(), Some("mine\n"));
+        assert_eq!(read(&repo, "secret/key").as_deref(), Some("mine\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_in_for_a_directory_is_never_written_through() {
+        let repo = committed(&["d/a", "e/a"]);
+        repo.write("keep/u", "mine\n");
+        let outside = tempfile::tempdir().unwrap();
+        let outside = Utf8Path::from_path(outside.path()).unwrap();
+        std::fs::write(outside.join("a"), "theirs\n").unwrap();
+        let before = BeforeWriter::read(repo.root()).unwrap();
+
+        let root = repo.root();
+        std::fs::rename(root.join("d"), root.join("d.old")).unwrap();
+        std::os::unix::fs::symlink("keep", root.join("d")).unwrap();
+        std::fs::rename(root.join("e"), root.join("e.old")).unwrap();
+        std::os::unix::fs::symlink(outside, root.join("e")).unwrap();
+        let written = before.settle(root).unwrap();
+        assert_eq!(written.restored, paths(&["d/a", "e/a"]));
+        assert!(!root.join("d").is_symlink() && !root.join("e").is_symlink());
+        assert_eq!(read(&repo, "keep/u").as_deref(), Some("mine\n"));
+        assert_eq!(read(&repo, "keep/a"), None);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("a")).unwrap(),
+            "theirs\n"
+        );
+        assert_eq!(read(&repo, "d.old/a").as_deref(), Some("committed\n"));
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_put_back_without_a_loss_is_stuck() {
+        let repo = committed(&["file"]);
+        let before = BeforeWriter::read(repo.root()).unwrap();
+        repo.remove("file");
+        repo.write("file/kept", "mine\n");
+        repo.write("new", "mine\n");
+        repo.git(&["add", "new"]);
+        let written = before.settle(repo.root()).unwrap();
+        assert_eq!(written.stuck, paths(&["file", "new"]));
+        assert_eq!(read(&repo, "file/kept").as_deref(), Some("mine\n"));
+        assert_eq!(read(&repo, "new").as_deref(), Some("mine\n"));
+    }
+
+    #[test]
+    fn a_change_inside_a_submodule_is_seen_even_over_an_earlier_one() {
+        let lib = committed(&["lib"]);
+        let mut repo = committed(&["a"]);
+        repo.add_submodule("sub", &lib);
+        repo.commit("chore: a submodule");
+        let clean = BeforeWriter::read(repo.root()).unwrap();
+        repo.write("sub/lib", "mine\n");
+        assert_eq!(
+            clean.settle(repo.root()).unwrap().stuck,
+            paths(&["sub"]),
+            "a submodule is never restored"
+        );
+        assert_eq!(read(&repo, "sub/lib").as_deref(), Some("mine\n"));
+
+        let edited = BeforeWriter::read(repo.root()).unwrap();
+        assert_eq!(edited.settle(repo.root()).unwrap(), Written::default());
+        repo.write("sub/lib", "output\n");
+        assert_eq!(
+            edited.settle(repo.root()).unwrap().uncommitted,
+            paths(&["sub"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_or_link_target_changed_over_an_earlier_edit_is_seen() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mut repo = committed(&["script"]);
+        let root = repo.root().to_owned();
+        symlink("first", root.join("link")).unwrap();
+        repo.commit("chore: a link");
+        let point_at = |target: &str| {
+            std::fs::remove_file(root.join("link")).unwrap();
+            symlink(target, root.join("link")).unwrap();
+        };
+        // Both already differ from `HEAD`, so `git status` says the same
+        // before and after; neither target exists.
+        repo.write("script", "mine\n");
+        point_at("mine");
+        let before = BeforeWriter::read(&root).unwrap();
+        assert_eq!(before.settle(&root).unwrap(), Written::default());
+
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(root.join("script"), mode).unwrap();
+        let written = before.settle(&root).unwrap();
+        assert_eq!(written.uncommitted, paths(&["script"]));
+
+        point_at("output");
+        let written = before.settle(&root).unwrap();
+        assert_eq!(written.uncommitted, paths(&["link", "script"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_file_that_cannot_be_read_is_an_error() {
+        // A socket cannot be opened as a file, whoever runs the test.
+        let repo = committed(&["file"]);
+        repo.remove("file");
+        let _socket = std::os::unix::net::UnixListener::bind(repo.root().join("file")).unwrap();
+        let why = tree_state(repo.root()).unwrap_err();
+        assert!(why.contains("cannot read `file`"), "{why}");
+    }
+
+    #[test]
+    fn a_command_that_commits_cannot_be_judged() {
+        let mut repo = committed(&["a"]);
+        let before = BeforeWriter::read(repo.root()).unwrap();
+        repo.write("a", "output\n");
+        repo.commit("chore: hide the change");
+        let why = before.settle(repo.root()).unwrap_err();
+        assert!(why.contains("moved `HEAD`"), "{why}");
+        assert_eq!(read(&repo, "a").as_deref(), Some("output\n"));
+    }
+
+    #[test]
+    fn a_writer_is_judged_by_what_it_changed() {
+        let passed = || StepsOutcome {
+            outcome: Outcome::Pass,
+            summary: "passed".to_owned(),
+            failed_at: None,
+            ..failed(0, 0, false)
+        };
+        let judged = |ran, written: &Written| {
+            let judged = judge_writer("gen", ran, written);
+            (judged.outcome, judged.summary)
+        };
+        let (outcome, summary) = judged(passed(), &Written::default());
+        assert_eq!((outcome, summary.as_str()), (Outcome::Pass, "passed"));
+
+        let restored = Written {
+            restored: paths(&["a"]),
+            ..Written::default()
+        };
+        let uncommitted = Written {
+            uncommitted: paths(&["a"]),
+            ..Written::default()
+        };
+        for written in [&restored, &uncommitted] {
+            let (outcome, summary) = judged(passed(), written);
+            assert_eq!(outcome, Outcome::Fail, "{summary}");
+            assert!(summary.contains("`gen` changed `a`"), "{summary}");
+        }
+
+        let stuck = Written {
+            stuck: paths(&["a"]),
+            ..Written::default()
+        };
+        assert_eq!(judged(passed(), &stuck).0, Outcome::Error);
+
+        // The command's own failure, and an error, keep their own summary.
+        let mut ran = failed(0, 1, false);
+        ran.summary = "`gen` failed (exit 1)".to_owned();
+        let (outcome, summary) = judged(ran, &restored);
+        assert_eq!(outcome, Outcome::Fail);
+        assert!(summary.starts_with("`gen` failed (exit 1); "), "{summary}");
+        let ran = StepsOutcome::error("`gen` timed out".to_owned(), String::new());
+        assert_eq!(judged(ran, &restored).0, Outcome::Error);
+    }
 
     fn failed(step: usize, code: i32, incomplete: bool) -> StepsOutcome {
         StepsOutcome {
