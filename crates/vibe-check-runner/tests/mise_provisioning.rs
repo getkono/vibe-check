@@ -720,13 +720,18 @@ fn a_temporary_directory_the_mise_env_names_is_the_one_tests_use() {
     let log = f.state().join("temp");
     f.stubs.add(
         "cargo",
-        &format!("[ \"$1\" = test ] && echo \"$TMPDIR|$TMP\" > {log}\nexit 0"),
+        &format!("[ \"$1\" = test ] && echo \"$TMPDIR|$TMP|$TEMP\" > {log}\nexit 0"),
     );
+    // What the tests see of this process's own, which vibe-check sets when it
+    // runs this test: a private directory there is not one of the run's below.
+    let [tmpdir, tmp, temp] = ["TMPDIR", "TMP", "TEMP"].map(|name| {
+        let value = std::env::var_os(name).unwrap_or_default();
+        value.into_string().unwrap()
+    });
     f.declare_env(r#"{"TMPDIR": "/declared"}"#);
     assert_eq!(outcome(&f.run(), "rust.test"), Outcome::Pass);
     let seen = std::fs::read_to_string(&log).unwrap();
-    assert!(seen.starts_with("/declared|"), "{seen}");
-    assert!(!seen.contains("/vc-"), "{seen}");
+    assert_eq!(seen, format!("/declared|{tmp}|{temp}\n"));
 
     // Leftovers there could be anyone's, so none can be asserted on.
     std::fs::remove_file(&log).unwrap();
@@ -763,7 +768,14 @@ fn a_temporary_directory_the_mise_env_names_is_the_one_tests_use() {
 
     std::fs::write(f.state().join("env-script"), "unset OTHER\n").unwrap();
     assert_eq!(outcome(&f.run(), "rust.test"), Outcome::Pass);
-    assert!(std::fs::read_to_string(&log).unwrap().contains("/vc-"));
+    let seen = std::fs::read_to_string(&log).unwrap();
+    let named: Vec<&str> = seen.trim_end().split('|').collect();
+    assert_eq!(named, [named[0]; 3], "{seen}");
+    assert!(named[0].contains("/vc-"), "{seen}");
+    assert_ne!(
+        named[0], tmpdir,
+        "the caller's directory, not a private one"
+    );
 }
 
 #[test]
