@@ -121,8 +121,8 @@ fn base_revision(request: &Request, root: &Utf8Path) -> Option<String> {
 }
 
 /// Refuse a `[[rust.leg]]` that names a package or feature its scope does not
-/// have, whichever checks were selected: like a waiver that names nothing, it
-/// is a mistake in the file.
+/// have, or that cargo would run without its features, whichever checks were
+/// selected: like a waiver that names nothing, it is a mistake in the file.
 fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
     let Some(rust) = &config.rust else {
         return Ok(());
@@ -136,7 +136,7 @@ fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
     for scope in scopes {
         cargo_workspace::check_legs(&root.join(scope), rust.legs_in(scope)).map_err(
             |e| match e {
-                LegError::Unknown(why) => PrepareError::Usage(format!(
+                LegError::Unknown(why) | LegError::Unapplied(why) => PrepareError::Usage(format!(
                     "{} is invalid: {why} (scope `{scope}`)",
                     config::FILE_NAME
                 )),
@@ -154,7 +154,8 @@ fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
 /// # Errors
 /// [`PrepareError::Usage`] for a missing or invalid configuration, an
 /// unconfigured ecosystem, an unknown selector, a `[[rust.leg]]` naming an
-/// unknown package or feature, or `--skip` in CI;
+/// unknown package or feature, or one cargo would run without its features, or
+/// `--skip` in CI;
 /// [`PrepareError::Failure`] when the repository cannot be read.
 pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     let root = request.root.clone();

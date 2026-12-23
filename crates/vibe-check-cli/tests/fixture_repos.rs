@@ -1965,6 +1965,39 @@ fn a_leg_naming_an_unknown_package_or_feature_is_a_usage_error() {
     );
 }
 
+#[test]
+fn a_leg_whose_features_cargo_would_not_turn_on_is_a_usage_error() {
+    let mut f = leg_fixture("store", "fault", "\"test\"");
+    let root = |edition: &str| {
+        format!(
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n\n\
+             [features]\nfault = []\n\n[workspace]\nmembers = [\"store\"]\n"
+        )
+    };
+    f.repo.write("src/lib.rs", "");
+    f.repo.write(
+        "Cargo.lock",
+        STALE_LOCK
+            .replace("0.0.9", "0.1.0")
+            .replace("fixture", "root")
+            + "\n[[package]]\nname = \"store\"\nversion = \"0.1.0\"\n",
+    );
+    // Resolver 1: `-p store --features fault` turns on the root's `fault` and
+    // passes over the failing test.
+    f.repo.write("Cargo.toml", root("2018"));
+    f.repo.commit("feat: a root package");
+    let out = run_cached_with_cargo(&f, &["--check", "rust.test#x"], None);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("resolver 1"), "{}", stderr(&out));
+
+    // Resolver 2, from the edition: the leg reaches the test.
+    f.repo.write("Cargo.toml", root("2021"));
+    f.repo.commit("feat: a newer edition");
+    let out = run_cached_with_cargo(&f, &["--check", "rust.test#x"], None);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(messages(&out, "rust.test#x"), ["`survives` failed"]);
+}
+
 /// A Rust crate whose `cargo` is a stub: every step logs its `$TMPDIR`,
 /// `$TMP` and `$TEMP` to `temps` beside the stubs, then runs [`suite`]'s
 /// script. `keys` are lines of `[rust]`; only the checks they turn on run.

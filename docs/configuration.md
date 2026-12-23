@@ -221,6 +221,12 @@ way. `rust.test` and `rust.clippy` run as before.
   member's manifest cannot be read, the run fails instead (exit 1). A path
   dependency cargo adds to the workspace by itself has to be listed in
   `workspace.members` first.
+- It also exits 2 when a leg names a member other than the root package in a
+  workspace that has a root package and uses cargo's feature resolver 1 (an
+  edition before 2021 and no `resolver`, or `resolver = "1"`). Cargo then turns
+  `--features` on for the root package alone, so the leg would pass with its
+  features off. Set `resolver = "2"`. A workspace without a root package is not
+  affected.
 - `rust.rustflags` and `rust.test-leaks` apply to a leg too, and it takes its
   turn with the other cargo checks.
 - A waiver, baseline or `--check` that names `rust.test` does not cover

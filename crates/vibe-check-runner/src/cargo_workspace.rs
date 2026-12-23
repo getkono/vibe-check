@@ -79,6 +79,8 @@ pub fn exclude_without_rust_version(root: &Utf8Path) -> Result<Vec<String>, Stri
 pub enum LegError {
     /// It names a package or feature that is not there.
     Unknown(String),
+    /// Cargo would run it without its features.
+    Unapplied(String),
     /// The workspace's manifests could not be read, so nobody can tell.
     Unreadable(String),
 }
@@ -91,9 +93,14 @@ pub enum LegError {
 /// misses to cargo, so one cargo adds implicitly has to be listed in
 /// `workspace.members` before a leg can name it.
 ///
+/// Under feature resolver 1, cargo gives `--features` to the root package
+/// alone, whatever `-p` selects, so a leg over another member would pass with
+/// its features off. Such a leg is refused.
+///
 /// # Errors
 ///
-/// [`LegError::Unknown`] for a name that is not there, and
+/// [`LegError::Unknown`] for a name that is not there,
+/// [`LegError::Unapplied`] for a leg cargo would run without its features, and
 /// [`LegError::Unreadable`] where the workspace's members cannot be read.
 pub fn check_legs<'a>(
     root: &Utf8Path,
@@ -104,6 +111,7 @@ pub fn check_legs<'a>(
         return Ok(());
     }
     let members = members(root).map_err(LegError::Unreadable)?;
+    let takes_all = takes_all_features(root).map_err(LegError::Unreadable)?;
     for leg in legs {
         let mut declared = BTreeSet::new();
         for package in &leg.packages {
@@ -124,8 +132,57 @@ pub fn check_legs<'a>(
                 leg.packages.join(", ")
             )));
         }
+        if let Some(taker) = &takes_all
+            && let Some(other) = leg.packages.iter().find(|p| *p != taker)
+        {
+            return Err(LegError::Unapplied(format!(
+                "rust.leg `{}` names the package `{other}`, but this workspace uses cargo's \
+                 feature resolver 1, which turns `--features` on for the root package \
+                 (`{taker}`) alone; set `resolver = \"2\"` in the root Cargo.toml",
+                leg.name
+            )));
+        }
     }
     Ok(())
+}
+
+/// The root package's name, where cargo gives it every `--features` and the
+/// other members none: feature resolver 1, in a workspace with a root package.
+/// The resolver is the one `[workspace]` or `[package]` names, or else 2 from
+/// edition 2021 on. An edition or resolver that is not a string is taken for
+/// the old one; cargo refuses it.
+fn takes_all_features(root: &Utf8Path) -> Result<Option<String>, String> {
+    let path = "Cargo.toml";
+    let base = root
+        .canonicalize_utf8()
+        .map_err(|e| format!("cannot resolve the workspace root {root}: {e}"))?;
+    let manifest = read_manifest(root, &base, Utf8Path::new(path))?;
+    let Some(package) = table(&manifest, "package", path)? else {
+        return Ok(None);
+    };
+    let workspace = table(&manifest, "workspace", path)?;
+    let resolver = workspace
+        .and_then(|w| w.get("resolver"))
+        .or_else(|| package.get("resolver"));
+    let old = if let Some(resolver) = resolver {
+        resolver.as_str().is_none_or(|r| r == "1")
+    } else {
+        let edition = match package.get("edition") {
+            // `edition.workspace = true`
+            Some(toml::Value::Table(_)) => match workspace {
+                Some(w) => table(w, "package", path)?.and_then(|p| p.get("edition")),
+                None => None,
+            },
+            own => own,
+        };
+        edition
+            .and_then(toml::Value::as_str)
+            .is_none_or(|e| e < "2021")
+    };
+    if !old {
+        return Ok(None);
+    }
+    Ok(Some(member(&manifest, path, true)?.name))
 }
 
 /// The features a manifest declares: its `[features]`, and one for each
@@ -494,6 +551,17 @@ mod tests {
         format!("[package]\nname = \"{name}\"\nrust-version = \"1.80\"\n")
     }
 
+    fn leg(packages: &[&str], features: &[&str]) -> RustLeg {
+        let owned = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect();
+        RustLeg {
+            name: "x".to_owned(),
+            packages: owned(packages),
+            features: owned(features),
+            checks: Vec::new(),
+            scope: None,
+        }
+    }
+
     fn unversioned(name: &str) -> String {
         format!("[package]\nname = \"{name}\"\n")
     }
@@ -504,7 +572,7 @@ mod tests {
             (
                 "Cargo.toml",
                 "[workspace]\nmembers = [\"crates/*\"]\n[package]\nname = \"root\"\n\
-                 [features]\nr = []\n",
+                 edition = \"2021\"\n[features]\nr = []\n",
             ),
             (
                 "crates/a/Cargo.toml",
@@ -517,15 +585,7 @@ mod tests {
         ]);
         let root = Utf8Path::from_path(dir.path()).unwrap();
         let check = |packages: &[&str], features: &[&str]| {
-            let owned = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect();
-            let leg = RustLeg {
-                name: "x".to_owned(),
-                packages: owned(packages),
-                features: owned(features),
-                checks: Vec::new(),
-                scope: None,
-            };
-            check_legs(root, std::iter::once(&leg))
+            check_legs(root, std::iter::once(&leg(packages, features)))
         };
         assert_eq!(check(&["a"], &["f", "seen", "unix"]), Ok(()));
         assert_eq!(check(&["root", "b"], &["r"]), Ok(()));
@@ -553,6 +613,62 @@ mod tests {
         ));
         // Without a leg nothing is read.
         assert_eq!(check_legs(root, std::iter::empty()), Ok(()));
+    }
+
+    #[test]
+    fn a_leg_over_a_member_is_refused_where_only_the_root_package_takes_features() {
+        let member = "[package]\nname = \"a\"\n[features]\nf = []\n";
+        // Lines of the root's [package], of its [workspace], and whether cargo
+        // gives `--features` to the member `a`.
+        for (package, workspace, applies) in [
+            ("", "", false),
+            ("edition = \"2018\"", "", false),
+            ("edition = \"2021\"", "", true),
+            ("edition = \"2024\"", "", true),
+            ("edition = \"2021\"", "resolver = \"1\"", false),
+            ("edition = \"2021\"\nresolver = \"1\"", "", false),
+            ("edition = \"2018\"", "resolver = \"2\"", true),
+            ("edition = \"2018\"\nresolver = \"2\"", "", true),
+            ("edition = \"2018\"", "resolver = \"3\"", true),
+            (
+                "edition.workspace = true",
+                "package.edition = \"2021\"",
+                true,
+            ),
+            (
+                "edition.workspace = true",
+                "package.edition = \"2018\"",
+                false,
+            ),
+        ] {
+            let manifest = format!(
+                "[package]\nname = \"root\"\n{package}\n[features]\nf = []\n\
+                 [workspace]\nmembers = [\"a\"]\n{workspace}\n"
+            );
+            let dir = tree(&[("Cargo.toml", &manifest), ("a/Cargo.toml", member)]);
+            let root = Utf8Path::from_path(dir.path()).unwrap();
+            let check =
+                |packages: &[&str]| check_legs(root, std::iter::once(&leg(packages, &["f"])));
+            assert_eq!(check(&["root"]), Ok(()), "{manifest}");
+            for packages in [&["a"][..], &["root", "a"]] {
+                match check(packages) {
+                    Ok(()) => assert!(applies, "{manifest}"),
+                    Err(LegError::Unapplied(why)) => {
+                        assert!(!applies, "{manifest}");
+                        assert!(why.contains("the package `a`"), "{why}");
+                    }
+                    other => panic!("{manifest}: {other:?}"),
+                }
+            }
+        }
+        // Without a root package, every selected member takes them.
+        let dir = tree(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+            ("a/Cargo.toml", member),
+        ]);
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let checked = check_legs(root, std::iter::once(&leg(&["a"], &["f"])));
+        assert_eq!(checked, Ok(()));
     }
 
     #[test]
