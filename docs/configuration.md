@@ -98,9 +98,12 @@ until = 2027-01-15
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
-  since a check runs pull-request code, and git commit and tag signing is turned off through `GIT_CONFIG_*`,
-  so tests that run `git commit` pass locally under a global
-  `commit.gpgsign = true`. A build that needs more of the job's environment
+  since a check runs pull-request code. Commit and tag signing that your global
+  or system git config turns on is therefore off in a check, so tests that run
+  `git commit` pass locally under a global `commit.gpgsign = true`. Signing that
+  a repository's own config turns on stays on. While your config signs, a check
+  sees `GIT_CONFIG_GLOBAL` set to a temporary file that includes your global
+  config, so what it writes with `git config --global` is discarded. A build that needs more of the job's environment
   names it in [`[env]`](#env).
 
 ## Check ids
