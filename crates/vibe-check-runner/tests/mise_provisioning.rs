@@ -60,6 +60,7 @@ fn mise(state: &Utf8Path) -> String {
     format!(
         r#"echo "mise $* [$MISE_GLOBAL_CONFIG_FILE] [$MISE_SYSTEM_CONFIG_FILE] [$MISE_CEILING_PATHS]" >> {state}/log
 echo "$(pwd -P) $(cd "$MISE_CEILING_PATHS" && pwd -P)" >> {state}/ceilings
+echo "$(pwd -P)|mise $*" >> {state}/calls
 if [ "$1" = env ]; then
   [ "$2" = --json ] || exit 2
   [ ! -e {state}/env-fail ] || {{ echo 'mise ERROR Config files in mise.toml are not trusted.' >&2; exit 1; }}
@@ -364,15 +365,18 @@ fn deny_lines_by_tree(base_has_lockfile: bool) -> (Vec<String>, Vec<String>) {
         report.results.iter().any(|r| r.id == "rust.deny"),
         "{report:#?}"
     );
-    // The stub appends one line to each file per mise call, in step.
+    // One line per mise call holds both its directory and its arguments:
+    // calls overlap, so two files' lines need not be in the same order.
     let head = f.repo.root().canonicalize_utf8().unwrap();
-    let cwds = std::fs::read_to_string(f.state().join("ceilings")).unwrap();
+    let calls = std::fs::read_to_string(f.state().join("calls")).unwrap();
     let (mut in_head, mut in_base) = (Vec::new(), Vec::new());
-    for (line, cwd) in f.log().into_iter().zip(cwds.lines()) {
+    for call in calls.lines() {
+        let (cwd, line) = call.split_once('|').unwrap();
+        let line = line.to_owned();
         if !line.contains("-- cargo deny") || !line.contains(" check bans") {
             continue;
         }
-        if Utf8Path::new(cwd.split(' ').next().unwrap()).starts_with(&head) {
+        if Utf8Path::new(cwd).starts_with(&head) {
             in_head.push(line);
         } else {
             in_base.push(line);
