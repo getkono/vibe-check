@@ -33,9 +33,10 @@
 #
 # That is affordable because `mise run lint-deny` runs from `mise run check`,
 # which is CI's entry point (.github/workflows/ci.yml) and nothing else's. The
-# `hk` pre-push hook calls the leaf tasks — format-check, lint, test, commits —
-# and never `check`, so pre-push stays hermetic and the network requirement is
-# confined to a runner that has one. Do not add this task to a git hook.
+# `hk` pre-push hook calls the leaf tasks — format-check, lint-typos, lint, test,
+# commits — and never `check`, so pre-push stays hermetic and the network
+# requirement is confined to a runner that has one. Do not add this task to a
+# git hook.
 
 [bans]
 deny = [

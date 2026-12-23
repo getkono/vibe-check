@@ -34,6 +34,10 @@ hooks {
                 check = "mise run format-check"
                 exclusive = true
             }
+            ["typos"] {
+                check = "mise run lint-typos"
+                depends = List("format")
+            }
             ["lint"] {
                 check = "mise run lint"
                 depends = List("format")

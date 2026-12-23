@@ -622,8 +622,15 @@ fn with_selected_env() -> Fixture {
 }
 
 #[test]
-fn the_repositorys_mise_env_reaches_every_command_mise_does_not_run() {
+fn the_mise_env_of_the_repository_reaches_every_command_mise_does_not_run() {
     let f = with_selected_env();
+    // `MISE_NO_HOOKS` is declared because a command inherits the caller's,
+    // which is `1` when vibe-check itself runs this test. The declared value
+    // replaces an inherited one, and loses to one vibe-check sets.
+    f.declare_env(
+        r#"{"PKG_CONFIG_PATH": "/opt/ffmpeg/lib/pkgconfig", "RUSTDOCFLAGS": "-A warnings",
+            "MISE_NO_HOOKS": "declared"}"#,
+    );
     let report = f.run();
     for result in &report.results {
         assert_eq!(result.outcome, Outcome::Pass, "{}: {report:#?}", result.id);
@@ -644,7 +651,7 @@ fn the_repositorys_mise_env_reaches_every_command_mise_does_not_run() {
     }
     // mise's isolation stays on mise's own call.
     assert!(
-        seen.contains(&"gate [/opt/ffmpeg/lib/pkgconfig] []".to_owned()),
+        seen.contains(&"gate [/opt/ffmpeg/lib/pkgconfig] [declared]".to_owned()),
         "{seen:#?}"
     );
     // What a check itself sets wins over the repository's configuration.
@@ -772,7 +779,7 @@ fn a_passed_variable_reaches_mise_env_and_loses_to_what_it_declares() {
 }
 
 #[test]
-fn a_repositorys_command_that_is_mise_itself_is_left_to_apply_its_own_env() {
+fn a_repository_command_that_is_mise_itself_is_left_to_apply_its_own_env() {
     let mut f = with_selected_env();
     f.repo.write(
         "vibe-check.toml",

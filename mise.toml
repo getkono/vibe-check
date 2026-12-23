@@ -10,6 +10,9 @@ actionlint                      = "1.7.12"
 # files only, and the action's logic lives in shell so that it is lintable at
 # all.
 shellcheck = "0.12.0"
+# The version vibe-check pins for `repo.typos`
+# (crates/vibe-check-runner/src/tools.toml), so both accept the same words.
+typos = "1.53.0"
 
 [tasks.format]
 description = "Format Rust sources"
@@ -18,6 +21,13 @@ run         = "cargo fmt --all"
 [tasks.format-check]
 description = "Check Rust formatting"
 run         = "cargo fmt --all --check"
+
+[tasks.lint-typos]
+description = "Check spelling"
+# The same command CI's `repo.typos` check runs (catalogue.rs), so a misspelling
+# fails here rather than first in CI. It reads files only, so it is on the hk
+# pre-push hook too.
+run = "typos --format brief"
 
 [tasks.lint]
 description = "Lint all Rust targets"
@@ -36,10 +46,10 @@ description = "Assert the cargo-deny bans list against the resolved dependency g
 # outright.
 #
 # That cost lands in CI only, and deliberately. `hk.pkl` never calls `check`;
-# the pre-push hook calls the leaf tasks — format-check, lint, test, commits —
-# and this task is not among them. So wiring `lint-deny` into `check` leaves
-# pre-push hermetic and offline-capable, and AGENTS.md's hermetic-test rule
-# is intact. Adding this task to the pre-push hook is what would break it.
+# the pre-push hook calls the leaf tasks — format-check, lint-typos, lint, test,
+# commits — and this task is not among them. So wiring `lint-deny` into `check`
+# leaves pre-push hermetic and offline-capable, and AGENTS.md's hermetic-test
+# rule is intact. Adding this task to the pre-push hook is what would break it.
 #
 # Never call bare `cargo deny check` or add `check advisories` here: advisories
 # fetches the RustSec database over the network on every run, turning a
@@ -61,7 +71,7 @@ description = "Build rustdoc with warnings denied"
 # The same command CI's `rust.docs` check runs (catalogue.rs), so a broken or
 # private intra-doc link fails here rather than first in CI. Not on the hk
 # pre-push hook: it is a second full compile of the workspace, and pre-push
-# stays at format, lint and test.
+# stays at format, spelling, lint and test.
 env = { RUSTDOCFLAGS = "-D warnings" }
 run = "cargo doc --workspace --no-deps --all-features"
 
@@ -122,6 +132,7 @@ description = "Run all read-only quality checks"
 # the test binaries that would link it.
 run = [
   { task = "format-check" },
+  { task = "lint-typos" },
   { task = "lint" },
   { task = "lint-docs" },
   { task = "lint-actions" },
