@@ -71,7 +71,7 @@
 //! The result-cache key hashes only what is inherited, so none of this enters
 //! it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write as _;
 use std::process::Stdio;
@@ -276,6 +276,79 @@ fn make_writable(dir: &Utf8Path) {
             make_writable(&path);
         }
     }
+}
+
+/// Cargo's home directory as `env` names it: `CARGO_HOME`, or `.cargo` in the
+/// user's home.
+#[must_use]
+pub fn cargo_home(env: &[(String, String)]) -> Option<Utf8PathBuf> {
+    let named = |name: &str| {
+        let value = env.iter().find(|(k, v)| k == name && !v.is_empty());
+        value.map(|(_, v)| Utf8PathBuf::from(v))
+    };
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    named("CARGO_HOME").or_else(|| named(home).map(|home| home.join(".cargo")))
+}
+
+/// The cargo configuration file whose `[env]` forces one of [`TEMP_VARS`] on
+/// the programs cargo runs in `dir`, and which one: `force = true` replaces
+/// what cargo itself was given, and without it cargo keeps that. Read as
+/// cargo finds them: in `.cargo` of `dir` and of each directory above it,
+/// then in `cargo_home`, each with the files it `include`s.
+///
+/// # Errors
+/// Where one cannot be read or is not TOML.
+pub fn cargo_forced_temp(
+    dir: &Utf8Path,
+    cargo_home: Option<&Utf8Path>,
+) -> Result<Option<(Utf8PathBuf, &'static str)>, String> {
+    // The real path, whose parents are those cargo sees.
+    let real = dir
+        .canonicalize_utf8()
+        .map_err(|e| format!("cannot resolve {dir}: {e}"))?;
+    // The last first, as they are popped from the end; the order only decides
+    // which file is named.
+    let mut pending: Vec<Utf8PathBuf> = real
+        .ancestors()
+        .map(|at| at.join(".cargo"))
+        .chain(cargo_home.map(|home| real.join(home)))
+        .flat_map(|at| [at.join("config.toml"), at.join("config")])
+        .collect();
+    pending.reverse();
+    let mut seen = BTreeSet::new();
+    while let Some(file) = pending.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let failed = |why: &str| format!("cannot read cargo's configuration {file}: {why}");
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failed(&e.to_string())),
+        };
+        let table: toml::Table = text.parse().map_err(|_| failed("it is not TOML"))?;
+        let forced = table.get("env").and_then(toml::Value::as_table);
+        for (name, value) in forced.into_iter().flatten() {
+            let same =
+                |var: &&str| name == *var || (cfg!(windows) && name.eq_ignore_ascii_case(var));
+            if value.get("force").and_then(toml::Value::as_bool) == Some(true)
+                && let Some(var) = TEMP_VARS.into_iter().find(same)
+            {
+                return Ok(Some((file, var)));
+            }
+        }
+        let includes = match table.get("include") {
+            Some(toml::Value::Array(entries)) => entries.iter().collect(),
+            Some(entry) => vec![entry],
+            None => Vec::new(),
+        };
+        let beside = file.parent().unwrap_or(&real);
+        pending.extend(includes.into_iter().filter_map(|entry| {
+            let path = entry.as_str().or_else(|| entry.get("path")?.as_str())?;
+            Some(beside.join(path))
+        }));
+    }
+    Ok(None)
 }
 
 /// Git configuration that turns commit and tag signing off, ending the global
@@ -744,6 +817,70 @@ mod tests {
         std::fs::write(temp.path(), "").unwrap();
         assert!(temp.left().unwrap_err().contains("cannot be listed"));
         std::fs::remove_file(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn a_cargo_config_that_forces_the_temporary_directory_is_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let root = root.canonicalize_utf8().unwrap();
+        let (scope, home) = (root.join("repo/crates/a"), root.join("home"));
+        for dir in [&scope.join(".cargo"), &root.join("repo/.cargo"), &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let find = || cargo_forced_temp(&scope, Some(&home));
+        assert_eq!(find(), Ok(None));
+
+        let forced = "[env]\nTMP = { value = \"/x\", force = true }\n";
+        for at in [
+            "repo/crates/a/.cargo/config.toml",
+            "repo/.cargo/config.toml",
+            "repo/.cargo/config",
+            "home/config.toml",
+        ] {
+            let file = root.join(at);
+            std::fs::write(&file, forced).unwrap();
+            assert_eq!(find(), Ok(Some((file.clone(), "TMP"))));
+            // Cargo keeps what it was given over each of these.
+            for kept in [
+                "[env]\nTMP = \"/x\"\nTEMP = { value = \"/x\", force = false }\n",
+                "[env]\nOTHER = { value = \"/x\", force = true }\n",
+                "[build]\njobs = 1\n",
+            ] {
+                std::fs::write(&file, kept).unwrap();
+                assert_eq!(find(), Ok(None), "{kept}");
+            }
+            std::fs::write(&file, "[env").unwrap();
+            assert!(find().unwrap_err().contains(file.as_str()));
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        let config = root.join("repo/.cargo/config.toml");
+        let included = root.join("repo/.cargo/more.toml");
+        std::fs::write(&included, format!("include = \"config.toml\"\n{forced}")).unwrap();
+        for include in [
+            "\"more.toml\"",
+            "[\"gone.toml\", \"more.toml\"]",
+            "[{ path = \"more.toml\", optional = true }]",
+        ] {
+            std::fs::write(&config, format!("include = {include}\n")).unwrap();
+            assert_eq!(find(), Ok(Some((included.clone(), "TMP"))), "{include}");
+        }
+        // A cycle ends.
+        std::fs::write(&included, "include = \"config.toml\"\n").unwrap();
+        assert_eq!(find(), Ok(None));
+    }
+
+    #[test]
+    fn cargos_home_is_its_variable_or_in_the_users_home() {
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let user = (home.to_owned(), "/u".to_owned());
+        let set = |value: &str| ("CARGO_HOME".to_owned(), value.to_owned());
+        let of_user = Some(Utf8Path::new("/u").join(".cargo"));
+        assert_eq!(cargo_home(&[user.clone(), set("/c")]), Some("/c".into()));
+        assert_eq!(cargo_home(&[user.clone(), set("")]), of_user);
+        assert_eq!(cargo_home(&[user]), of_user);
+        assert_eq!(cargo_home(&[]), None);
     }
 
     #[test]

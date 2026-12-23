@@ -195,7 +195,8 @@ what a test forgets to delete does not pile up on the machine.
   test build started, keeps pointing at the removed directory. Start it before
   vibe-check.
 - If mise's `[env]` sets `TMPDIR`, `TMP` or `TEMP`, the checks use what it sets
-  and get no directory of their own.
+  and get no directory of their own. Tests also miss the directory where mise's
+  `[env]` unsets the variable, or cargo's forces it.
 
 `rust.test-leaks` makes a leftover a failure:
 
@@ -215,10 +216,11 @@ machine cannot fail it.
 - The patterns apply to `rust.test` with either runner and to `rust.coverage`,
   in every scope, and are part of their result-cache key.
 - Tests that failed are reported as they are, without looking for leftovers.
-- Setting `TMPDIR`, `TMP` or `TEMP` in mise's `[env]` beside the key is an
-  error, since the leftovers would go elsewhere. Do not unset them there either
-  (`TMPDIR = false`): mise does not report that, and the leftovers would be
-  missed.
+- Beside the key, it is an error to set or unset (`TMPDIR = false`) `TMPDIR`,
+  `TMP` or `TEMP` in mise's `[env]`, or to set one with `force = true` in the
+  `[env]` of a cargo configuration file that applies, your own
+  `~/.cargo/config.toml` included: the leftovers would go elsewhere. What a
+  test, or a nextest setup script, puts anywhere else itself is not seen.
 
 Removing a pattern relative to the merge base, or replacing it with one that
 matches fewer names, is reported as [weakening](#rules).

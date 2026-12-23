@@ -69,8 +69,9 @@
 //!    error. A repository whose mise `[env]` names the temporary directory
 //!    chose one itself, and the check uses that. Under `rust.test-leaks`,
 //!    a suite that passed fails when it left a matching entry there, and a
-//!    directory that cannot be listed is an error; so is one the mise
-//!    `[env]` names, where a leftover could not be told from another's.
+//!    directory that cannot be listed is an error; so is a mise `[env]` that
+//!    sets or unsets the variables naming it, or a cargo `[env]` that forces
+//!    them, since the leftovers would then be elsewhere.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -179,7 +180,8 @@ use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint
 use crate::cargo_workspace;
 use crate::clock::Stopwatch;
 use crate::exec::{
-    Exec, ExecError, PrivateTemp, ProcessOutput, ProcessPlan, TEMP_VARS, keyed_env, passed_env,
+    Exec, ExecError, PrivateTemp, ProcessOutput, ProcessPlan, TEMP_VARS, cargo_forced_temp,
+    cargo_home, keyed_env, passed_env,
 };
 use crate::git;
 use crate::guard::caught;
@@ -679,34 +681,80 @@ impl MiseEnvs {
                 .or_default(),
         );
         cell.get_or_init(|| async {
-            let failed = |why: &str| {
-                format!("the environment of the repository's mise configuration is unknown: {why}")
-            };
-            let Some(mut plan) = provisioner
-                .mise_env_plan(tree, dir, tree != root)
-                .map_err(|e| failed(&e))?
-            else {
-                return Ok(BTreeMap::new());
-            };
-            for (name, value) in &self.passed {
-                plan.env
-                    .entry(name.clone())
-                    .or_insert_with(|| value.clone());
-            }
-            plan.timeout = Duration::from_secs(600);
-            match exec.run(&plan).await {
-                Ok(out) if out.succeeded() => parse_mise_env(&out.stdout).map_err(|e| failed(&e)),
-                // Its stderr alone: stdout holds the values.
-                Ok(out) => Err(failed(&format!(
-                    "`{}` failed: {}",
-                    plan.display(),
-                    error_excerpt(&String::from_utf8_lossy(&out.stderr))
-                ))),
-                Err(e) => Err(failed(&e.to_string())),
+            match self
+                .print((provisioner, exec), (root, tree, dir), None)
+                .await?
+            {
+                Some(stdout) => parse_mise_env(&stdout).map_err(|e| unknown_mise_env(&e)),
+                None => Ok(BTreeMap::new()),
             }
         })
         .await
         .clone()
+    }
+
+    /// Which of `names` the environment unsets (`NAME = false`) for commands
+    /// run in `dir` of `tree`. `mise env --json` leaves those out; the script
+    /// it prints for a shell has an `unset NAME` line for each. A value that
+    /// spans lines and holds such a line counts too: a needless error rather
+    /// than a missed one.
+    ///
+    /// # Errors
+    /// As [`Self::get`].
+    async fn unset<'n>(
+        &self,
+        run: (&Provisioner, &dyn Exec),
+        at: (&Utf8Path, &Utf8Path, &Utf8Path),
+        names: &[&'n str],
+    ) -> Result<Option<&'n str>, String> {
+        let Some(script) = self.print(run, at, Some("bash")).await? else {
+            return Ok(None);
+        };
+        let script = String::from_utf8_lossy(&script);
+        Ok(names.iter().copied().find(|name| {
+            script
+                .lines()
+                .any(|line| line.trim_end().strip_prefix("unset ") == Some(*name))
+        }))
+    }
+
+    /// What `mise env` prints for `dir` of `tree`: JSON, or the script for
+    /// `shell`; `None` where no configuration declares an environment.
+    async fn print(
+        &self,
+        (provisioner, exec): (&Provisioner, &dyn Exec),
+        (root, tree, dir): (&Utf8Path, &Utf8Path, &Utf8Path),
+        shell: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(mut plan) = provisioner
+            .mise_env_plan(tree, dir, tree != root)
+            .map_err(|e| unknown_mise_env(&e))?
+        else {
+            return Ok(None);
+        };
+        if let Some(shell) = shell {
+            plan.args = ["env", "--shell", shell].map(str::to_owned).to_vec();
+        }
+        for (name, value) in &self.passed {
+            plan.env
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+        plan.timeout = Duration::from_secs(600);
+        match exec.run(&plan).await {
+            Ok(out) if out.succeeded() && !out.truncated => Ok(Some(out.stdout)),
+            Ok(out) if out.succeeded() => Err(unknown_mise_env(&format!(
+                "the output of `{}` was cut off",
+                plan.display()
+            ))),
+            // Its stderr alone: stdout holds the values.
+            Ok(out) => Err(unknown_mise_env(&format!(
+                "`{}` failed: {}",
+                plan.display(),
+                error_excerpt(&String::from_utf8_lossy(&out.stderr))
+            ))),
+            Err(e) => Err(unknown_mise_env(&e.to_string())),
+        }
     }
 
     /// Set the environment on `plan`, a command run in `dir` of `tree`,
@@ -753,6 +801,8 @@ struct Engine {
     /// plan: read once with [`Self::key_env`], so a check sees the values it
     /// is keyed on.
     passed: BTreeMap<String, String>,
+    /// Cargo's home directory in the inherited environment, where known.
+    cargo_home: Option<Utf8PathBuf>,
     /// The environment of the repository's mise configuration.
     mise_envs: MiseEnvs,
     /// Results to store in the cache once the run is over, each under its
@@ -761,6 +811,11 @@ struct Engine {
     /// Whether a check that rewrites tracked files left the tree changed, or
     /// may have: from then on no pass is stored (module docs).
     tree_left_changed: AtomicBool,
+}
+
+/// An error saying `why` the repository's mise environment is not known.
+fn unknown_mise_env(why: &str) -> String {
+    format!("the environment of the repository's mise configuration is unknown: {why}")
 }
 
 /// Whether `value`, split at `separator` as cargo splits it, holds the same
@@ -1263,6 +1318,43 @@ impl Engine {
         Ok(())
     }
 
+    /// That tests run in `scope` of `tree`, where mise declares `declared`,
+    /// see the check's own temporary directory, so that what they leave is
+    /// found there. The mise `[env]` can set or unset the variables that name
+    /// it, and cargo's can set them for the programs it runs.
+    ///
+    /// # Errors
+    /// Where one of those does, or cannot be read.
+    async fn keeps_temp(
+        &self,
+        tree: &Utf8Path,
+        scope: &Utf8Path,
+        declared: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let refused = |what: &str| {
+            Err(format!(
+                "{what}, so `rust.test-leaks` cannot tell what the tests left: remove one"
+            ))
+        };
+        let mise = "the `[env]` of the repository's mise configuration";
+        if let Some(name) = TEMP_VARS.iter().find(|name| declared.contains_key(**name)) {
+            return refused(&format!("{mise} sets `{name}`"));
+        }
+        let run = (&self.provisioner, self.exec.as_ref());
+        let at = (self.prepared.root.as_path(), tree, scope);
+        if let Some(name) = self.mise_envs.unset(run, at, &TEMP_VARS).await? {
+            return refused(&format!("{mise} unsets `{name}`"));
+        }
+        let home = declared
+            .get("CARGO_HOME")
+            .map(Utf8PathBuf::from)
+            .or_else(|| self.cargo_home.clone());
+        if let Some((file, name)) = cargo_forced_temp(&tree.join(scope), home.as_deref())? {
+            return refused(&format!("the `[env]` of {file} forces `{name}`"));
+        }
+        Ok(())
+    }
+
     /// What the environment of the repository's mise configuration adds to
     /// the cache key of a check scoped at `scope`: each variable with a hash
     /// of its value, which may be a secret. A value can come from outside
@@ -1471,21 +1563,17 @@ impl Engine {
             .get(run, &self.prepared.root, tree, &def.scope)
             .await;
         let declared = match declared {
-            Ok(env) => TEMP_VARS.into_iter().find(|name| env.contains_key(*name)),
+            Ok(env) => env,
             Err(e) => return StepsOutcome::error(e, String::new()),
         };
+        if !def.test_leaks.is_empty()
+            && let Err(e) = self.keeps_temp(tree, &def.scope, &declared).await
+        {
+            return StepsOutcome::error(e, String::new());
+        }
         // `mise exec` would set the repository's own over ours, and a command
         // run directly would keep ours: with none of ours, both use it.
-        if let Some(name) = declared {
-            if !def.test_leaks.is_empty() {
-                return StepsOutcome::error(
-                    format!(
-                        "the `[env]` of the repository's mise configuration sets `{name}`, so \
-                         `rust.test-leaks` cannot tell what the tests left: remove one"
-                    ),
-                    String::new(),
-                );
-            }
+        if TEMP_VARS.iter().any(|name| declared.contains_key(*name)) {
             return self.run_steps_with(def, fix, tree, files, None).await;
         }
         let temp = match PrivateTemp::create() {
@@ -2459,6 +2547,7 @@ pub async fn run(
         guard.observe("provisioning the Rust toolchains", "").await;
     }
     let engine = Arc::new(Engine {
+        cargo_home: cargo_home(&host),
         key_env: keyed_env(host, &pass),
         passed,
         mise_envs,
