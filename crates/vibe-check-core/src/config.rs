@@ -823,17 +823,32 @@ pub enum CommandGroup {
     Cargo,
 }
 
+/// When a repository command starts among the checks it could run beside.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandOrder {
+    /// Before every check of its group that is not marked first.
+    First,
+}
+
 /// A repository's own read-only gate: run `command`, pass on exit 0.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RepoCommand {
     /// Short name; the check id is `repo.command.<name>`.
     pub name: String,
+    /// One line for the reader of the report, shown beside the outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Program and arguments, already split. Never run through a shell.
     pub command: Vec<String>,
     /// The exclusive group it joins.
     #[serde(default)]
     pub group: CommandGroup,
+    /// When it starts; without it, in no promised order. Commands marked
+    /// first keep the order they are listed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<CommandOrder>,
 }
 
 /// `[repo]`.
@@ -1048,6 +1063,17 @@ impl Config {
                 .map(|c| (c.name.as_str(), c.command.as_slice()));
             validate_named_commands("repo.freshness", freshness)?;
             validate_named_commands("repo.command", commands)?;
+            for command in &repo.command {
+                // The report gives each check one line.
+                if let Some(description) = &command.description
+                    && (description.trim().is_empty() || description.contains(char::is_control))
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "the `description` of repo.command `{}` must be one line of text",
+                        command.name
+                    )));
+                }
+            }
         }
         for ecosystem in Ecosystem::LANGUAGES {
             for path in self.scope_paths(ecosystem).unwrap_or_default() {
@@ -1430,14 +1456,21 @@ until = 2027-01-15
     fn repo_commands_are_validated() {
         let parse = |body: &str| Config::parse(&format!("version = 1\n[repo]\n{body}"));
         let config = parse(
-            "[[repo.command]]\nname = \"lines\"\ncommand = [\"x\"]\n\
-             [[repo.command]]\nname = \"build-lean\"\ncommand = [\"cargo\", \"build\"]\ngroup = \"cargo\"\n\
+            "[[repo.command]]\nname = \"lines\"\ncommand = [\"x\"]\ndescription = \"D-59 — one-way edges\"\n\
+             [[repo.command]]\nname = \"build-lean\"\ncommand = [\"cargo\", \"build\"]\ngroup = \"cargo\"\norder = \"first\"\n\
              [[repo.freshness]]\nname = \"lines\"\ncommand = [\"x\"]\n",
         )
         .unwrap();
         let commands = config.repo.unwrap().command;
         assert_eq!(commands[0].group, CommandGroup::None);
         assert_eq!(commands[1].group, CommandGroup::Cargo);
+        assert_eq!(
+            commands[0].description.as_deref(),
+            Some("D-59 — one-way edges")
+        );
+        assert_eq!(commands[1].description, None);
+        assert_eq!(commands[0].order, None);
+        assert_eq!(commands[1].order, Some(CommandOrder::First));
         for bad in [
             "[[repo.command]]\nname = \"a b\"\ncommand = [\"x\"]\n",
             "[[repo.command]]\nname = \"\"\ncommand = [\"x\"]\n",
@@ -1446,6 +1479,10 @@ until = 2027-01-15
              [[repo.command]]\nname = \"a\"\ncommand = [\"y\"]\n",
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\ngroup = \"js\"\n",
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\nshell = true\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\norder = \"last\"\n",
+            "[[repo.freshness]]\nname = \"a\"\ncommand = [\"x\"]\norder = \"first\"\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\ndescription = \" \"\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\ndescription = \"a\\nb\"\n",
         ] {
             assert!(parse(bad).is_err(), "{bad:?} parsed");
         }

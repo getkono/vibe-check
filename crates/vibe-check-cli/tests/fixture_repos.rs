@@ -1138,6 +1138,69 @@ fn a_repo_command_that_exits_non_zero_blocks() {
 }
 
 #[test]
+fn a_repo_command_description_reaches_every_format_and_a_cached_pass() {
+    let config = format!(
+        "{TYPOS_ONLY}[[repo.command]]\nname = \"lines\"\ncommand = [\"lines\"]\n\
+         description = \"NFR-24 — no long files\"\n"
+    );
+    let f = Fixture::new(&config);
+    f.stubs.add("lines", "exit 0");
+    for outcome in ["pass", "cached"] {
+        let result = result_of(&f.run(&["--format", "json"]), "repo.command.lines");
+        assert_eq!(result["outcome"], outcome, "{result}");
+        assert_eq!(result["description"], "NFR-24 — no long files", "{result}");
+    }
+    for format in ["human", "github"] {
+        let text = stdout(&f.run(&["--no-cache", "--format", format]));
+        assert!(text.contains("NFR-24 — no long files: "), "{text}");
+    }
+}
+
+/// A gate the repository carries itself: a script, run without cargo, that
+/// fails when a tracked `*.rs` file is over the line limit.
+#[test]
+fn a_line_count_script_gates_the_tracked_rust_files() {
+    let config = format!(
+        "{TYPOS_ONLY}[[repo.command]]\nname = \"line-limit\"\n\
+         command = [\"sh\", \"scripts/line-limit.sh\", \"3\"]\n\
+         group = \"none\"\norder = \"first\"\n"
+    );
+    let mut f = Fixture::new(&config);
+    f.repo.write(
+        "scripts/line-limit.sh",
+        "status=0\n\
+         for file in $(git ls-files '*.rs'); do\n\
+           lines=$(wc -l < \"$file\")\n\
+           [ \"$lines\" -le \"$1\" ] && continue\n\
+           echo \"$file is over the limit of $1 lines\"\n\
+           status=1\n\
+         done\n\
+         exit $status\n",
+    );
+    f.repo.write("lib/ok.rs", "// 1\n// 2\n// 3\n");
+    f.repo.commit("feat: at the limit");
+    // Over the limit, but not tracked.
+    f.repo.write("scratch.rs", "// 1\n// 2\n// 3\n// 4\n");
+    let args = ["--no-cache", "--format", "json", "--check"];
+    let args = [args.as_slice(), &["repo.command.line-limit"]].concat();
+    let out = f.run(&args);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.command.line-limit"), "pass");
+
+    f.repo.remove("scratch.rs");
+    f.repo.write("lib/big.rs", "// 1\n// 2\n// 3\n// 4\n");
+    f.repo.commit("feat: over the limit");
+    let out = f.run(&args);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.command.line-limit");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    assert_eq!(
+        result["log"], "lib/big.rs is over the limit of 3 lines",
+        "{result}"
+    );
+}
+
+#[test]
 fn a_repo_command_that_rewrites_a_tracked_file_is_an_error() {
     let f = repo_command_fixture("echo rewritten > vibe-check.toml");
     let out = f.run(&["--no-cache", "--format", "json"]);

@@ -125,6 +125,7 @@ fn the_walk_sees_nested_keys_and_options() {
     assert_eq!(get("js.scope.test").1, ["script", "none"]);
     get("repo.freshness.command");
     assert_eq!(get("repo.command.group").1, ["none", "cargo"]);
+    assert_eq!(get("repo.command.order").1, ["first"]);
 }
 
 #[test]

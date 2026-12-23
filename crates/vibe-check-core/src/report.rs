@@ -4,6 +4,7 @@
 //! Every waiver, skip and weakening is printed in every format. A bail-out
 //! that is only visible in one output is a bail-out someone will miss.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::plan::PlannedCheck;
@@ -46,6 +47,15 @@ fn label(outcome: Outcome) -> &'static str {
         Outcome::Waived => "WAIVED",
         Outcome::Cached => "CACHED",
         Outcome::PreExisting => "PRE-EXISTING",
+    }
+}
+
+/// What a result's line says: its outcome's explanation, after the
+/// repository's own description of the check where there is one.
+fn headline(result: &CheckResult) -> Cow<'_, str> {
+    match &result.description {
+        Some(description) => Cow::Owned(format!("{description}: {}", result.summary)),
+        None => Cow::Borrowed(&result.summary),
     }
 }
 
@@ -97,7 +107,7 @@ pub fn human(report: &Report) -> String {
             "{:<12} {:<width$}  {}",
             label(result.outcome),
             result.id,
-            result.summary
+            headline(result)
         );
     }
     for result in report
@@ -203,7 +213,7 @@ pub fn github(report: &Report, stop_token: &str) -> String {
             let _ = writeln!(
                 out,
                 "::{level} title={title}::{}",
-                escape_data(&result.summary)
+                escape_data(&headline(result))
             );
         }
         for finding in new.iter().take(FINDINGS_SHOWN * 5) {
@@ -253,7 +263,7 @@ pub fn markdown(report: &Report) -> String {
             "| {} | `{}` | {} |",
             label(result.outcome),
             result.id,
-            result.summary.replace('|', "\\|")
+            headline(result).replace('|', "\\|")
         );
     }
     let waivers: Vec<String> = report.results.iter().filter_map(waiver_line).collect();
@@ -292,7 +302,7 @@ pub fn plan_human(planned: &[PlannedCheck]) -> String {
             out,
             "{}  ({}; {}{})",
             p.def.instance_id(),
-            p.def.summary,
+            p.def.description.as_ref().unwrap_or(&p.def.summary),
             touched,
             if p.baseline { "; baseline" } else { "" }
         );
@@ -470,6 +480,79 @@ mod tests {
                     .ends_with("::`t` failed%0A::warning file=src/x.rs::detail spoof%0A::guess::")),
             "the detail rides in its finding's annotation as escaped data: {run:?}"
         );
+    }
+
+    #[test]
+    fn a_description_is_shown_beside_the_outcome_in_every_format() {
+        let id = "repo.command.arch";
+        let mut report = sample();
+        report.results = vec![CheckResult::new(id, id, Outcome::Fail, "`arch` exit 1")];
+        let without = [
+            human(&report),
+            github(&report, "token"),
+            markdown(&report),
+            json(&report),
+        ];
+        // Absent, every line is what it was before descriptions existed.
+        assert!(without[0].contains("FAIL         repo.command.arch  `arch` exit 1\n"));
+        assert!(
+            without[1].starts_with("::error title=repo.command.arch (fail)::`arch` exit 1\n"),
+            "{}",
+            without[1]
+        );
+        assert!(without[2].contains("| FAIL | `repo.command.arch` | `arch` exit 1 |\n"));
+        assert!(!without[3].contains("description"));
+
+        report.results[0].description = Some("D-59 — 100% one-way | edges".into());
+        let human = human(&report);
+        let line = "repo.command.arch  D-59 — 100% one-way | edges: `arch` exit 1\n";
+        assert!(human.contains(line), "{human}");
+        let github = github(&report, "token");
+        assert!(
+            github.starts_with(
+                "::error title=repo.command.arch (fail)::D-59 — 100%25 one-way | edges: \
+                 `arch` exit 1\n"
+            ),
+            "{github}"
+        );
+        assert!(github.contains(line), "{github}");
+        let markdown = markdown(&report);
+        assert!(
+            markdown.contains("| D-59 — 100% one-way \\| edges: `arch` exit 1 |\n"),
+            "{markdown}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&json(&report)).unwrap();
+        assert_eq!(
+            json["results"][0]["description"],
+            "D-59 — 100% one-way | edges"
+        );
+        assert_eq!(json["results"][0]["summary"], "`arch` exit 1");
+    }
+
+    #[test]
+    fn a_plan_names_a_command_by_its_description_when_it_has_one() {
+        let plan = |extra: &str| {
+            let config = crate::config::Config::parse(&format!(
+                "version = 1\n[repo]\n[[repo.command]]\nname = \"arch\"\n\
+                 command = [\"arch\"]\n{extra}"
+            ))
+            .unwrap();
+            let planned: Vec<PlannedCheck> = crate::catalogue::build(&config)
+                .into_iter()
+                .map(|def| PlannedCheck {
+                    def,
+                    baseline: false,
+                    touched: None,
+                })
+                .collect();
+            plan_human(&planned)
+        };
+        let (without, with) = (plan(""), plan("description = \"D-59\"\n"));
+        assert!(
+            without.contains("repo.command.arch  (repository command `arch`; "),
+            "{without}"
+        );
+        assert!(with.contains("repo.command.arch  (D-59; "), "{with}");
     }
 
     #[test]

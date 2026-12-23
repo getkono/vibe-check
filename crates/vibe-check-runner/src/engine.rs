@@ -79,8 +79,11 @@
 //! exclusive resource (cargo's `target/`, the `node_modules` of a JS
 //! workspace) run one at a time, a check that
 //! rewrites tracked files (a freshness command) runs alone after all the
-//! others, and a check waits for its prerequisites. Results are sorted by id, so completion order
-//! never reaches the report.
+//! others, and a check waits for its prerequisites. Within a wave, whenever a
+//! job is free it goes to the first waiting check whose resource is free, the
+//! repository's commands marked `order = "first"` ahead of the rest
+//! (`queue`), so a cheap gate is never behind a long `cargo test`. Results
+//! are sorted by id, so completion order never reaches the report.
 //!
 //! A check runner must leave the tree it checks as it found it: a file a
 //! check rewrote (a `mise.lock` provisioning extended, say) is no longer
@@ -153,7 +156,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::OnceCell;
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
     Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, Step, WORKTREE_WRITER, instance_id,
@@ -2057,6 +2060,27 @@ fn reader_waves(planned: &[PlannedCheck], indices: &[usize]) -> Vec<Vec<usize>> 
     out
 }
 
+/// The order in which the checks of `wave` are offered a job: those marked
+/// first, as the configuration lists them, then the rest as planned.
+fn queue(planned: &[PlannedCheck], mut wave: Vec<usize>) -> Vec<usize> {
+    wave.sort_by_key(|&i| planned[i].def.start_first.unwrap_or(usize::MAX));
+    wave
+}
+
+/// Take from `waiting` ([`queue`]) the next check to start: the first whose
+/// exclusive group is not in `busy`, the groups of the checks now running.
+fn next_check(
+    planned: &[PlannedCheck],
+    waiting: &mut Vec<usize>,
+    busy: &[Option<&str>],
+) -> Option<usize> {
+    let at = waiting.iter().position(|&i| {
+        let group = planned[i].def.exclusive.as_deref();
+        group.is_none() || !busy.contains(&group)
+    })?;
+    Some(waiting.remove(at))
+}
+
 /// A Rust toolchain a check needs installed before it starts.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum RustToolchain {
@@ -2257,13 +2281,6 @@ pub async fn run(
         tree_left_changed: AtomicBool::new(false),
     });
 
-    let semaphore = Arc::new(Semaphore::new(jobs));
-    let mut locks: BTreeMap<String, Arc<tokio::sync::Mutex<()>>> = BTreeMap::new();
-    for p in &engine.prepared.planned {
-        if let Some(group) = &p.def.exclusive {
-            locks.entry(group.clone()).or_default();
-        }
-    }
     let mut outcomes: BTreeMap<String, Outcome> = BTreeMap::new();
     let mut results: Vec<CheckResult> = Vec::new();
 
@@ -2304,31 +2321,50 @@ pub async fn run(
         if let (Some(guard), Some((_, _, true))) = (&mut guard, &watched) {
             guard.watch_untracked().await;
         }
-        let mut set = tokio::task::JoinSet::new();
+        let mut set = tokio::task::JoinSet::<CheckResult>::new();
         let prior = Arc::new(outcomes.clone());
         let reruns = engine.reruns(&wave).await;
-        for index in wave {
+        let planned = &engine.prepared.planned;
+        let mut waiting = queue(planned, wave);
+        // Each running check's task, with its exclusive group.
+        let mut running: Vec<(tokio::task::Id, Option<&str>)> = Vec::new();
+        loop {
+            let busy: Vec<Option<&str>> = running.iter().map(|(_, group)| *group).collect();
+            let next = if running.len() < jobs {
+                next_check(planned, &mut waiting, &busy)
+            } else {
+                None
+            };
+            let Some(index) = next else {
+                // Every job is taken, or every waiting check's group is.
+                let Some(joined) = set.join_next_with_id().await else {
+                    break;
+                };
+                let finished = match &joined {
+                    Ok((task, _)) => *task,
+                    Err(e) => e.id(),
+                };
+                running.retain(|(task, _)| *task != finished);
+                match joined {
+                    Ok((_, result)) => {
+                        outcomes.insert(result.id.clone(), result.outcome);
+                        results.push(result);
+                    }
+                    Err(e) => notices.push(format!("a check task failed to complete: {e}")),
+                }
+                continue;
+            };
+            let group = planned[index].def.exclusive.as_deref();
             let pass = if reruns.contains(&index) {
                 Pass::Rerun
             } else {
                 Pass::Run
             };
             let engine = Arc::clone(&engine);
-            let semaphore = Arc::clone(&semaphore);
             let prior = Arc::clone(&prior);
-            let lock = engine.prepared.planned[index]
-                .def
-                .exclusive
-                .as_ref()
-                .and_then(|g| locks.get(g).cloned());
-            set.spawn(async move {
+            let task = set.spawn(async move {
                 let planned = &engine.prepared.planned[index];
                 let id = planned.def.instance_id();
-                let _exclusive = match &lock {
-                    Some(lock) => Some(lock.lock().await),
-                    None => None,
-                };
-                let _permit = semaphore.acquire().await;
                 let started = Stopwatch::start();
                 let mut result = match caught(engine.run_check(planned, &prior, pass)).await {
                     Ok(Some(result)) => result,
@@ -2346,17 +2382,12 @@ pub async fn run(
                     ),
                 };
                 result.duration_ms = started.elapsed_ms();
+                // Set here so that no way a check can end leaves it out, a
+                // cached pass included.
+                result.description.clone_from(&planned.def.description);
                 result
             });
-        }
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(result) => {
-                    outcomes.insert(result.id.clone(), result.outcome);
-                    results.push(result);
-                }
-                Err(e) => notices.push(format!("a check task failed to complete: {e}")),
-            }
+            running.push((task.id(), group));
         }
         if let (Some(guard), Some((during, commands, _))) = (&mut guard, &watched) {
             guard.observe(during, commands).await;
@@ -2379,12 +2410,14 @@ pub async fn run(
     for p in &engine.prepared.planned {
         let id = p.def.instance_id();
         if !outcomes.contains_key(&id) {
-            results.push(CheckResult::new(
+            let mut lost = CheckResult::new(
                 &id,
                 &p.def.check,
                 Outcome::Error,
                 "the check did not report a result",
-            ));
+            );
+            lost.description.clone_from(&p.def.description);
+            results.push(lost);
         }
     }
     results.sort_by(|a, b| a.id.cmp(&b.id));
