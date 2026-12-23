@@ -94,7 +94,7 @@ pub enum LegError {
 /// # Errors
 ///
 /// [`LegError::Unknown`] for a name that is not there, and
-/// [`LegError::Unreadable`] where [`members`] cannot say.
+/// [`LegError::Unreadable`] where the workspace's members cannot be read.
 pub fn check_legs<'a>(
     root: &Utf8Path,
     legs: impl Iterator<Item = &'a RustLeg>,
