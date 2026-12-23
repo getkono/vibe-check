@@ -1531,7 +1531,10 @@ impl Engine {
                 Arg::Head => args.push(head.ok_or("no head commit")?.to_owned()),
                 Arg::Range => args.push(format!(
                     "{}..{}",
-                    base.ok_or("no merge base")?,
+                    self.prepared
+                        .commits_from
+                        .as_deref()
+                        .ok_or("no merge base")?,
                     head.ok_or("no head commit")?
                 )),
                 Arg::Files => args.extend(files.iter().map(|f| {
@@ -2115,7 +2118,7 @@ impl Engine {
             Inputs::CommitRange => (
                 Vec::new(),
                 self.prepared
-                    .merge_base
+                    .commits_from
                     .clone()
                     .zip(self.head_sha().map(str::to_owned)),
             ),

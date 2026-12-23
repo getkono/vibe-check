@@ -175,6 +175,7 @@ async fn run_checks(
         base: args.base.clone(),
         select: args.check.clone(),
         skip: args.skip.clone(),
+        range: args.range.clone(),
         changed: args.changed,
         env: env.clone(),
     };

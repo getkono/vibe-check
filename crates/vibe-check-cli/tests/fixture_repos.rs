@@ -1612,6 +1612,45 @@ fn the_commit_range_reaches_the_tool() {
 }
 
 #[test]
+fn a_range_checks_exactly_its_own_commits() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let mut f = Fixture::new(&config);
+    // Reads the range it is given, as convco does, and lists its commits.
+    f.stubs.add(
+        "convco",
+        "if [ \"$1\" = \"--version\" ]; then echo convco-stub; exit 0; fi\n\
+         for range; do :; done\n\
+         git log --format='FAIL  %h  bad  %s' \"$range\"; exit 1",
+    );
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "x\n");
+    let pushed = f.repo.commit("already pushed");
+    f.repo.write("c.txt", "y\n");
+    f.repo.commit("first new");
+    f.repo.write("c.txt", "z\n");
+    let head = f.repo.commit("second new");
+    let args = ["--no-cache", "--format", "json", "--check", "repo.commits"];
+    let messages = |more: &[&str]| -> Vec<String> {
+        let out = f.run(&[&args[..], more].concat());
+        assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+        let result = result_of(&out, "repo.commits");
+        let findings = result["findings"].as_array().unwrap();
+        let text = |f: &serde_json::Value| f["message"].as_str().unwrap().to_owned();
+        findings.iter().map(text).collect()
+    };
+    let range = format!("{pushed}..{head}");
+    let new = ["`second new`: bad", "`first new`: bad"];
+    assert_eq!(messages(&["--range", &range]), new);
+    assert_eq!(messages(&["--range", &range, "--changed"]), new);
+    assert_eq!(messages(&["--base", "master"]).len(), 3);
+
+    // The checks would run on `HEAD`, not on what the range ends at.
+    let out = f.run(&["--range", &format!("master..{pushed}")]);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("not `HEAD`"), "{}", stderr(&out));
+}
+
+#[test]
 fn each_revert_commit_exempt_from_conventional_commits_is_listed() {
     let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
     let mut f = Fixture::new(&config);
