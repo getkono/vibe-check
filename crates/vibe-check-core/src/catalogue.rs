@@ -17,8 +17,8 @@ use serde::Serialize;
 
 use crate::config::{
     ActionsTool, CommandGroup, CommandOrder, Commits, Config, DepsTool, Features, GoLint, JsCheck,
-    JsTest, JsTypecheck, PackageManager, PythonCheck, PythonTest, PythonTypecheck, RepoConfig,
-    RustFmt, RustTest, Scope, ShellTool, TomlTool,
+    JsTest, JsTypecheck, LegCheck, PackageManager, PythonCheck, PythonTest, PythonTypecheck,
+    RepoConfig, RustFmt, RustTest, Scope, ShellTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
 
@@ -411,8 +411,9 @@ const COVERAGE_LCOV: &str = "target/lcov.info";
 /// A fully described check, ready to run.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct CheckDef {
-    /// Catalogue id, such as `rust.clippy`. Waivers, `--check` and `--skip`
-    /// accept it, and then it covers every scope.
+    /// Catalogue id, such as `rust.clippy`, or `rust.clippy#NAME` for a
+    /// `[[rust.leg]]`. Waivers, `--check` and `--skip` accept it, and then it
+    /// covers every scope.
     pub check: String,
     /// Repository-relative directory the check runs in; `.` for the root.
     pub scope: Utf8PathBuf,
@@ -747,6 +748,74 @@ fn all_files() -> Inputs {
     Inputs::Repository
 }
 
+/// A check's id and summary, for the whole scope or for one `[[rust.leg]]`.
+/// The leg is part of the id, so a waiver, baseline or selector that names
+/// `rust.test` never covers `rust.test#NAME`.
+fn named_for_leg(check: &str, summary: &str, leg: Option<&str>) -> (String, String) {
+    match leg {
+        None => (check.to_owned(), summary.to_owned()),
+        Some(leg) => (
+            format!("{check}#{leg}"),
+            format!("{summary} (feature leg `{leg}`)"),
+        ),
+    }
+}
+
+/// `rust.clippy`, or a leg's, over `packages` with `features`: the arguments
+/// that select each.
+fn add_clippy(b: &mut Builder, leg: Option<&str>, packages: &[&str], features: &[&str]) {
+    let (id, summary) = named_for_leg("rust.clippy", "clippy with warnings denied", leg);
+    let check = [
+        &["clippy"],
+        packages,
+        &["--all-targets", "--message-format=json"],
+    ];
+    let fix = [
+        &["clippy", "--fix", "--allow-dirty", "--allow-staged"],
+        packages,
+        &["--all-targets"],
+    ];
+    let steps = vec![
+        Step::cargo("cargo", &check.concat())
+            .lits(features)
+            .lits(&["--", "-D", "warnings"]),
+    ];
+    let def = b.add(&id, &summary, steps, all_files());
+    def.output = OutputFormat::CargoJson;
+    def.fix = vec![Step::cargo("cargo", &fix.concat()).lits(features)];
+    def.exclusive = Some("cargo".to_owned());
+}
+
+/// `rust.test`, or a leg's, with `runner` over `packages` with `features`.
+fn add_tests(
+    b: &mut Builder,
+    runner: RustTest,
+    leg: Option<&str>,
+    packages: &[&str],
+    features: &[&str],
+) {
+    let cargo_test =
+        |rest: &[&str]| Step::cargo("cargo", &[&["test"], packages, rest].concat()).lits(features);
+    let (summary, steps) = match runner {
+        RustTest::Nextest => {
+            let run = [&["nextest", "run"], packages, &["--no-tests=pass"]];
+            (
+                "tests with cargo-nextest, then doctests",
+                vec![
+                    Step::cargo("cargo-nextest", &run.concat()).lits(features),
+                    cargo_test(&["--doc"]),
+                ],
+            )
+        }
+        RustTest::Cargo => ("tests with cargo test", vec![cargo_test(&[])]),
+        RustTest::None => return,
+    };
+    let (id, summary) = named_for_leg("rust.test", summary, leg);
+    let def = b.add(&id, &summary, steps, all_files());
+    def.output = OutputFormat::RustTests;
+    def.exclusive = Some("cargo".to_owned());
+}
+
 fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(rust) = &config.rust else { return };
     let features: &[&str] = match rust.features {
@@ -782,70 +851,25 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.fix = vec![Step::new(tool, "cargo", cargo)];
         }
         if rust.clippy {
-            let def = b.add(
-                "rust.clippy",
-                "clippy with warnings denied",
-                vec![
-                    Step::cargo(
-                        "cargo",
-                        &[
-                            "clippy",
-                            "--workspace",
-                            "--all-targets",
-                            "--message-format=json",
-                        ],
-                    )
-                    .lits(features)
-                    .lits(&["--", "-D", "warnings"]),
-                ],
-                all_files(),
-            );
-            def.output = OutputFormat::CargoJson;
-            def.fix = vec![
-                Step::cargo(
-                    "cargo",
-                    &[
-                        "clippy",
-                        "--fix",
-                        "--allow-dirty",
-                        "--allow-staged",
-                        "--workspace",
-                        "--all-targets",
-                    ],
-                )
-                .lits(features),
-            ];
-            def.exclusive = Some("cargo".to_owned());
+            add_clippy(&mut b, None, &["--workspace"], features);
         }
-        match rust.test {
-            RustTest::Nextest => {
-                let def = b.add(
-                    "rust.test",
-                    "tests with cargo-nextest, then doctests",
-                    vec![
-                        Step::cargo(
-                            "cargo-nextest",
-                            &["nextest", "run", "--workspace", "--no-tests=pass"],
-                        )
-                        .lits(features),
-                        Step::cargo("cargo", &["test", "--workspace", "--doc"]).lits(features),
-                    ],
-                    all_files(),
-                );
-                def.output = OutputFormat::RustTests;
-                def.exclusive = Some("cargo".to_owned());
+        add_tests(&mut b, rust.test, None, &["--workspace"], features);
+        let scope = b.scope.clone();
+        for leg in rust.legs_in(&scope) {
+            let packages: Vec<&str> = leg
+                .packages
+                .iter()
+                .flat_map(|p| ["-p", p.as_str()])
+                .collect();
+            let enabled = leg.features.join(",");
+            let features = ["--features", enabled.as_str()];
+            for check in &leg.checks {
+                let name = Some(leg.name.as_str());
+                match check {
+                    LegCheck::Test => add_tests(&mut b, rust.test, name, &packages, &features),
+                    LegCheck::Clippy => add_clippy(&mut b, name, &packages, &features),
+                }
             }
-            RustTest::Cargo => {
-                let def = b.add(
-                    "rust.test",
-                    "tests with cargo test",
-                    vec![Step::cargo("cargo", &["test", "--workspace"]).lits(features)],
-                    all_files(),
-                );
-                def.output = OutputFormat::RustTests;
-                def.exclusive = Some("cargo".to_owned());
-            }
-            RustTest::None => {}
         }
         if rust.docs {
             let def = b.add(
@@ -1085,7 +1109,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
         }
         for def in &mut b.defs {
             set_rustflags(config, def);
-            if matches!(def.check.as_str(), "rust.test" | "rust.coverage") {
+            if def.output == OutputFormat::RustTests || def.check == "rust.coverage" {
                 def.private_temp = true;
                 def.test_leaks.clone_from(&rust.test_leaks);
             }
@@ -1691,6 +1715,7 @@ pub fn every_variant() -> Vec<CheckDef> {
         unused_deps: true,
         rustflags: None,
         test_leaks: Vec::new(),
+        leg: Vec::new(),
         scope: Vec::new(),
     };
     let js = |package_manager| JsConfig {
@@ -2181,6 +2206,92 @@ group = "cargo"
                 assert_ne!(key, &one[index]);
                 assert_ne!(one[index], other[index]);
             }
+        }
+    }
+
+    /// A leg `fault` of both checks over two packages and two features.
+    const LEG: &str = "[[rust.leg]]\nname = \"fault\"\npackages = [\"store\", \"wal\"]\n\
+                       features = [\"a\", \"b\"]\nchecks = [\"test\", \"clippy\"]\n";
+
+    /// The checks of `[rust]` with `keys`, by instance id.
+    fn rust(keys: &str) -> BTreeMap<String, CheckDef> {
+        let text = format!("version = 1\n[rust]\nfeatures = \"default\"\n{keys}");
+        build(&Config::parse(&text).unwrap())
+            .into_iter()
+            .map(|d| (d.instance_id(), d))
+            .collect()
+    }
+
+    #[test]
+    fn a_leg_adds_each_check_it_lists_over_its_packages_and_features() {
+        let nextest = "cargo nextest run -p store -p wal --no-tests=pass --locked --features a,b \
+                       && cargo test -p store -p wal --doc --locked --features a,b";
+        let cargo = "cargo test -p store -p wal --locked --features a,b";
+        let clippy = "cargo clippy -p store -p wal --all-targets --message-format=json --locked \
+                      --features a,b -- -D warnings";
+        for (runner, tests) in [("nextest", nextest), ("cargo", cargo)] {
+            let runner = format!("test = \"{runner}\"\n");
+            let without = rust(&runner);
+            let mut with = rust(&format!("{runner}{LEG}"));
+            for (whole, id, expected) in [
+                ("rust.test", "rust.test#fault", tests),
+                ("rust.clippy", "rust.clippy#fault", clippy),
+            ] {
+                let leg = with.remove(id).unwrap();
+                let shown: Vec<String> = leg.steps.iter().map(Step::display).collect();
+                assert_eq!(shown.join(" && "), expected);
+                assert_eq!(leg.exclusive.as_deref(), Some("cargo"));
+                // The same check in every other respect.
+                let whole = &without[whole];
+                assert_eq!(leg.output, whole.output);
+                assert_eq!(leg.inputs, Inputs::Repository);
+                assert_eq!(leg.private_temp, whole.private_temp);
+                assert_eq!(leg.fix.len(), whole.fix.len());
+            }
+            assert_eq!(with, without, "a leg changes no other check");
+        }
+        // The listed checks alone, whether or not the scope-wide one runs.
+        let clippy_only = LEG.replace("\"test\", ", "");
+        let defs = rust(&format!("test = \"none\"\nclippy = false\n{clippy_only}"));
+        let ids: Vec<&String> = defs.keys().filter(|id| !id.starts_with("repo")).collect();
+        assert!(ids.contains(&&"rust.clippy#fault".to_owned()), "{ids:?}");
+        assert!(!ids.iter().any(|id| id.starts_with("rust.test")), "{ids:?}");
+    }
+
+    #[test]
+    fn a_leg_takes_the_sections_flags_and_leak_patterns() {
+        let defs = rust(&format!(
+            "rustflags = [\"-D\", \"warnings\"]\ntest-leaks = [\"a-*\"]\n{LEG}"
+        ));
+        assert_eq!(defs["rust.test#fault"].test_leaks, ["a-*"]);
+        for id in ["rust.test#fault", "rust.clippy#fault"] {
+            for step in defs[id].steps.iter().chain(&defs[id].fix) {
+                assert_eq!(step.env[RUSTFLAGS], "-D warnings", "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_leg_runs_in_its_own_scope_alone() {
+        let defs = rust(&format!(
+            "{LEG}scope = \"b\"\n[[rust.scope]]\npath = \"a\"\n[[rust.scope]]\npath = \"b\"\n"
+        ));
+        let legs: Vec<&String> = defs.keys().filter(|id| id.contains('#')).collect();
+        assert_eq!(legs, ["rust.clippy#fault@b", "rust.test#fault@b"]);
+    }
+
+    #[test]
+    fn a_legs_packages_and_features_key_its_results() {
+        let key = |leg: &str| {
+            let inputs = crate::cache::KeyInputs::default();
+            ["rust.test#fault", "rust.clippy#fault"]
+                .map(|id| crate::cache::key(&rust(leg)[id], &inputs).unwrap())
+        };
+        let base = key(LEG);
+        for other in [LEG.replace("wal", "log"), LEG.replace("\"b\"", "\"c\"")] {
+            let changed = key(&other);
+            assert_ne!(base[0], changed[0]);
+            assert_ne!(base[1], changed[1]);
         }
     }
 

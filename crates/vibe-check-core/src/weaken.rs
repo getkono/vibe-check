@@ -345,6 +345,30 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_leg_or_part_of_one_is_surfaced() {
+        let leg = "version = 1\n[rust]\n[[rust.leg]]\nname = \"fault\"\n\
+                   packages = [\"p\", \"q\"]\nfeatures = [\"f\", \"g\"]\n\
+                   checks = [\"test\", \"clippy\"]\n";
+        let none = "version = 1\n[rust]\n";
+        assert_eq!(kinds(leg, none), ["check-disabled", "check-disabled"]);
+        assert!(kinds(none, leg).is_empty(), "a new leg checks more");
+        assert_eq!(
+            details(leg, &leg.replace("\"test\", ", "")),
+            [(
+                "check-disabled".to_owned(),
+                "`rust.test#fault` runs on the merge base and not here".to_owned()
+            )]
+        );
+        for part in [", \"g\"", ", \"q\""] {
+            assert_eq!(
+                kinds(leg, &leg.replace(part, "")),
+                ["check-changed", "check-changed"],
+                "{part}"
+            );
+        }
+    }
+
+    #[test]
     fn passing_a_host_variable_is_surfaced_and_its_value_is_not() {
         let base = "version = 1\n[env]\npass = [\"FFMPEG_DIR\"]\n";
         let head = "version = 1\n[env]\npass = [\"FFMPEG_DIR\", \"PKG_CONFIG_PATH\"]\n\
