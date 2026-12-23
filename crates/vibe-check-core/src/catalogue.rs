@@ -374,8 +374,18 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// The exclusive group of checks that rewrite tracked files (a freshness
 /// command). Sharing a lock among themselves is not enough, since every other
 /// check reads those files: the engine runs each of them alone, after
-/// everything else has finished.
+/// everything else has finished, fails it when it changed a tracked file, and
+/// puts back the files it changed that had no uncommitted changes.
 pub const WORKTREE_WRITER: &str = "worktree";
+
+/// The exclusive group every `js.install` runs in, whatever its scope.
+///
+/// Scopes in one package-manager workspace (a root and its `workspaces`
+/// members) install into the same `node_modules`, and two installs there at
+/// once fail on each other's copies and links. Which scopes share a workspace
+/// is in files the catalogue does not read, and scopes that share none still
+/// share the package manager's global cache, so installs run one at a time.
+pub const JS_INSTALL: &str = "js-install";
 
 /// Where `rust.coverage` writes its lcov report, relative to the scope it
 /// runs in. dist/run.sh reads the same path for the action's output.
@@ -1064,7 +1074,7 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             // an install runs, reach outside the scope.
             all_files(),
         );
-        def.exclusive = Some(format!("js-install:{}", def.scope));
+        def.exclusive = Some(JS_INSTALL.to_owned());
         if settings.check == JsCheck::Biome {
             const CI: &[&str] = &["ci", "--reporter=github", "--colors=off", "."];
             const FIX: &[&str] = &["check", "--write", "."];
@@ -1545,18 +1555,18 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
         let def = b.add(
             &format!("repo.freshness.{}", fresh.name),
             "generated files are up to date",
-            vec![
-                Step {
-                    tool: None,
-                    program: program.clone(),
-                    args: command.map(|a| Arg::Lit(a.clone())).collect(),
-                    env: BTreeMap::new(),
-                    with: Vec::new(),
-                },
-                Step::new("git", "git", &["diff", "--exit-code", "--stat"]),
-            ],
+            vec![Step {
+                tool: None,
+                program: program.clone(),
+                args: command.map(|a| Arg::Lit(a.clone())).collect(),
+                env: BTreeMap::new(),
+                with: Vec::new(),
+            }],
             all_files(),
         );
+        // The engine compares the tree before and after a worktree writer: a
+        // `git diff` step here would also blame it for changes that were
+        // there before it ran.
         def.exclusive = Some(WORKTREE_WRITER.to_owned());
     }
     // A repository's own read-only gate. Unlike a freshness command it is not
@@ -1765,6 +1775,29 @@ group = "cargo"
         let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
         known.sort();
         assert_eq!(built, known);
+    }
+
+    #[test]
+    fn every_js_install_shares_one_exclusive_group() {
+        let defs = build(
+            &Config::parse(
+                "version = 1\n[js]\n[[js.scope]]\npath = \".\"\n\
+                 [[js.scope]]\npath = \"web\"\n",
+            )
+            .unwrap(),
+        );
+        let groups: Vec<(String, Option<&str>)> = defs
+            .iter()
+            .filter(|d| d.check == "js.install")
+            .map(|d| (d.instance_id(), d.exclusive.as_deref()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("js.install".to_owned(), Some(JS_INSTALL)),
+                ("js.install@web".to_owned(), Some(JS_INSTALL)),
+            ]
+        );
     }
 
     #[test]

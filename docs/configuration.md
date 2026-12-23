@@ -155,7 +155,7 @@ commit `Cargo.lock`, for a library too. The failing check's summary says so.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks. bun and pnpm run through mise at the version the repository pins for each scope, by the precedence in [Package manager versions](#package-manager-versions); npm comes with node, which the repository provides. |
+| `js.package-manager` | `"bun"`, `"pnpm"`, `"npm"` | `"bun"` | Package manager. `js.install` runs its frozen-lockfile install before the other checks, one scope at a time, since scopes in one workspace install into the same `node_modules`. bun and pnpm run through mise at the version the repository pins for each scope, by the precedence in [Package manager versions](#package-manager-versions); npm comes with node, which the repository provides. |
 | `js.check` | `"biome"`, `"none"` | `"biome"` | `js.biome`: format and lint with biome, after `js.install`. Where the package declares `@biomejs/biome`, its own install runs; see [Tools your package declares](#tools-your-package-declares). |
 | `js.typecheck` | `"tsc"`, `"none"` | `"tsc"` | `js.typecheck`: `tsc --noEmit`, run from the scope's installed `node_modules/.bin/tsc` ([tools your package declares](#tools-your-package-declares)); with none installed the check errors naming `js.install`. Needs a `tsconfig.json` in the scope or a directory above it in the repository; without one the check errors and tsc does not run. When that `tsconfig.json` is solution-style (`references`, with `"files": []` or `"include": []` and no other inputs), `tsc --noEmit` would check no file, so the check runs `tsc -b <tsconfig> --noEmit` instead, which checks every referenced project and needs TypeScript 5.6 or later (an older one fails with TS5094). A `tsconfig.json` that cannot be parsed is an error. Input lists inherited through `extends` count when the base is named by a relative path within the repository; a `tsconfig.json` with `references` whose inputs come from any other base (a package, a path outside the repository or in `node_modules`, an unreadable file, or a chain more than 16 bases deep or 64 `extends` entries in all) is an error, because whether tsc checks any file from it cannot be told. |
 | `js.test` | `"script"`, `"none"` | `"script"` | `js.test`: the package's `test` script. |
@@ -293,10 +293,29 @@ ruff. `python.typecheck` and `python.test` already run through `uv run`.
 
 ### `[[repo.freshness]]`
 
-Runs a command, then fails if `git diff --exit-code` shows a change. Use it for
+Runs a command, then fails if the command changed a tracked file. Use it for
 generated files that are committed. A command that exits non-zero also fails.
 A command whose program is not installed, or whose toolchain a mise shim could
 not start, is an error naming the cause, never a stale-file failure.
+
+Each command is judged by its own changes: `git status` is read before and after
+it, so an edit you had not committed is not blamed on it. Afterwards, whether it
+passed or failed, vibe-check puts back the files it changed:
+
+- A tracked file with no uncommitted changes is restored to `HEAD`, under
+  `--fix` too. To fix a stale file, run the command yourself and commit the
+  result.
+- The working tree is judged, not the commit. If a fix step regenerated a stale
+  file earlier in a `--fix` run, the check passes and the file is left for you
+  to commit.
+- A tracked file that already had uncommitted changes is never restored, because
+  nothing else holds a copy of them. What the command wrote stays, and the
+  check fails naming the file.
+- A file that cannot be restored without losing something (a submodule, a new
+  file the command staged, a file it replaced with a directory) is left as it
+  is, and the check errors naming it. It also errors if the command moved
+  `HEAD`.
+- Untracked files the command created or changed stay, and do not fail the check.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

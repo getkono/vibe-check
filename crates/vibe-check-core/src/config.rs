@@ -801,8 +801,8 @@ pub enum DepsTool {
     None,
 }
 
-/// A generated file that must be up to date: run `command`, then require a
-/// clean `git diff`.
+/// A generated file that must be up to date: run `command`, then require that
+/// it changed no tracked file.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Freshness {
