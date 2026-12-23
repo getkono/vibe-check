@@ -49,14 +49,19 @@
 //! repository. An explicit `git commit -S` or `git tag -s` still asks for the
 //! agent and still fails.
 //!
+//! A `GIT_CONFIG_GLOBAL` the plan already sets, as a repository's mise `[env]`
+//! can, is the global file git would have read, so it is the one included.
+//!
 //! The file is written only when it is needed, because `git config --global`
-//! names it too: a check's write there lands in the file and goes with it, and
-//! a read there does not follow its includes. A host that does not sign, as
-//! in CI, sees neither. A program that sets its own `GIT_CONFIG_GLOBAL`
-//! replaces the file for the git it spawns. The result-cache key hashes only
-//! what is inherited, so none of this enters it.
+//! names it too: a check's write there lands in the file and goes with it,
+//! even from a test that moved `HOME`, and a read there does not follow its
+//! includes. A host that does not sign, as in CI, sees neither. A program that
+//! sets its own `GIT_CONFIG_GLOBAL` replaces the file for the git it spawns.
+//! The result-cache key hashes only what is inherited, so none of this enters
+//! it.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::Write as _;
 use std::process::Stdio;
 use std::time::Duration;
@@ -372,8 +377,9 @@ const SIGNING_PROBE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Whether the host's global or system git config turns signing on, for a
 /// child in `cwd` with `env`. Without a git to ask, nothing signs; an answer
-/// that cannot be read counts as signing, which leaves it turned off.
-async fn host_signs(cwd: &Utf8Path, env: &BTreeMap<String, String>) -> bool {
+/// that cannot be read, or takes longer than `limit`, counts as signing, which
+/// leaves it turned off.
+async fn host_signs(cwd: &Utf8Path, env: &BTreeMap<String, String>, limit: Duration) -> bool {
     let probe = tokio::process::Command::new("git")
         .args([
             "config",
@@ -388,7 +394,7 @@ async fn host_signs(cwd: &Utf8Path, env: &BTreeMap<String, String>) -> bool {
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    match tokio::time::timeout(SIGNING_PROBE_LIMIT, probe).await {
+    match tokio::time::timeout(limit, probe).await {
         Ok(Ok(out)) => match out.status.code() {
             Some(0) => String::from_utf8_lossy(&out.stdout).lines().any(|line| {
                 (line.starts_with("global\t") || line.starts_with("system\t"))
@@ -403,19 +409,27 @@ async fn host_signs(cwd: &Utf8Path, env: &BTreeMap<String, String>) -> bool {
     }
 }
 
-/// A global git config that reads as the user's own, found from `env` as git
-/// finds it, with signing off. `~` is left for git to expand, so a child that
-/// moves `HOME` still reads the config there.
-fn unsigned_global_config(env: &BTreeMap<String, String>) -> String {
+/// A global git config that reads as the one a child in `cwd` with `env` would
+/// have had, with signing off. Git reads `GIT_CONFIG_GLOBAL` in place of the
+/// user's files, and an empty one as no file. An include resolves a relative
+/// path against the including file and expands `~`, neither of which git does
+/// to a variable's value, so those paths are made absolute. The `~` of a file
+/// under `HOME` is left for git to expand, so a child that moves `HOME` still
+/// reads the config there.
+fn unsigned_global_config(cwd: &Utf8Path, env: &BTreeMap<String, String>) -> String {
     let set = |name: &str| env.get(name).filter(|v| !v.is_empty());
     let mut files = Vec::new();
-    if let Some(xdg) = set("XDG_CONFIG_HOME") {
-        files.push(format!("{xdg}/git/config"));
-    } else if set("HOME").is_some() {
-        files.push("~/.config/git/config".to_owned());
-    }
-    if set("HOME").is_some() {
-        files.push("~/.gitconfig".to_owned());
+    if env.contains_key("GIT_CONFIG_GLOBAL") {
+        files.extend(set("GIT_CONFIG_GLOBAL").map(|file| cwd.join(file).into_string()));
+    } else {
+        if let Some(xdg) = set("XDG_CONFIG_HOME") {
+            files.push(cwd.join(xdg).join("git/config").into_string());
+        } else if set("HOME").is_some() {
+            files.push("~/.config/git/config".to_owned());
+        }
+        if set("HOME").is_some() {
+            files.push("~/.gitconfig".to_owned());
+        }
     }
     let mut config = String::new();
     for file in files {
@@ -429,27 +443,43 @@ fn unsigned_global_config(env: &BTreeMap<String, String>) -> String {
     config
 }
 
-/// Write [`unsigned_global_config`] to a file that lasts as long as the
-/// returned path.
+/// Write [`unsigned_global_config`] to a file in `temp` that lasts as long as
+/// the returned path.
 fn write_unsigned_global_config(
+    temp: &OsStr,
+    cwd: &Utf8Path,
     env: &BTreeMap<String, String>,
 ) -> std::io::Result<tempfile::TempPath> {
     let mut file = tempfile::Builder::new()
         .prefix("vibe-check-gitconfig-")
-        .tempfile()?;
-    file.write_all(unsigned_global_config(env).as_bytes())?;
+        .tempfile_in(temp)?;
+    file.write_all(unsigned_global_config(cwd, env).as_bytes())?;
     Ok(file.into_temp_path())
 }
 
 #[async_trait]
 impl Exec for SystemExec {
     async fn run(&self, plan: &ProcessPlan) -> Result<ProcessOutput, ExecError> {
+        self.run_with_temp(plan, tempfile::env::temp_dir().as_os_str())
+            .await
+    }
+}
+
+impl SystemExec {
+    /// [`Exec::run`], with the directory its own temporary file goes in.
+    async fn run_with_temp(
+        &self,
+        plan: &ProcessPlan,
+        temp: &OsStr,
+    ) -> Result<ProcessOutput, ExecError> {
         let env = child_env(std::env::vars(), &plan.env);
         // Held until the child is done: dropping it removes the file.
-        let git_config = if host_signs(&plan.cwd, &env).await {
-            let file = write_unsigned_global_config(&env).map_err(|e| ExecError::Spawn {
-                program: plan.program.clone(),
-                detail: format!("cannot write a git config with signing off: {e}"),
+        let git_config = if host_signs(&plan.cwd, &env, SIGNING_PROBE_LIMIT).await {
+            let file = write_unsigned_global_config(temp, &plan.cwd, &env).map_err(|e| {
+                ExecError::Spawn {
+                    program: plan.program.clone(),
+                    detail: format!("cannot write a git config with signing off: {e}"),
+                }
             })?;
             Some(file)
         } else {
@@ -599,8 +629,17 @@ mod tests {
 
     #[cfg(unix)]
     impl GitHost {
-        /// Signing that fails if it is ever attempted.
+        /// Commit signing that fails if it is ever attempted.
         const SIGNS: &str = "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n";
+        /// The same for tags, leaving commits unsigned.
+        const SIGNS_TAGS: &str = "[tag]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n";
+        const COMMIT: &str = "git commit -q --allow-empty -m x";
+        const TAG: &str = "git commit -q --allow-empty -m x && git tag -m x v1";
+        /// Each kind of signing, with the command it reaches.
+        const KINDS: [(&str, &str); 2] =
+            [(Self::SIGNS, Self::COMMIT), (Self::SIGNS_TAGS, Self::TAG)];
+        /// Prints the global config file a check was pointed at, if any.
+        const PRINT_GLOBAL: &str = "printf %s \"$GIT_CONFIG_GLOBAL\"";
 
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
@@ -628,9 +667,9 @@ mod tests {
             std::fs::write(path, before + text).unwrap();
         }
 
-        async fn sh(&self, script: &str) -> ProcessOutput {
+        fn plan(&self, script: &str) -> ProcessPlan {
             let mut plan = ProcessPlan::new(
-                "sh",
+                "/bin/sh",
                 vec!["-c".into(), script.into()],
                 self.root.join("repo"),
             );
@@ -642,11 +681,11 @@ mod tests {
                 plan.env
                     .insert(name.to_owned(), self.root.join(path).into_string());
             }
-            SystemExec.run(&plan).await.unwrap()
+            plan
         }
 
-        async fn commit(&self) -> ProcessOutput {
-            self.sh("git commit -q --allow-empty -m x").await
+        async fn sh(&self, script: &str) -> ProcessOutput {
+            SystemExec.run(&self.plan(script)).await.unwrap()
         }
     }
 
@@ -654,48 +693,131 @@ mod tests {
     #[tokio::test]
     async fn signing_the_host_turns_on_is_off_in_a_check() {
         for file in ["home/.gitconfig", "xdg \"q\"/git/config", "system"] {
-            let host = GitHost::new().await;
-            host.append(file, GitHost::SIGNS);
-            let out = host.commit().await;
-            assert!(
-                out.succeeded(),
-                "{file}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            // The rest of the user's config still applies.
-            let out = host
-                .sh("git config user.name; git config gpg.program")
-                .await;
-            assert_eq!(out.stdout, b"u\nfalse\n", "{file}");
+            for (signs, command) in GitHost::KINDS {
+                let host = GitHost::new().await;
+                host.append(file, signs);
+                let out = host.sh(command).await;
+                assert!(
+                    out.succeeded(),
+                    "{file}: {command}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                // The rest of the user's config still applies.
+                let out = host
+                    .sh("git config user.name; git config gpg.program")
+                    .await;
+                assert_eq!(out.stdout, b"u\nfalse\n", "{file}");
+            }
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn signing_a_repository_turns_on_stays_on() {
-        for host_config in ["", GitHost::SIGNS] {
-            let host = GitHost::new().await;
-            host.append("home/.gitconfig", host_config);
-            host.append("repo/.git/config", GitHost::SIGNS);
-            let out = host.commit().await;
-            assert!(!out.succeeded(), "signed nothing, yet committed");
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(stderr.contains("gpg failed to sign"), "{stderr}");
+        for (signs, command) in GitHost::KINDS {
+            for host_config in ["", signs] {
+                let host = GitHost::new().await;
+                host.append("home/.gitconfig", host_config);
+                host.append("repo/.git/config", signs);
+                let out = host.sh(command).await;
+                assert!(!out.succeeded(), "{command}: nothing signed, yet it passed");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(stderr.contains("gpg failed to sign"), "{stderr}");
+            }
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn a_host_that_does_not_sign_keeps_its_own_global_config() {
-        let script = "printf %s \"$GIT_CONFIG_GLOBAL\"";
         let host = GitHost::new().await;
         host.append("repo/.git/config", GitHost::SIGNS);
-        assert_eq!(host.sh(script).await.stdout, b"");
+        assert_eq!(host.sh(GitHost::PRINT_GLOBAL).await.stdout, b"");
 
         host.append("home/.gitconfig", GitHost::SIGNS);
-        let file = String::from_utf8(host.sh(script).await.stdout).unwrap();
+        let file = String::from_utf8(host.sh(GitHost::PRINT_GLOBAL).await.stdout).unwrap();
         assert!(!file.is_empty());
         assert!(!Utf8Path::new(&file).exists(), "{file} was left behind");
+    }
+
+    /// A repository's mise `[env]` can set `GIT_CONFIG_GLOBAL`, which git reads
+    /// in place of the user's own files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_global_config_the_plan_names_is_the_one_a_check_reads() {
+        let script = format!("{} && git config user.name", GitHost::COMMIT);
+        let named = "[user]\n\tname = named\n\temail = n@example.com\n";
+        for signing_file in ["named", "system"] {
+            let host = GitHost::new().await;
+            host.write("named", named);
+            host.append(signing_file, GitHost::SIGNS);
+            for value in [host.root.join("named").as_str(), "../named"] {
+                let mut plan = host.plan(&script);
+                plan.env.insert("GIT_CONFIG_GLOBAL".into(), value.into());
+                let out = SystemExec.run(&plan).await.unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.succeeded(), "{signing_file}: {value}: {stderr}");
+                assert_eq!(out.stdout, b"named\n", "{signing_file}: {value}");
+            }
+        }
+
+        // Set but empty, it names no file, and the user's own stay unread.
+        let host = GitHost::new().await;
+        host.append("system", GitHost::SIGNS);
+        let mut plan = host.plan("git config user.name");
+        plan.env.insert("GIT_CONFIG_GLOBAL".into(), String::new());
+        assert_eq!(SystemExec.run(&plan).await.unwrap().stdout, b"");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_git_config_counts_as_signing() {
+        let host = GitHost::new().await;
+        host.write("system", "not a git config");
+        assert_ne!(host.sh(GitHost::PRINT_GLOBAL).await.stdout, b"");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_git_that_does_not_answer_in_time_counts_as_signing() {
+        let host = GitHost::new().await;
+        // Opening a pipe nobody writes to blocks git.
+        assert!(
+            host.sh("rm ../system && mkfifo ../system")
+                .await
+                .succeeded()
+        );
+        let plan = host.plan("");
+        let env = child_env(std::env::vars(), &plan.env);
+        assert!(host_signs(&plan.cwd, &env, Duration::from_millis(200)).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_a_git_nothing_signs() {
+        let host = GitHost::new().await;
+        host.append("home/.gitconfig", GitHost::SIGNS);
+        let mut plan = host.plan(GitHost::PRINT_GLOBAL);
+        let empty = host.root.join("home").into_string();
+        plan.env.insert("PATH".into(), empty);
+        let out = SystemExec.run(&plan).await.unwrap();
+        assert!(out.succeeded());
+        assert_eq!(out.stdout, b"");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_check_does_not_run_when_signing_cannot_be_turned_off() {
+        let host = GitHost::new().await;
+        host.append("home/.gitconfig", GitHost::SIGNS);
+        let missing = host.root.join("missing");
+        let plan = host.plan("touch ../ran");
+        let result = SystemExec.run_with_temp(&plan, missing.as_os_str()).await;
+        assert!(
+            matches!(&result, Err(ExecError::Spawn { detail, .. }) if detail.contains("signing off")),
+            "{result:?}"
+        );
+        assert!(!host.root.join("ran").exists());
     }
 
     #[test]
