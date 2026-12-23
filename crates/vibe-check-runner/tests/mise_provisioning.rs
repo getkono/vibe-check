@@ -670,6 +670,44 @@ fn the_mise_env_of_the_repository_reaches_every_command_mise_does_not_run() {
 }
 
 #[test]
+fn a_mise_env_that_would_replace_the_configured_rustflags_is_an_error() {
+    let mut f = with_selected_env();
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{CONFIG}rustflags = [\"-D\", \"warnings\"]\n"),
+    );
+    f.repo.commit("chore: flags");
+    // rust.test runs cargo directly, rust.deny through mise.
+    f.select = vec!["rust.test".to_owned(), "rust.deny".to_owned()];
+    for (declared, expected) in [
+        (r#"{"RUSTFLAGS": "-D  warnings"}"#, Outcome::Pass),
+        (
+            r#"{"CARGO_ENCODED_RUSTFLAGS": "-D\u001fwarnings"}"#,
+            Outcome::Pass,
+        ),
+        (r#"{"RUSTFLAGS": "-A warnings"}"#, Outcome::Error),
+        (r#"{"CARGO_ENCODED_RUSTFLAGS": ""}"#, Outcome::Error),
+    ] {
+        f.declare_env(declared);
+        let report = f.run();
+        for id in ["rust.test", "rust.deny"] {
+            assert_eq!(outcome(&report, id), expected, "{declared}: {report:#?}");
+        }
+        for result in report
+            .results
+            .iter()
+            .filter(|r| r.outcome == Outcome::Error)
+        {
+            assert!(
+                result.summary.contains("rust.rustflags"),
+                "{}",
+                result.summary
+            );
+        }
+    }
+}
+
+#[test]
 fn a_mise_env_that_cannot_be_read_is_an_error_and_nothing_runs_without_it() {
     let f = with_selected_env();
     std::fs::write(f.state().join("env-fail"), "").unwrap();

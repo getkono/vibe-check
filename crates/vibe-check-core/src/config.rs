@@ -27,6 +27,10 @@ pub const FILE_NAME: &str = "vibe-check.toml";
 /// The only configuration format version this build reads.
 pub const VERSION: u32 = 1;
 
+/// The variable cargo reads compiler flags from ahead of `RUSTFLAGS`,
+/// separated by `0x1f`.
+pub const ENCODED_RUSTFLAGS: &str = "CARGO_ENCODED_RUSTFLAGS";
+
 /// The whole configuration file.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -474,9 +478,37 @@ pub struct RustConfig {
     /// Opt-in: unused dependency detection.
     #[serde(default)]
     pub unused_deps: bool,
+    /// Compiler flags, one argument per entry: the `RUSTFLAGS` of every Rust
+    /// check, in every scope, and of each `[[repo.command]]` in the `cargo`
+    /// group. Replaces the caller's `RUSTFLAGS`; an empty list means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustflags: Option<Vec<String>>,
     /// Directories checked as separate workspaces. Default: the root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope: Vec<Scope>,
+}
+
+impl RustConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(percent) = self.coverage
+            && percent > 100
+        {
+            return Err(ConfigError::Invalid(format!(
+                "rust.coverage is {percent}, which is not a percentage"
+            )));
+        }
+        // Cargo splits `RUSTFLAGS` at spaces, so an entry holding one would
+        // reach rustc as something other than what the file says.
+        for flag in self.rustflags.iter().flatten() {
+            if flag.is_empty() || flag.contains(|c: char| c.is_whitespace() || c.is_control()) {
+                return Err(ConfigError::Invalid(format!(
+                    "rust.rustflags entry {flag:?} is not one argument: write each argument \
+                     as its own entry, without spaces, such as `[\"-D\", \"warnings\"]`"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// JavaScript package manager.
@@ -1044,13 +1076,8 @@ impl Config {
                 ));
             }
         }
-        if let Some(rust) = &self.rust
-            && let Some(percent) = rust.coverage
-            && percent > 100
-        {
-            return Err(ConfigError::Invalid(format!(
-                "rust.coverage is {percent}, which is not a percentage"
-            )));
+        if let Some(rust) = &self.rust {
+            rust.validate()?;
         }
         if let Some(repo) = &self.repo {
             let freshness = repo
@@ -1104,8 +1131,25 @@ impl Config {
         }
         if let Some(env) = &self.env {
             env.validate()?;
+            // Cargo reads it ahead of `RUSTFLAGS`, so the caller's value
+            // would silently replace the configured flags.
+            let mut names = env.pass.iter().chain(&env.pass_secrets);
+            if self.rustflags().is_some()
+                && names.any(|n| n.eq_ignore_ascii_case(ENCODED_RUSTFLAGS))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "[env] cannot pass `{ENCODED_RUSTFLAGS}` when `rust.rustflags` is set: \
+                     cargo would use it instead of the configured flags"
+                )));
+            }
         }
         Ok(())
+    }
+
+    /// `rust.rustflags`, where it is set.
+    #[must_use]
+    pub fn rustflags(&self) -> Option<&[String]> {
+        self.rust.as_ref()?.rustflags.as_deref()
     }
 
     /// Whether a language ecosystem has a section in this file.
@@ -1292,6 +1336,34 @@ until = 2027-01-15
             Config::parse("version = 2\n"),
             Err(ConfigError::Version { found: 2 })
         ));
+    }
+
+    #[test]
+    fn a_rustflags_entry_is_one_argument() {
+        let parse = |flags: &str| Config::parse(&format!("version = 1\n[rust]\n{flags}\n"));
+        let config = parse("rustflags = [\"-D\", \"warnings\"]").unwrap();
+        assert_eq!(config.rustflags().unwrap(), ["-D", "warnings"]);
+        assert_eq!(
+            parse("rustflags = []").unwrap().rustflags().map(<[_]>::len),
+            Some(0)
+        );
+        assert_eq!(parse("").unwrap().rustflags(), None);
+        for bad in ["-D warnings", "", "-D\\twarnings", "a\\u001fb"] {
+            let err = parse(&format!("rustflags = [\"{bad}\"]")).unwrap_err();
+            assert!(err.to_string().contains("is not one argument"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_passed_variable_cannot_outrank_the_configured_rustflags() {
+        // Its name looks like no credential, so either list accepts it.
+        for list in ["pass", "pass-secrets"] {
+            let env = format!("[env]\n{list} = [\"{ENCODED_RUSTFLAGS}\"]\n");
+            assert!(Config::parse(&format!("version = 1\n[rust]\n{env}")).is_ok());
+            let err =
+                Config::parse(&format!("version = 1\n[rust]\nrustflags = []\n{env}")).unwrap_err();
+            assert!(err.to_string().contains(ENCODED_RUSTFLAGS), "{err}");
+        }
     }
 
     #[test]

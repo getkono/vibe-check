@@ -379,6 +379,22 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// it changed that had no uncommitted changes.
 pub const WORKTREE_WRITER: &str = "worktree";
 
+/// The variable `rust.rustflags` sets on each step it applies to.
+pub const RUSTFLAGS: &str = "RUSTFLAGS";
+
+/// Give every step of `def` the configured compiler flags, where there are
+/// any. The steps that compile nothing get them too: one without would see
+/// the caller's `RUSTFLAGS`, and the check's cache key would depend on it.
+fn set_rustflags(config: &Config, def: &mut CheckDef) {
+    let Some(flags) = config.rustflags() else {
+        return;
+    };
+    let flags = flags.join(" ");
+    for step in def.steps.iter_mut().chain(&mut def.fix) {
+        step.env.insert(RUSTFLAGS.to_owned(), flags.clone());
+    }
+}
+
 /// The exclusive group every `js.install` runs in, whatever its scope.
 ///
 /// Scopes in one package-manager workspace (a root and its `workspaces`
@@ -1051,6 +1067,9 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 all_files(),
             );
         }
+        for def in &mut b.defs {
+            set_rustflags(config, def);
+        }
         defs.append(&mut b.defs);
     }
 }
@@ -1605,7 +1624,12 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
         );
         def.exclusive = match cmd.group {
             CommandGroup::None => None,
-            CommandGroup::Cargo => Some("cargo".to_owned()),
+            CommandGroup::Cargo => {
+                // The same flags as the Rust checks, so that cargo reuses
+                // one build of the dependencies in the `target/` they share.
+                set_rustflags(config, def);
+                Some("cargo".to_owned())
+            }
         };
         def.description.clone_from(&cmd.description);
         def.start_first = cmd.order.map(|CommandOrder::First| position);
@@ -1645,6 +1669,7 @@ pub fn every_variant() -> Vec<CheckDef> {
         powerset: true,
         coverage: Some(80),
         unused_deps: true,
+        rustflags: None,
         scope: Vec::new(),
     };
     let js = |package_manager| JsConfig {
@@ -2050,6 +2075,49 @@ group = "cargo"
         };
         assert!(clippy(&all).contains("--all-features"));
         assert!(!clippy(&default).contains("--all-features"));
+    }
+
+    #[test]
+    fn rustflags_reach_every_rust_check_and_cargo_command_and_nothing_else() {
+        let build = |flags: &str| {
+            build(
+                &Config::parse(&format!(
+                    "version = 1\n[rust]\nmsrv = \"both\"\nsemver = true\npowerset = true\n\
+                     coverage = 80\nunused-deps = true\n{flags}\
+                     [[rust.scope]]\npath = \"a\"\n[[rust.scope]]\npath = \"b\"\n[go]\n[repo]\n\
+                     [[repo.freshness]]\nname = \"gen\"\ncommand = [\"gen\"]\n\
+                     [[repo.command]]\nname = \"plain\"\ncommand = [\"gate\"]\n\
+                     [[repo.command]]\nname = \"lean\"\ncommand = [\"cargo\", \"build\"]\n\
+                     group = \"cargo\"\n"
+                ))
+                .unwrap(),
+            )
+        };
+        for def in build("rustflags = [\"-D\", \"warnings\"]\n") {
+            let given = def.ecosystem == Ecosystem::Rust || def.check == "repo.command.lean";
+            for step in def.steps.iter().chain(&def.fix) {
+                assert_eq!(
+                    step.env.get(RUSTFLAGS).map(String::as_str),
+                    given.then_some("-D warnings"),
+                    "{}",
+                    def.instance_id()
+                );
+            }
+        }
+        let unset = build("");
+        assert!(
+            unset
+                .iter()
+                .flat_map(|d| &d.steps)
+                .all(|s| !s.env.contains_key(RUSTFLAGS))
+        );
+        assert_ne!(unset, build("rustflags = []\n"), "an empty list means none");
+        let key = |flags: &str| {
+            let defs = build(flags);
+            let def = defs.iter().find(|d| d.check == "rust.test").unwrap();
+            crate::cache::key(def, &crate::cache::KeyInputs::default()).unwrap()
+        };
+        assert_ne!(key(""), key("rustflags = [\"-D\", \"warnings\"]\n"));
     }
 
     fn msrv(features: Features) -> String {

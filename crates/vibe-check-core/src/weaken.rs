@@ -3,12 +3,13 @@
 //! The configuration is read from the pull request's own head, so a pull
 //! request can turn its own checks off. That is allowed — it is how a
 //! repository changes its mind — but it is never silent: every check disabled,
-//! waiver added, baseline widened, ecosystem ignored or host variable passed
-//! through (`[env]`) is listed in the report.
+//! waiver added, baseline widened, ecosystem ignored, compiler flag dropped
+//! (`rust.rustflags`) or host variable passed through (`[env]`) is listed in
+//! the report.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalogue::{self, CheckDef};
+use crate::catalogue::{self, RUSTFLAGS};
 use crate::config::Config;
 use crate::result::Weakening;
 
@@ -19,26 +20,116 @@ fn weakening(kind: &str, detail: String) -> Weakening {
     }
 }
 
+/// Compiler flags as units: a deny or forbid flag with its lint, whichever
+/// way it is spelled (`-D x`, `-Dx`, `--deny=x`), and any other argument alone.
+fn flag_units(flags: &[String]) -> Vec<(Option<char>, &str)> {
+    let mut units = Vec::new();
+    let mut rest = flags.iter().map(String::as_str);
+    while let Some(flag) = rest.next() {
+        let denied = [("--deny", 'D'), ("--forbid", 'F'), ("-D", 'D'), ("-F", 'F')]
+            .into_iter()
+            .find_map(|(spelling, level)| Some((level, flag.strip_prefix(spelling)?)));
+        units.push(match denied {
+            Some((level, "")) => (Some(level), rest.next().unwrap_or_default()),
+            Some((level, lint)) => (Some(level), lint.strip_prefix('=').unwrap_or(lint)),
+            None => (None, flag),
+        });
+    }
+    units
+}
+
+/// Whether `head`'s compiler flags may let through what `base`'s did not:
+/// they are anything but `base`'s own, in order, with deny or forbid flags
+/// added. An added flag of any other kind can (`-A`, `--cap-lints`, a `--cfg`
+/// that compiles code out), so it counts.
+fn loosens(base: Option<&[String]>, head: Option<&[String]>) -> bool {
+    let Some(head) = head else {
+        return base.is_some();
+    };
+    // Setting no flags drops whatever the caller's `RUSTFLAGS` held.
+    if base.is_none() && head.is_empty() {
+        return true;
+    }
+    let mut kept = flag_units(base.unwrap_or_default()).into_iter().peekable();
+    for unit in flag_units(head) {
+        if kept.next_if_eq(&unit).is_none() && unit.0.is_none() {
+            return true;
+        }
+    }
+    kept.peek().is_some()
+}
+
+/// Each check `config` runs, by instance id, with the `rust.rustflags` it is
+/// given: `None` where the key is unset or does not apply to the check.
+fn given_flags(config: &Config) -> BTreeMap<String, Option<&[String]>> {
+    catalogue::build(config)
+        .iter()
+        .map(|def| {
+            let given = def.steps.iter().any(|s| s.env.contains_key(RUSTFLAGS));
+            let flags = config.rustflags().filter(|_| given);
+            (def.instance_id(), flags)
+        })
+        .collect()
+}
+
 /// Compare the merge base's configuration with the head's.
 #[must_use]
 pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
     let mut out = Vec::new();
 
-    let ids = |config: &Config| -> BTreeSet<String> {
-        catalogue::build(config)
-            .iter()
-            .map(CheckDef::instance_id)
-            .collect()
-    };
-    for removed in ids(base).difference(&ids(head)) {
+    let base_flags = given_flags(base);
+    let head_flags = given_flags(head);
+    for removed in base_flags.keys().filter(|id| !head_flags.contains_key(*id)) {
         out.push(weakening(
             "check-disabled",
             format!("`{removed}` runs on the merge base and not here"),
         ));
     }
 
-    let base_defs = catalogue::build(base);
-    let head_defs = catalogue::build(head);
+    let key = (base.rustflags(), head.rustflags());
+    let shown = |flags: Option<&[String]>, none: &str| {
+        flags.map_or_else(|| none.to_owned(), |flags| format!("`{flags:?}`"))
+    };
+    if loosens(key.0, key.1) {
+        out.push(weakening(
+            "rustflags-changed",
+            format!(
+                "`rust.rustflags` is {} on the merge base and {} here",
+                shown(key.0, "unset"),
+                shown(key.1, "unset")
+            ),
+        ));
+    }
+    // A check can also gain or lose the flags by itself: a repository command
+    // that joins or leaves the `cargo` group. One whose flags changed just as
+    // the key did is covered by the line above.
+    for (id, &new) in &head_flags {
+        if let Some(&old) = base_flags.get(id)
+            && (old, new) != key
+            && loosens(old, new)
+        {
+            out.push(weakening(
+                "rustflags-changed",
+                format!(
+                    "`{id}` is given {} from `rust.rustflags` on the merge base and {} here",
+                    shown(old, "nothing"),
+                    shown(new, "nothing")
+                ),
+            ));
+        }
+    }
+
+    // Built without the compiler flags, compared above: they are in every
+    // Rust check's steps, and would list each check as changed.
+    let unflagged = |config: &Config| {
+        let mut config = config.clone();
+        if let Some(rust) = &mut config.rust {
+            rust.rustflags = None;
+        }
+        catalogue::build(&config)
+    };
+    let base_defs = unflagged(base);
+    let head_defs = unflagged(head);
     for def in &head_defs {
         if let Some(old) = base_defs
             .iter()
@@ -264,6 +355,90 @@ mod tests {
             ["env-secret-passed"],
             "a name moved to the secrets list is surfaced"
         );
+    }
+
+    #[test]
+    fn loosening_the_compiler_flags_is_surfaced_once() {
+        let with = |flags: &str| {
+            format!(
+                "version = 1\n[rust]\n{flags}\n[repo]\n[[repo.command]]\nname = \"lean\"\n\
+                 command = [\"cargo\", \"build\"]\ngroup = \"cargo\"\n"
+            )
+        };
+        let list = |flags: &[&str]| with(&format!("rustflags = {flags:?}"));
+        let unset = with("");
+        let none = list(&[]);
+        let deny = list(&["-D", "warnings"]);
+        let cfg = list(&["-Dwarnings", "--cfg", "x"]);
+        for (base, head) in [
+            (&deny, &unset),
+            (&none, &unset),
+            (&unset, &none),
+            (&deny, &none),
+            (&cfg, &deny),
+            (&deny, &cfg),
+            (&cfg, &list(&["--cfg", "x", "-Dwarnings"])),
+            (&deny, &list(&["-D", "warnings", "-A", "unused"])),
+            (&deny, &list(&["-D", "unused"])),
+            (&unset, &list(&["-A", "unused"])),
+        ] {
+            assert_eq!(kinds(base, head), ["rustflags-changed"], "{base}\n{head}");
+        }
+        for (base, head) in [
+            (&unset, &deny),
+            (&none, &deny),
+            (&deny, &list(&["--deny=warnings"])),
+            (
+                &cfg,
+                &list(&["-Funsafe_code", "-D", "warnings", "--cfg", "x", "-Dunused"]),
+            ),
+        ] {
+            assert!(kinds(base, head).is_empty(), "{base}\n{head}");
+        }
+        assert_eq!(
+            details(&deny, &unset)[0].1,
+            "`rust.rustflags` is `[\"-D\", \"warnings\"]` on the merge base and unset here"
+        );
+    }
+
+    #[test]
+    fn a_command_that_loses_the_configured_flags_is_surfaced() {
+        let with = |flags: &str, group: &str| {
+            format!(
+                "version = 1\n[rust]\n{flags}\n[repo]\n[[repo.command]]\nname = \"lean\"\n\
+                 command = [\"cargo\", \"build\"]\ngroup = \"{group}\"\n"
+            )
+        };
+        let deny = "rustflags = [\"-D\", \"warnings\"]";
+        let allow = "rustflags = [\"-A\", \"unused\"]";
+        let none = "rustflags = []";
+        assert_eq!(
+            details(&with(deny, "cargo"), &with(deny, "none")),
+            [(
+                "rustflags-changed".to_owned(),
+                "`repo.command.lean` is given `[\"-D\", \"warnings\"]` from `rust.rustflags` \
+                 on the merge base and nothing here"
+                    .to_owned()
+            )]
+        );
+        // Joining the group can loosen as well, by the rule for the key.
+        for (flags, leaving, joining) in [(deny, 1, 0), (allow, 1, 1), (none, 1, 1), ("", 0, 0)] {
+            let (inside, outside) = (with(flags, "cargo"), with(flags, "none"));
+            assert_eq!(kinds(&inside, &outside).len(), leaving, "leaving: {flags}");
+            assert_eq!(kinds(&outside, &inside).len(), joining, "joining: {flags}");
+        }
+        // Both the key and the command's own loss, where they differ.
+        assert_eq!(
+            kinds(&with(deny, "cargo"), &with(allow, "none")),
+            ["rustflags-changed", "rustflags-changed"]
+        );
+        // The command loses what the key loses: one line says it.
+        assert_eq!(
+            kinds(&with(deny, "cargo"), &with("", "none")),
+            ["rustflags-changed"]
+        );
+        // The key is new, so the command had no configured flags to lose.
+        assert!(kinds(&with("", "cargo"), &with(deny, "none")).is_empty());
     }
 
     const TWO_JS_SCOPES: &str = "version = 1\n[js]\npackage-manager = \"bun\"\n\
