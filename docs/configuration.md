@@ -215,6 +215,8 @@ rustflags = ["-D", "warnings"]
 
 Removing the key or a flag relative to the merge base is reported as
 [weakening](#rules). So is adding a flag, unless it denies or forbids a lint.
+The same holds for one command that gains or loses the flags because its
+`group` changed.
 
 ## `[js]`
 
