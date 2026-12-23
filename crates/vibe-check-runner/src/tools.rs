@@ -105,6 +105,13 @@ pub enum Provision {
 /// mise configuration pins, so one unrelated pin that does not resolve fails
 /// every check. Naming tools makes mise install those tools only; the
 /// repository's other installed tools and its `[env]` are still applied.
+///
+/// A program run directly gets that `[env]` too, but not by wrapping it in
+/// `mise exec`: `mise env --json`, which installs nothing, prints it
+/// ([`Provisioner::mise_env_plan`]), and the engine sets it on the command.
+/// So the settings that keep mise from installing or writing reach that one
+/// call only, and a repository's script that runs mise itself runs it as it
+/// would by hand.
 #[derive(Clone, Debug)]
 pub struct Provisioner {
     /// The mode in force.
@@ -116,6 +123,9 @@ pub struct Provisioner {
     /// ([`Provisioner::resolve_fallbacks`]), or why the repository's pin for
     /// it could not be read.
     scope_pins: BTreeMap<(Utf8PathBuf, String), Result<String, String>>,
+    /// The mise environments in force ([`mise_environments`]), which decide
+    /// the configuration files that can declare an `[env]`.
+    mise_envs: Vec<String>,
 }
 
 /// The shared (not `.local`, not environment) mise configuration files a
@@ -965,6 +975,39 @@ pub fn mise_ceiling(tree: &Utf8Path) -> Result<Option<String>, String> {
         .transpose()
 }
 
+/// Isolate a `mise` command run in the checkout rooted at `tree` from the
+/// user's mise configuration ([`MISE_ISOLATION`]) and any above the checkout
+/// ([`mise_ceiling`]).
+fn isolate(plan: &mut ProcessPlan, tree: &Utf8Path) -> Result<(), String> {
+    for (key, value) in MISE_ISOLATION {
+        plan.env.insert((*key).to_owned(), (*value).to_owned());
+    }
+    if let Some(ceiling) = mise_ceiling(tree)? {
+        plan.env.insert("MISE_CEILING_PATHS".to_owned(), ceiling);
+    }
+    Ok(())
+}
+
+/// The variables `mise env --json` printed: what the configuration's `[env]`
+/// sets, and `PATH` with its `_.path` entries and the installed tools it
+/// pins. A variable it unsets (`NAME = false`) is not in mise's output.
+///
+/// # Errors
+/// Where the output is not a JSON object of strings. The message never
+/// quotes it: a value may be a secret.
+pub fn parse_mise_env(stdout: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    let unreadable = || "`mise env --json` printed no JSON object of strings".to_owned();
+    let Ok(serde_json::Value::Object(vars)) = serde_json::from_slice(stdout) else {
+        return Err(unreadable());
+    };
+    vars.into_iter()
+        .map(|(name, value)| match value {
+            serde_json::Value::String(value) => Ok((name, value)),
+            _ => Err(unreadable()),
+        })
+        .collect()
+}
+
 impl Provisioner {
     /// A provisioner over `map`, knowing what the repository rooted at the
     /// absolute path `root` pins itself.
@@ -996,13 +1039,15 @@ impl Provisioner {
             map,
             repo_pins,
             scope_pins: BTreeMap::new(),
+            mise_envs: Vec::new(),
         })
     }
 
     /// Settle, for each scope and tool in `uses`, which version of a
     /// fallback toolchain runs there ([`resolve_fallback`]) under the mise
     /// environments `envs`, reading the repository's files through `files`.
-    /// Other tools are left as they are. Under [`Provision::Path`] nothing
+    /// Other tools are left as they are. `envs` also decides which files
+    /// [`Self::mise_env_plan`] looks for. Under [`Provision::Path`] nothing
     /// is read: tools run from `PATH`.
     #[must_use]
     pub fn resolve_fallbacks(
@@ -1014,6 +1059,7 @@ impl Provisioner {
         if self.mode == Provision::Path {
             return self;
         }
+        self.mise_envs = envs.to_vec();
         for (scope, tool) in uses {
             let Some(def) = self.map.get(&tool) else {
                 continue;
@@ -1205,14 +1251,63 @@ impl Provisioner {
     ) -> Result<ProcessPlan, String> {
         let mut plan = ProcessPlan::new(program, args, tree.join(dir));
         if self.via_mise_with(scope, tool, with) {
-            for (key, value) in MISE_ISOLATION {
-                plan.env.insert((*key).to_owned(), (*value).to_owned());
-            }
-            if let Some(ceiling) = mise_ceiling(tree)? {
-                plan.env.insert("MISE_CEILING_PATHS".to_owned(), ceiling);
-            }
+            isolate(&mut plan, tree)?;
         }
         Ok(plan)
+    }
+
+    /// The command that prints the environment the repository's mise
+    /// configuration declares for a command run in `dir` (relative) of the
+    /// checkout rooted at `tree`, read back by [`parse_mise_env`]. `None`
+    /// where no command goes through mise ([`Provision::Path`]), or no mise
+    /// configuration file that can declare an `[env]` (any but
+    /// `.tool-versions`) is in `dir` or a directory above it in `tree`.
+    ///
+    /// `mise env` installs nothing: a pinned tool that is missing is a
+    /// warning. It runs isolated, as a tool routed through mise does.
+    ///
+    /// `copy` says `tree` is a checkout vibe-check made (the merge base, or
+    /// a throwaway copy), whose configuration is then trusted: mise records
+    /// trust by path, so it would refuse a templated `[env]` there although
+    /// the repository's own checkout is trusted. The engine reads the
+    /// repository's own first, and there mise's refusal stands.
+    ///
+    /// # Errors
+    /// A message naming the file or directory, where one cannot be read or
+    /// listed ([`mise_config_files`]), or as [`mise_ceiling`].
+    pub fn mise_env_plan(
+        &self,
+        tree: &Utf8Path,
+        dir: &Utf8Path,
+        copy: bool,
+    ) -> Result<Option<ProcessPlan>, String> {
+        if self.mode == Provision::Path || !self.declares_env(tree, dir)? {
+            return Ok(None);
+        }
+        let args = vec!["env".to_owned(), "--json".to_owned()];
+        let mut plan = ProcessPlan::new("mise", args, tree.join(dir));
+        isolate(&mut plan, tree)?;
+        plan.env
+            .insert("MISE_AUTO_INSTALL".to_owned(), "false".to_owned());
+        if copy {
+            plan.env
+                .insert("MISE_TRUSTED_CONFIG_PATHS".to_owned(), tree.to_string());
+        }
+        Ok(Some(plan))
+    }
+
+    /// Whether a mise configuration file that can declare an `[env]` is in
+    /// `dir` or a directory above it in `tree`.
+    fn declares_env(&self, tree: &Utf8Path, dir: &Utf8Path) -> Result<bool, String> {
+        let files = RepoFiles { root: tree };
+        for dir in scope_chain(dir) {
+            for path in mise_config_files(&dir, &self.mise_envs, &files)? {
+                if path.file_name() != Some(".tool-versions") && files.read(&path)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The command that reports a tool's version in a check scoped at
@@ -1487,6 +1582,62 @@ mod tests {
 
     fn pins_of(text: &str) -> Result<BTreeMap<String, String>, String> {
         repo_mise_pins(&[("mise.toml".into(), text.to_owned())])
+    }
+
+    #[test]
+    fn the_mise_env_is_read_only_where_a_file_in_force_can_declare_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = Utf8Path::from_path(tmp.path())
+            .unwrap()
+            .canonicalize_utf8()
+            .unwrap();
+        std::fs::create_dir_all(tree.join("web")).unwrap();
+        std::fs::write(tree.join(".tool-versions"), "node 24\n").unwrap();
+        std::fs::write(tree.join("web/mise.trial.toml"), "[env]\nA = \"1\"\n").unwrap();
+        let plan = |mode, envs: &[&str], dir: &str, copy| {
+            let envs: Vec<String> = envs.iter().map(|e| (*e).to_owned()).collect();
+            Provisioner::new(mode, map(), BTreeMap::new(), &tree)
+                .unwrap()
+                .resolve_fallbacks(Vec::new(), &envs, &RepoFiles { root: &tree })
+                .mise_env_plan(&tree, Utf8Path::new(dir), copy)
+                .unwrap()
+        };
+        assert_eq!(plan(Provision::Mise, &[], "web", false), None);
+        assert_eq!(plan(Provision::Mise, &["trial"], ".", false), None);
+        assert_eq!(plan(Provision::Path, &["trial"], "web", false), None);
+
+        let own = plan(Provision::Mise, &["trial"], "web", false).unwrap();
+        assert_eq!(own.display(), "mise env --json");
+        assert_eq!(own.cwd, tree.join("web"));
+        for (key, value) in MISE_ISOLATION {
+            assert_eq!(own.env.get(*key).map(String::as_str), Some(*value), "{key}");
+        }
+        assert_eq!(
+            own.env.get("MISE_CEILING_PATHS").map(String::as_str),
+            tree.parent().map(Utf8Path::as_str)
+        );
+        assert!(!own.env.contains_key("MISE_TRUSTED_CONFIG_PATHS"));
+
+        let copy = plan(Provision::Mise, &["trial"], "web", true).unwrap();
+        assert_eq!(
+            copy.env.get("MISE_TRUSTED_CONFIG_PATHS"),
+            Some(&tree.to_string())
+        );
+    }
+
+    #[test]
+    fn an_unreadable_mise_env_is_an_error_that_quotes_no_value() {
+        assert_eq!(
+            parse_mise_env(br#"{"A": "1", "PATH": "/bin"}"#).unwrap(),
+            BTreeMap::from([
+                ("A".to_owned(), "1".to_owned()),
+                ("PATH".to_owned(), "/bin".to_owned())
+            ])
+        );
+        for bad in ["", "[]", r#"{"A": {"value": "s3cret"}}"#, r#""s3cret""#] {
+            let e = parse_mise_env(bad.as_bytes()).unwrap_err();
+            assert!(!e.contains("s3cret"), "{e}");
+        }
     }
 
     #[test]

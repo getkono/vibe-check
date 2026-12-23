@@ -31,6 +31,11 @@
 //!    baseline run of such a check runs the head's entry, with the head's
 //!    `node_modules` linked into the merge-base checkout, which has none;
 //!    no installer runs there.
+//!    A command that runs directly, not through mise (a toolchain the
+//!    repository does not pin, a repository's own command), gets the
+//!    environment the repository's mise configuration declares, as
+//!    `mise env` prints it (`MiseEnvs`); one that cannot be read is an
+//!    error, never a run without it.
 //! 7. Inputs unchanged since a cached pass → cached. A check that runs the
 //!    project's install of its tool asks the cache before looking for the
 //!    installed entry (step 6 comes after this one for it): a checkout
@@ -141,7 +146,7 @@ use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint
 
 use crate::cargo_workspace;
 use crate::clock::Stopwatch;
-use crate::exec::{Exec, ExecError, ProcessOutput, keyed_env, passed_env};
+use crate::exec::{Exec, ExecError, ProcessOutput, ProcessPlan, keyed_env, passed_env};
 use crate::git;
 use crate::guard::caught;
 use crate::parse;
@@ -150,7 +155,7 @@ use crate::project::{self, ProjectFile};
 use crate::store::ResultCache;
 use crate::tools::{
     NIGHTLY_TOOL, Provision, Provisioner, RepoFiles, declares_package, error_excerpt,
-    installed_bin, package_json, provisioning_failure, rust_toolchain_dir, which,
+    installed_bin, package_json, parse_mise_env, provisioning_failure, rust_toolchain_dir, which,
 };
 
 /// Report format version.
@@ -528,6 +533,97 @@ impl Default for RunOptions {
     }
 }
 
+/// The environment the repository's mise configuration declares, read once
+/// per run for each checkout and directory a command runs in, and set on
+/// every command mise does not run itself. Under everything the command's
+/// plan and step set (a fixed locale, `rust.docs`' `RUSTDOCFLAGS`), so the
+/// configuration cannot change what a check is; over the inherited
+/// variables and `[env] pass`, as `mise exec` has it.
+#[derive(Default)]
+struct MiseEnvs {
+    /// Set on `mise env` itself: a configuration can require or interpolate
+    /// a variable `[env]` passes through.
+    passed: BTreeMap<String, String>,
+    #[allow(
+        clippy::type_complexity,
+        reason = "one cell per checkout and directory"
+    )]
+    read: Mutex<BTreeMap<Utf8PathBuf, Arc<OnceCell<Result<BTreeMap<String, String>, String>>>>>,
+}
+
+impl MiseEnvs {
+    /// The environment for commands run in `dir` of the checkout `tree`,
+    /// where `root` is the repository's own.
+    ///
+    /// # Errors
+    /// Where it cannot be read, naming mise's own error: a command run
+    /// without it would not be the one the repository describes.
+    async fn get(
+        &self,
+        (provisioner, exec): (&Provisioner, &dyn Exec),
+        root: &Utf8Path,
+        tree: &Utf8Path,
+        dir: &Utf8Path,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let cell = Arc::clone(
+            self.read
+                .lock()
+                .map_err(|e| e.to_string())?
+                .entry(tree.join(dir))
+                .or_default(),
+        );
+        cell.get_or_init(|| async {
+            let failed = |why: &str| {
+                format!("the environment of the repository's mise configuration is unknown: {why}")
+            };
+            let Some(mut plan) = provisioner
+                .mise_env_plan(tree, dir, tree != root)
+                .map_err(|e| failed(&e))?
+            else {
+                return Ok(BTreeMap::new());
+            };
+            for (name, value) in &self.passed {
+                plan.env
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
+            plan.timeout = Duration::from_secs(600);
+            match exec.run(&plan).await {
+                Ok(out) if out.succeeded() => parse_mise_env(&out.stdout).map_err(|e| failed(&e)),
+                // Its stderr alone: stdout holds the values.
+                Ok(out) => Err(failed(&format!(
+                    "`{}` failed: {}",
+                    plan.display(),
+                    error_excerpt(&String::from_utf8_lossy(&out.stderr))
+                ))),
+                Err(e) => Err(failed(&e.to_string())),
+            }
+        })
+        .await
+        .clone()
+    }
+
+    /// Set the environment on `plan`, a command run in `dir` of `tree`,
+    /// leaving every variable it already sets. `via_mise` is whether
+    /// vibe-check routed it through mise, which then applies it. A
+    /// repository's command that is itself `mise` does too.
+    async fn apply(
+        &self,
+        run: (&Provisioner, &dyn Exec),
+        (root, tree, dir): (&Utf8Path, &Utf8Path, &Utf8Path),
+        via_mise: bool,
+        plan: &mut ProcessPlan,
+    ) -> Result<(), String> {
+        if via_mise || Utf8Path::new(&plan.program).file_stem() == Some("mise") {
+            return Ok(());
+        }
+        for (name, value) in self.get(run, root, tree, dir).await? {
+            plan.env.entry(name).or_insert(value);
+        }
+        Ok(())
+    }
+}
+
 struct Engine {
     prepared: Prepared,
     provisioner: Provisioner,
@@ -551,6 +647,8 @@ struct Engine {
     /// plan: read once with [`Self::key_env`], so a check sees the values it
     /// is keyed on.
     passed: BTreeMap<String, String>,
+    /// The environment of the repository's mise configuration.
+    mise_envs: MiseEnvs,
     /// Results to store in the cache once the run is over, each under its
     /// key: held back so a run that changed a tracked file stores none.
     pending: Mutex<Vec<(String, CheckResult)>>,
@@ -910,6 +1008,46 @@ impl Engine {
         result
     }
 
+    /// [`MiseEnvs::apply`] for a command run in `scope` of `tree`.
+    async fn apply_mise_env(
+        &self,
+        tree: &Utf8Path,
+        scope: &Utf8Path,
+        via_mise: bool,
+        plan: &mut ProcessPlan,
+    ) -> Result<(), String> {
+        self.mise_envs
+            .apply(
+                (&self.provisioner, self.exec.as_ref()),
+                (&self.prepared.root, tree, scope),
+                via_mise,
+                plan,
+            )
+            .await
+    }
+
+    /// What the environment of the repository's mise configuration adds to
+    /// the cache key of a check scoped at `scope`: each variable with a hash
+    /// of its value, which may be a secret. A value can come from outside
+    /// the check's inputs (an untracked file, a template, a `mise.toml` a
+    /// shellcheck run does not hash), so the files alone do not key it.
+    /// `PATH` is left out for the reason [`crate::exec::NOT_KEYED`] gives.
+    async fn mise_env_key(&self, scope: &Utf8Path) -> Result<Vec<(String, String)>, String> {
+        let root = &self.prepared.root;
+        let env = self
+            .mise_envs
+            .get((&self.provisioner, self.exec.as_ref()), root, root, scope)
+            .await?;
+        Ok(env
+            .into_iter()
+            .filter(|(name, _)| name != "PATH")
+            .map(|(name, value)| {
+                let hash = blake3::hash(value.as_bytes()).to_hex();
+                (format!("mise env {name}"), format!("blake3:{hash}"))
+            })
+            .collect())
+    }
+
     async fn probe(&self, tool: &str, scope: &Utf8Path) -> Result<String, String> {
         if let Some(e) = self.provisioner.pin_error(scope, Some(tool)) {
             return Err(e.to_owned());
@@ -929,6 +1067,9 @@ impl Engine {
         let mut plan =
             self.provisioner
                 .plan(&self.prepared.root, scope, Some(tool), command, scope)?;
+        let via_mise = self.provisioner.via_mise(scope, Some(tool));
+        self.apply_mise_env(&self.prepared.root, scope, via_mise, &mut plan)
+            .await?;
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
             Ok(out) if out.succeeded() => Ok(version_line(&out)),
@@ -1014,6 +1155,9 @@ impl Engine {
         let mut plan = self
             .provisioner
             .plan(&self.prepared.root, scope, tool, command, scope)?;
+        let via_mise = self.provisioner.via_mise(scope, tool);
+        self.apply_mise_env(&self.prepared.root, scope, via_mise, &mut plan)
+            .await?;
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
             Ok(out) if out.succeeded() => {
@@ -1124,8 +1268,12 @@ impl Engine {
                 Err(e) => return StepsOutcome::error(e, String::new()),
             };
             plan.env.extend(step.env.clone());
-            // Under everything the plan and step set: validation refused any
-            // name either could set, so this only adds.
+            if let Err(e) = self.apply_mise_env(tree, scope, via_mise, &mut plan).await {
+                return StepsOutcome::error(e, String::new());
+            }
+            // Under everything set above. Validation refused any name the
+            // plan or step could set, but not one the mise `[env]` declares:
+            // there the `[env]` wins, as it does under `mise exec`.
             for (name, value) in &self.passed {
                 plan.env
                     .entry(name.clone())
@@ -1542,6 +1690,10 @@ impl Engine {
             with_tools(make(outcome, summary), versions)
         };
 
+        let mise_env = match self.mise_env_key(&def.scope).await {
+            Ok(env) => env,
+            Err(e) => return Some(made(Outcome::Error, e, &versions)),
+        };
         let inputs = self.input_files(def);
         let files = Self::operands(def, &inputs);
         if def.steps.iter().any(|s| s.args.contains(&Arg::Files)) && files.is_empty() {
@@ -1571,7 +1723,7 @@ impl Engine {
                     tool_versions,
                     files,
                     range,
-                    env: self.key_env.clone(),
+                    env: [self.key_env.as_slice(), &mise_env].concat(),
                 },
             )
         };
@@ -1803,6 +1955,7 @@ async fn provision_rust_toolchains(
     prepared: &Prepared,
     provisioner: &Provisioner,
     exec: &dyn Exec,
+    mise_envs: &MiseEnvs,
     timeout: Duration,
 ) -> (BTreeMap<String, String>, Vec<String>) {
     let tracked: BTreeSet<Utf8PathBuf> = prepared.tracked.iter().cloned().collect();
@@ -1825,7 +1978,8 @@ async fn provision_rust_toolchains(
             known.clone()
         } else {
             let result =
-                install_rust_toolchain(prepared, provisioner, exec, timeout, &toolchain).await;
+                install_rust_toolchain(prepared, provisioner, exec, mise_envs, timeout, &toolchain)
+                    .await;
             if let Err(e) = &result {
                 notices.push(e.clone());
             }
@@ -1845,6 +1999,7 @@ async fn install_rust_toolchain(
     prepared: &Prepared,
     provisioner: &Provisioner,
     exec: &dyn Exec,
+    mise_envs: &MiseEnvs,
     timeout: Duration,
     toolchain: &RustToolchain,
 ) -> Result<(), String> {
@@ -1859,6 +2014,15 @@ async fn install_rust_toolchain(
     };
     let mut plan = provisioner
         .plan(&prepared.root, Utf8Path::new("."), Some(tool), command, dir)
+        .map_err(|e| format!("the Rust toolchain could not be provisioned: {e}"))?;
+    mise_envs
+        .apply(
+            (provisioner, exec),
+            (&prepared.root, &prepared.root, dir),
+            provisioner.via_mise(Utf8Path::new("."), Some(tool)),
+            &mut plan,
+        )
+        .await
         .map_err(|e| format!("the Rust toolchain could not be provisioned: {e}"))?;
     plan.timeout = timeout;
     let shown = if dir.as_str().is_empty() {
@@ -1922,12 +2086,6 @@ pub async fn run(
     } else {
         Some(TreeGuard::start(&prepared.root).await)
     };
-    let (toolchain_errors, provisioning) =
-        provision_rust_toolchains(&prepared, &provisioner, exec.as_ref(), options.timeout).await;
-    notices.extend(provisioning);
-    if let Some(guard) = &mut guard {
-        guard.observe("provisioning the Rust toolchains", "").await;
-    }
     let pass = prepared
         .config
         .env
@@ -1935,9 +2093,27 @@ pub async fn run(
         .map(EnvConfig::names)
         .unwrap_or_default();
     let host: Vec<(String, String)> = std::env::vars().collect();
+    let passed = passed_env(host.iter().cloned(), &pass);
+    let mise_envs = MiseEnvs {
+        passed: passed.clone(),
+        ..MiseEnvs::default()
+    };
+    let (toolchain_errors, provisioning) = provision_rust_toolchains(
+        &prepared,
+        &provisioner,
+        exec.as_ref(),
+        &mise_envs,
+        options.timeout,
+    )
+    .await;
+    notices.extend(provisioning);
+    if let Some(guard) = &mut guard {
+        guard.observe("provisioning the Rust toolchains", "").await;
+    }
     let engine = Arc::new(Engine {
-        key_env: keyed_env(host.iter().cloned(), &pass),
-        passed: passed_env(host, &pass),
+        key_env: keyed_env(host, &pass),
+        passed,
+        mise_envs,
         prepared,
         provisioner,
         exec,
