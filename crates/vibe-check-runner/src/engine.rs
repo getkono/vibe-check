@@ -130,7 +130,16 @@
 //! uncommitted. One the command never touched is not blamed on it, and
 //! neither is one it removed, which leaves nothing to commit. They are listed
 //! after the restore, so a file the command only un-ignored, by editing a
-//! clean `.gitignore`, is not blamed either.
+//! clean `.gitignore`, is not blamed either. The cache key of a freshness
+//! check marks which files are untracked, so a pass stored while a generated
+//! file was staged or committed is not served once it is untracked again.
+//!
+//! One limit follows: a generator that writes only when the content differs
+//! never touches the file its first run left, so the first run fails and the
+//! next passes with the file still untracked. Nothing then tells that file
+//! from a developer's notes, and failing on every untracked file would fail
+//! on those too. A fresh checkout does not have the file, so there, as in CI,
+//! the check fails until it is committed.
 //!
 //! What is judged is the working tree. A committed file that an earlier
 //! check regenerated is up to date there, so the freshness command changes
@@ -1069,6 +1078,34 @@ impl Engine {
         out
     }
 
+    /// `files`, hashed, with each untracked one marked, for the cache key of
+    /// a check that rewrites tracked files: it fails on an untracked file it
+    /// would accept once tracked, so the content alone does not key it.
+    /// Untracked files that are not in `files` (those in a submodule) are
+    /// added by path, without reading them.
+    async fn mark_untracked(
+        &self,
+        files: Vec<(Utf8PathBuf, String)>,
+    ) -> Result<Vec<(Utf8PathBuf, String)>, String> {
+        let root = self.prepared.root.clone();
+        let listed =
+            tokio::task::spawn_blocking(move || git::untracked_files_and_in_submodules(&root))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|listed| listed.map_err(|e| e.to_string()))
+                .map_err(|e| {
+                    format!("the untracked files cannot be listed, so nothing ran: {e}")
+                })?;
+        let mut keyed: BTreeMap<Utf8PathBuf, String> = files.into_iter().collect();
+        for path in listed {
+            keyed
+                .entry(path)
+                .and_modify(|hash| *hash = format!("untracked {hash}"))
+                .or_insert_with(|| "untracked".to_owned());
+        }
+        Ok(keyed.into_iter().collect())
+    }
+
     /// Probe a tool once per run and directory it is probed in: present,
     /// and what version, for a check scoped at `scope`.
     async fn tool_version(&self, tool: &str, scope: &Utf8Path) -> Result<String, String> {
@@ -1797,6 +1834,15 @@ impl Engine {
             ),
             Inputs::Uncacheable => (Vec::new(), None),
         });
+        let hashed = match hashed {
+            Some((files, range)) if def.exclusive.as_deref() == Some(WORKTREE_WRITER) => {
+                match self.mark_untracked(files).await {
+                    Ok(files) => Some((files, range)),
+                    Err(e) => return Some(made(Outcome::Error, e, &versions)),
+                }
+            }
+            other => other,
+        };
         let key_for = |tool_versions: Vec<(String, String)>| {
             let (files, range) = hashed.clone()?;
             cache::key(

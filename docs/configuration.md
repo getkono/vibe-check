@@ -334,7 +334,10 @@ passed or failed, vibe-check puts back the files it changed:
   the file is still not committed. Staging it with `git add` is enough for the
   next run to accept it.
 - Untracked files the command did not write, such as your own notes, and ones it
-  removed do not fail the check.
+  removed do not fail the check. So a generator that writes a file only when its
+  content differs fails the run that creates the file, but passes the next local
+  run although the file is still not committed. A fresh checkout, as in CI, does
+  not have the file, and fails there until you commit it.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

@@ -936,6 +936,53 @@ fn a_freshness_command_that_creates_a_file_fails_until_it_is_tracked() {
 }
 
 #[test]
+fn a_freshness_pass_is_not_reused_once_the_file_is_untracked_again() {
+    let mut f = freshness_fixture();
+    f.stubs.add(
+        "gen",
+        "cat source.in > generated.txt\ncat source.in > new.txt",
+    );
+    let args = ["--format", "json"];
+    f.repo.write("new.txt", "the\n");
+    f.repo.git(&["add", "new.txt"]);
+    let staged = f.run(&args);
+    assert_eq!(outcome_of(&staged, "repo.freshness.gen"), "pass");
+    f.repo.git(&["reset", "--quiet"]);
+    let unstaged = f.run(&args);
+    assert_eq!(code(&unstaged), 1, "{}", stdout(&unstaged));
+    assert_eq!(outcome_of(&unstaged, "repo.freshness.gen"), "fail");
+    // Committed, it is tracked as it was when staged.
+    f.repo.commit("build: the new generated file");
+    let committed = f.run(&args);
+    assert_eq!(outcome_of(&committed, "repo.freshness.gen"), "cached");
+    f.repo.git(&["reset", "--quiet", "HEAD~"]);
+    let undone = f.run(&args);
+    assert_eq!(code(&undone), 1, "{}", stdout(&undone));
+    assert_eq!(outcome_of(&undone, "repo.freshness.gen"), "fail");
+}
+
+#[test]
+fn a_freshness_pass_is_not_reused_over_an_untracked_file_in_a_submodule() {
+    let mut lib = TestRepo::init();
+    lib.write("lib.txt", "the\n");
+    lib.commit("chore: base");
+    let mut f = freshness_fixture();
+    f.repo.add_submodule("sub", &lib);
+    f.repo.commit("chore: a submodule");
+    f.stubs
+        .add("gen", "cat source.in > generated.txt\necho x > sub/new");
+    let args = ["--format", "json"];
+    f.repo.write("sub/new", "x\n");
+    f.repo.git(&["-C", "sub", "add", "new"]);
+    let staged = f.run(&args);
+    assert_eq!(outcome_of(&staged, "repo.freshness.gen"), "pass");
+    f.repo.git(&["-C", "sub", "reset", "--quiet"]);
+    let unstaged = f.run(&args);
+    assert_eq!(code(&unstaged), 1, "{}", stdout(&unstaged));
+    assert_eq!(outcome_of(&unstaged, "repo.freshness.gen"), "fail");
+}
+
+#[test]
 fn a_freshness_command_may_create_ignored_files() {
     let mut f = freshness_fixture();
     f.repo.write(".gitignore", "cache/\n");
