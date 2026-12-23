@@ -2,7 +2,9 @@
 //!
 //! For each planned check, in order of the decisions that can apply:
 //!
-//! 1. `--skip` → skipped (local only; rejected in CI before we get here).
+//! 1. `--skip`, or `--changed` and the change does not touch the check →
+//!    skipped (local only; both are rejected in CI before we get here).
+//!    Nothing is run for a skipped check, its toolchain included.
 //! 2. Needs a merge base and has none → error in CI, skipped locally.
 //! 3. A prerequisite did not pass → error.
 //! 4. A Rust check whose toolchain could not be provisioned → error.
@@ -2007,8 +2009,8 @@ impl Engine {
         let id = def.instance_id();
         let make = |outcome, summary: String| CheckResult::new(&id, &def.check, outcome, summary);
 
-        if self.prepared.skip.iter().any(|s| def.selected_by(s)) {
-            return Some(make(Outcome::Skipped, "skipped with --skip".to_owned()));
+        if let Some(why) = self.prepared.skipped(def) {
+            return Some(make(Outcome::Skipped, why));
         }
         if def.needs_base && (self.prepared.merge_base.is_none() || self.head_sha().is_none()) {
             return Some(if self.prepared.ci {
@@ -2406,7 +2408,7 @@ async fn provision_rust_toolchains(
     let mut notices = Vec::new();
     for planned in &prepared.planned {
         let def = &planned.def;
-        if def.ecosystem != Ecosystem::Rust || prepared.skip.iter().any(|s| def.selected_by(s)) {
+        if def.ecosystem != Ecosystem::Rust || prepared.skipped(def).is_some() {
             continue;
         }
         let toolchain = if def.tools().contains(&NIGHTLY_TOOL) {

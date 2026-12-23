@@ -498,6 +498,18 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
     Ok(changes)
 }
 
+/// Every path that differs between `HEAD`, the index and the working tree,
+/// both sides of a rename and untracked files that are not ignored included:
+/// what a commit made now could hold. An uncommitted change git would leave
+/// out of that commit is listed too, since the checks read the working tree.
+///
+/// # Errors
+/// [`GitError`] when git fails or a path is not UTF-8.
+pub fn uncommitted_paths(root: &Utf8Path) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+    let tracked = tracked_changes(root)?.into_iter().map(|(_, path)| path);
+    Ok(tracked.chain(untracked_files(root)?).collect())
+}
+
 /// Put `paths` back to what `commit` records, in the index and the working
 /// tree, skipping each path that git could only write by losing something: one
 /// `commit` does not record as a file (git would have nothing to write), a

@@ -8,6 +8,7 @@
 //! - [`ecosystem`]: detection from the tracked file list;
 //! - [`catalogue`]: every check as data;
 //! - [`plan`]: what runs, and why;
+//! - [`trigger`]: which of it a local change is worth running;
 //! - [`result`]: outcomes, findings, and the exit-code contract;
 //! - [`waiver`]: config and trailer waivers, judged against the head commit's
 //!   date;
@@ -29,5 +30,6 @@ pub mod init;
 pub mod plan;
 pub mod report;
 pub mod result;
+pub mod trigger;
 pub mod waiver;
 pub mod weaken;

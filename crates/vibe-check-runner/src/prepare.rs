@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use vibe_check_core::catalogue;
+use vibe_check_core::catalogue::{self, CheckDef};
 use vibe_check_core::config::{self, Config};
 use vibe_check_core::ecosystem::{Detected, Ecosystem, detect};
 use vibe_check_core::plan::{self, PlanRequest, PlannedCheck};
 use vibe_check_core::report;
 use vibe_check_core::result::Weakening;
+use vibe_check_core::trigger::{self, Change};
 use vibe_check_core::waiver::{DecisionTime, Waivers, parse_trailers};
 use vibe_check_core::weaken;
 
@@ -29,6 +30,8 @@ pub struct Request {
     pub select: Vec<String>,
     /// `--skip` selectors.
     pub skip: Vec<String>,
+    /// `--changed`: run only the checks the change touches. Local only.
+    pub changed: bool,
     /// The process environment, as a snapshot.
     pub env: BTreeMap<String, String>,
 }
@@ -78,6 +81,9 @@ pub struct Prepared {
     pub planned: Vec<PlannedCheck>,
     /// `--skip` selectors, validated.
     pub skip: Vec<String>,
+    /// Under `--changed`, each planned check the change does not touch, by
+    /// instance id, with the reason.
+    pub untouched: BTreeMap<String, String>,
     /// Waivers in force.
     pub waivers: Waivers,
     /// Configuration weakening relative to the merge base.
@@ -86,6 +92,18 @@ pub struct Prepared {
     pub notices: Vec<String>,
     /// Checks that error before they run, by check name, with the reason.
     pub check_errors: BTreeMap<String, String>,
+}
+
+impl Prepared {
+    /// Why the run leaves `def` out, if it does: nothing is run for it, its
+    /// toolchain included.
+    #[must_use]
+    pub fn skipped(&self, def: &CheckDef) -> Option<String> {
+        if self.skip.iter().any(|s| def.selected_by(s)) {
+            return Some("skipped with --skip".to_owned());
+        }
+        self.untouched.get(&def.instance_id()).cloned()
+    }
 }
 
 fn read_config(root: &Utf8Path) -> Result<Config, PrepareError> {
@@ -155,11 +173,18 @@ fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
 /// [`PrepareError::Usage`] for a missing or invalid configuration, an
 /// unconfigured ecosystem, an unknown selector, a `[[rust.leg]]` naming an
 /// unknown package or feature, or one cargo would run without its features, or
-/// `--skip` in CI;
+/// `--skip` or `--changed` in CI;
 /// [`PrepareError::Failure`] when the repository cannot be read.
 pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     let root = request.root.clone();
     let ci = request.is_ci();
+    if request.changed && ci {
+        return Err(PrepareError::Usage(
+            "--changed is for local runs and is rejected when CI is set: it leaves out checks \
+             by a rule that is only approximate"
+                .to_owned(),
+        ));
+    }
     let config = read_config(&root)?;
     let tracked = git::tracked_files(&root).map_err(|e| PrepareError::Failure(e.to_string()))?;
     let detected = detect(
@@ -238,7 +263,20 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
                 .to_owned(),
         ));
     }
-    let all_defs = vibe_check_core::catalogue::build(&config);
+    // Not known is not "nothing": without the change, no check may be left out.
+    let untouched = if request.changed {
+        let paths = git::uncommitted_paths(&root).map_err(|e| {
+            PrepareError::Failure(format!("--changed cannot tell what changed: {e}"))
+        })?;
+        let change = Change {
+            paths: &paths,
+            commits: false,
+        };
+        trigger::untouched(&config, &planned, change)
+    } else {
+        BTreeMap::new()
+    };
+    let all_defs = catalogue::build(&config);
     for skip in &request.skip {
         plan::check_target(&all_defs, "--skip", skip, true)
             .map_err(|e| PrepareError::Usage(e.to_string()))?;
@@ -272,7 +310,9 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     // and a range that cannot be listed blocks the check.
     let mut check_errors = BTreeMap::new();
     if let (Some(mb), Some(h)) = (&merge_base, &head)
-        && defs.iter().any(|d| d.check == "repo.commits")
+        && defs
+            .iter()
+            .any(|d| d.check == "repo.commits" && !untouched.contains_key(&d.instance_id()))
     {
         match exempt_commits(&root, mb, &h.sha) {
             Ok(lines) => notices.extend(lines),
@@ -293,6 +333,7 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
         changed,
         planned,
         skip: request.skip.clone(),
+        untouched,
         waivers,
         weakenings,
         notices,
@@ -380,6 +421,39 @@ mod tests {
         assert!(err.to_string().contains("--skip"), "{err}");
         req.env.insert("CI".into(), "false".into());
         assert!(prepare(&req).is_ok());
+    }
+
+    #[test]
+    fn changed_is_rejected_in_ci_and_reads_the_index_and_the_working_tree() {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        repo.write("moved.toml", "a = 1\n");
+        repo.commit("chore: init");
+        let mut req = request(&repo);
+        req.changed = true;
+        let left_out = |req: &Request| -> Vec<String> {
+            let untouched = prepare(req).unwrap().untouched;
+            untouched.into_keys().collect()
+        };
+        let all = left_out(&req);
+        assert!(all.contains(&"repo.typos".to_owned()), "{all:?}");
+        assert!(all.contains(&"repo.commits".to_owned()), "{all:?}");
+
+        // Untracked, unstaged and staged changes, and a rename's old side.
+        for (change, id) in [
+            (&["add", "--intent-to-add", "run.sh"][..], "repo.shellcheck"),
+            (&["mv", "moved.toml", "moved.txt"][..], "repo.taplo"),
+        ] {
+            repo.write("run.sh", "true\n");
+            assert!(!left_out(&req).contains(&"repo.shellcheck".to_owned()));
+            repo.git(change);
+            assert!(!left_out(&req).contains(&id.to_owned()), "{id}");
+        }
+
+        req.env.insert("CI".into(), "true".into());
+        let err = prepare(&req).unwrap_err();
+        assert!(matches!(err, PrepareError::Usage(_)));
+        assert!(err.to_string().contains("--changed"), "{err}");
     }
 
     #[test]

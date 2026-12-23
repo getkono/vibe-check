@@ -22,6 +22,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ecosystem::Ecosystem;
+use crate::trigger::valid_glob;
 
 /// The file name vibe-check reads, at the repository root.
 pub const FILE_NAME: &str = "vibe-check.toml";
@@ -73,6 +74,10 @@ pub struct Config {
     /// Host environment variables passed through to checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<EnvConfig>,
+    /// Per-check globs that replace the files `run --changed` runs the check
+    /// for. A local convenience: CI refuses `--changed`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub trigger: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// `[env]`: host variables a check may see, beyond the fixed allowlist.
@@ -993,6 +998,9 @@ pub struct Freshness {
     pub name: String,
     /// Program and arguments, already split. Never run through a shell.
     pub command: Vec<String>,
+    /// Globs of the files `run --changed` runs it for. Default: any file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Vec<String>>,
 }
 
 /// The exclusive group a repository command joins.
@@ -1032,6 +1040,9 @@ pub struct RepoCommand {
     /// first keep the order they are listed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<CommandOrder>,
+    /// Globs of the files `run --changed` runs it for. Default: any file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Vec<String>>,
 }
 
 /// `[repo]`.
@@ -1253,6 +1264,7 @@ impl Config {
                 }
             }
         }
+        self.validate_triggers()?;
         for ecosystem in Ecosystem::LANGUAGES {
             for path in self.scope_paths(ecosystem).unwrap_or_default() {
                 if path.is_absolute() || path.components().any(|c| c.as_str() == "..") {
@@ -1291,6 +1303,57 @@ impl Config {
                 return Err(ConfigError::Invalid(format!(
                     "[env] cannot pass `{ENCODED_RUSTFLAGS}` when `rust.rustflags` is set: \
                      cargo would use it instead of the configured flags"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_triggers(&self) -> Result<(), ConfigError> {
+        let mut lists: Vec<(String, &[String])> = Vec::new();
+        for (id, globs) in &self.trigger {
+            // One place each: the entry holds its own, and commits are not
+            // files.
+            let instead = if id.starts_with("repo.command.") || id.starts_with("repo.freshness.") {
+                "set `trigger` on its own entry"
+            } else if id == "repo.commits" {
+                "it checks commits, not files"
+            } else {
+                lists.push((format!("trigger.\"{id}\""), globs));
+                continue;
+            };
+            return Err(ConfigError::Invalid(format!(
+                "[trigger] cannot name `{id}`: {instead}"
+            )));
+        }
+        if let Some(repo) = &self.repo {
+            for (key, name, globs) in repo
+                .command
+                .iter()
+                .map(|c| ("repo.command", &c.name, &c.trigger))
+                .chain(
+                    repo.freshness
+                        .iter()
+                        .map(|f| ("repo.freshness", &f.name, &f.trigger)),
+                )
+            {
+                if let Some(globs) = globs {
+                    lists.push((format!("the `trigger` of {key} `{name}`"), globs));
+                }
+            }
+        }
+        for (what, globs) in lists {
+            if globs.is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "{what} is empty, so `run --changed` would never run the check; list what \
+                     it depends on, or leave it out"
+                )));
+            }
+            if let Some(glob) = globs.iter().find(|g| !valid_glob(g)) {
+                return Err(ConfigError::Invalid(format!(
+                    "{what} holds {glob:?}, which is not a glob vibe-check reads: write a file \
+                     name (`*.rs`) or a path from the root (`docs/**/*.md`), with `*`, `?` and \
+                     `**` as the only wildcards"
                 )));
             }
         }
@@ -1421,6 +1484,32 @@ pub(crate) fn path_components(path: &Utf8Path) -> Vec<Utf8Component<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trigger_that_could_never_match_or_is_in_the_wrong_place_is_refused() {
+        let error = |rest: &str| {
+            Config::parse(&format!("version = 1\n{rest}"))
+                .unwrap_err()
+                .to_string()
+        };
+        let command = "[repo]\n[[repo.command]]\nname = \"a\"\ncommand = [\"a\"]\n";
+        let freshness = "[repo]\n[[repo.freshness]]\nname = \"a\"\ncommand = [\"a\"]\n";
+        for entry in [
+            command,
+            freshness,
+            "[trigger]\n\"rust.test\" = [\"*.rs\"]\n",
+        ] {
+            assert!(Config::parse(&format!("version = 1\n{entry}")).is_ok());
+        }
+        for entry in [command, freshness] {
+            assert!(error(&format!("{entry}trigger = []\n")).contains("is empty"));
+            assert!(error(&format!("{entry}trigger = [\"/a\"]\n")).contains("not a glob"));
+        }
+        assert!(error("[trigger]\n\"rust.test\" = []\n").contains("is empty"));
+        assert!(error("[trigger]\n\"rust.test\" = [\"*.{rs,md}\"]\n").contains("rust.test"));
+        assert!(error("[trigger]\n\"repo.command.a\" = [\"a\"]\n").contains("its own entry"));
+        assert!(error("[trigger]\n\"repo.commits\" = [\"a\"]\n").contains("not files"));
+    }
 
     #[test]
     fn the_sketch_from_the_design_parses() {

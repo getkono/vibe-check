@@ -102,7 +102,7 @@ pub enum PlanError {
         /// The scope it lies inside (`.` for the root).
         scope: Utf8PathBuf,
     },
-    /// A `--check`, `--skip`, waiver or baseline key names nothing.
+    /// A `--check`, `--skip`, waiver, baseline or trigger key names nothing.
     #[error(
         "{origin} names `{target}`, which is not a check this configuration can run; \
          `vibe-check plan` lists the checks"
@@ -182,7 +182,8 @@ fn names_something(defs: &[CheckDef], target: &str, allow_ecosystem: bool) -> bo
             .any(|d| d.check == target || d.instance_id() == target)
 }
 
-/// Reject a selector, waiver target or baseline key that names nothing.
+/// Reject a selector, waiver target, baseline key or trigger key that names
+/// nothing.
 ///
 /// # Errors
 /// [`PlanError::UnknownTarget`] naming `origin`.
@@ -252,6 +253,9 @@ pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
     let all = catalogue::build(config);
     for key in config.baseline.keys() {
         check_target(&all, "a [baseline] key", key, false)?;
+    }
+    for key in config.trigger.keys() {
+        check_target(&all, "a [trigger] key", key, false)?;
     }
     for waiver in &config.waive {
         check_target(&all, "a [[waive]] entry", &waiver.check, false)?;
@@ -604,6 +608,17 @@ mod tests {
             })
             .is_err()
         );
+
+        let config =
+            Config::parse("version = 1\n[trigger]\n\"rust.clipy\" = [\"*.rs\"]\n").unwrap();
+        let err = plan(PlanRequest {
+            config: &config,
+            detected: &Detected::default(),
+            changed: None,
+            select: &[],
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("[trigger]"), "{err}");
     }
 
     #[test]

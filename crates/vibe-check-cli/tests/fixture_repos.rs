@@ -1462,6 +1462,118 @@ fn weakening_the_config_against_the_merge_base_is_surfaced() {
     assert!(stdout(&out).contains("::warning title=vibe-check configuration weakened::"));
 }
 
+/// Rust, one command with a `trigger` and one without, and a stub for every
+/// program a run could start, each appending its name to a file.
+fn changed_fixture() -> Fixture {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"")
+        + "[[repo.command]]\nname = \"any\"\ncommand = [\"gate\"]\n\
+           [[repo.command]]\nname = \"spec\"\ncommand = [\"gate\"]\n\
+           trigger = [\"docs/requirements.md\"]\n\
+           [rust]\ntest = \"cargo\"\ndeny = false\nadvisories = false\n";
+    let mut f = Fixture::new(&config);
+    let log = f.repo.root().join(".git/spawned");
+    for name in ["cargo", "rustup", "typos", "convco", "gate", "mise"] {
+        f.stubs.add(
+            name,
+            &format!("echo {name} >> '{log}'\necho \"{name}-stub 1.0\""),
+        );
+    }
+    f.repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    );
+    f.repo
+        .write("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n");
+    f.repo.write("src/lib.rs", "pub fn f() {}\n");
+    f.repo.write("README.md", "a\n");
+    f.repo.write("docs/requirements.md", "a\n");
+    f.repo.commit("feat: a crate");
+    f
+}
+
+/// Every check of [`changed_fixture`], as `run --changed` left it: whether it
+/// ran, asserting that each it did not run says why.
+fn ran_changed(f: &Fixture, args: &[&str]) -> std::collections::BTreeMap<String, bool> {
+    let mut all = vec!["--changed", "--no-cache", "--format", "json"];
+    all.extend_from_slice(args);
+    let out = f.run(&all);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let results = report["results"].as_array().unwrap();
+    results
+        .iter()
+        .map(|r| {
+            let skipped = r["outcome"] == "skipped";
+            let summary = r["summary"].as_str().unwrap();
+            assert_eq!(summary.contains("untouched by this change"), skipped, "{r}");
+            (r["id"].as_str().unwrap().to_owned(), !skipped)
+        })
+        .collect()
+}
+
+#[test]
+fn changed_runs_only_the_checks_a_staged_edit_touches() {
+    let f = changed_fixture();
+    let ran = |path: &str| -> Vec<String> {
+        f.repo.write(path, "b\n");
+        f.repo.git(&["add", path]);
+        let ran = ran_changed(&f, &[]);
+        f.repo.git(&["reset", "--quiet", "--hard"]);
+        ran.into_iter()
+            .filter_map(|(id, ran)| ran.then_some(id))
+            .collect()
+    };
+    assert_eq!(ran("README.md"), ["repo.command.any", "repo.typos"]);
+    assert_eq!(
+        ran("docs/requirements.md"),
+        ["repo.command.any", "repo.command.spec", "repo.typos"]
+    );
+    assert_eq!(
+        ran("src/lib.rs"),
+        [
+            "repo.command.any",
+            "repo.typos",
+            "rust.clippy",
+            "rust.docs",
+            "rust.fmt",
+            "rust.test"
+        ]
+    );
+}
+
+#[test]
+fn changed_with_nothing_touched_starts_no_tool() {
+    let f = changed_fixture();
+    let log = f.repo.root().join(".git/spawned");
+    let ran = ran_changed(&f, &[]);
+    assert!(ran.len() > 6 && ran.values().all(|ran| !ran), "{ran:?}");
+    assert!(!log.exists(), "{}", std::fs::read_to_string(&log).unwrap());
+    // Through mise too, which `mise env` or an install would start.
+    f.repo.write("README.md", "b\n");
+    let args = [
+        "--changed",
+        "--no-cache",
+        "--check",
+        "rust",
+        "--tools",
+        "mise",
+    ];
+    let out = f.sub(&[&["run"][..], &args].concat());
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(!log.exists(), "{}", std::fs::read_to_string(&log).unwrap());
+    // The stubs do record what a full run starts.
+    f.run(&["--no-cache"]);
+    assert!(std::fs::read_to_string(&log).unwrap().contains("cargo"));
+}
+
+#[test]
+fn changed_is_refused_in_ci() {
+    let f = Fixture::new(TYPOS_ONLY);
+    let out = f.run_ci(&["--changed"]);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("--changed"), "{}", stderr(&out));
+}
+
 #[test]
 fn a_check_needing_a_base_errors_in_ci_and_skips_locally_without_one() {
     let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");

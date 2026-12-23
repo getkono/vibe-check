@@ -79,6 +79,11 @@ pub struct RunArgs {
     /// Skip these checks. Local only: rejected when `CI` is set.
     #[arg(long = "skip", value_name = "ID")]
     pub skip: Vec<String>,
+    /// Run only the checks that uncommitted changes touch, staged or not, by
+    /// each check's trigger. Approximate, so local only: rejected when `CI` is
+    /// set.
+    #[arg(long, conflicts_with = "base")]
+    pub changed: bool,
     /// Compare against this revision (default: `origin/$GITHUB_BASE_REF`,
     /// else the repository's main branch).
     #[arg(long, value_name = "REF")]

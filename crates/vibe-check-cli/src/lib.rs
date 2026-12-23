@@ -175,6 +175,7 @@ async fn run_checks(
         base: args.base.clone(),
         select: args.check.clone(),
         skip: args.skip.clone(),
+        changed: args.changed,
         env: env.clone(),
     };
     let prepared = tokio::task::spawn_blocking(move || prepare::prepare(&request))
@@ -281,8 +282,8 @@ fn prepare_for(
         root,
         base,
         select,
-        skip: Vec::new(),
         env,
+        ..Request::default()
     })?)
 }
 
