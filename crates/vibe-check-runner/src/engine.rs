@@ -771,8 +771,13 @@ fn replaced_rustflags(planned: &[PlannedCheck], host: &[(String, String)]) -> Op
         .find_map(|step| step.env.get(RUSTFLAGS))?;
     let (_, inherited) = host.iter().find(|(name, _)| name == RUSTFLAGS)?;
     (!same_flags(inherited, ' ', flags)).then(|| {
+        let flags = if flags.is_empty() {
+            "no flags".to_owned()
+        } else {
+            format!("`{flags}`")
+        };
         format!(
-            "`rust.rustflags` (`{flags}`) replaced the `RUSTFLAGS` this run was given, for \
+            "`rust.rustflags` ({flags}) replaced the `RUSTFLAGS` this run was given, for \
              the Rust checks and the repository's cargo commands"
         )
     })

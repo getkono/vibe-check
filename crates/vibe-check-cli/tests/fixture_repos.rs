@@ -1720,7 +1720,6 @@ fn a_missing_lockfile_fails_the_cargo_check_and_none_is_written() {
 /// The key under test, as its line in `[rust]`.
 const DENY_WARNINGS: &str = "rustflags = [\"-D\", \"warnings\"]\n";
 
-/// For a crate holding an unused variable:
 /// `rust.test` and `rust.msrv`, and a cargo command that logs the
 /// `RUSTFLAGS` it saw to `flags.log` beside the stubs.
 fn warning_config(rustflags: &str) -> String {
@@ -1731,6 +1730,7 @@ fn warning_config(rustflags: &str) -> String {
     )
 }
 
+/// [`warning_config`] over a crate with an unused variable.
 fn warning_fixture(rustflags: &str) -> Fixture {
     let mut f = Fixture::new(&warning_config(rustflags));
     f.repo.write(".gitignore", "target\n");

@@ -202,7 +202,8 @@ rustflags = ["-D", "warnings"]
   reaches the checks and is in the result-cache key.
 - mise's `[env]` could replace the list. If it sets `RUSTFLAGS` or
   `CARGO_ENCODED_RUSTFLAGS` to other flags, these checks are an error, so
-  remove one of the two.
+  remove one of the two. Do not unset it there either (`RUSTFLAGS = false`):
+  mise does not report that, and the checks it runs would lose the flags.
 - Cargo ignores `build.rustflags` and `target.*.rustflags` in
   `.cargo/config.toml` whenever `RUSTFLAGS` is set. Repeat any you need in the
   list.
