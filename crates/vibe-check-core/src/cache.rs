@@ -64,6 +64,12 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
         Inputs::CommitRange if inputs.range.is_none() => return None,
         _ => {}
     }
+    // When a check starts changes nothing it does, so no field that only says
+    // that is part of the key.
+    let def = CheckDef {
+        start_first: None,
+        ..def.clone()
+    };
     let document = serde_json::json!({
         "v": 2,
         "def": def,
@@ -241,6 +247,26 @@ mod tests {
         let stable = def("rust.fmt", "version = 1\n[rust]\n");
         let nightly = def("rust.fmt", "version = 1\n[rust]\nfmt = \"nightly\"\n");
         assert_ne!(key(&stable, &inputs("a")), key(&nightly, &inputs("a")));
+    }
+
+    #[test]
+    fn the_key_ignores_when_a_repository_command_starts() {
+        let command = |before: &str, order: &str| {
+            let config = format!(
+                "version = 1\n[repo]\n{before}\
+                 [[repo.command]]\nname = \"b\"\ncommand = [\"b\"]\n{order}"
+            );
+            def("repo.command.b", &config)
+        };
+        let other = "[[repo.command]]\nname = \"a\"\ncommand = [\"a\"]\n";
+        let first = "order = \"first\"\n";
+        let base = key(&command("", ""), &inputs("a"));
+        assert!(base.is_some());
+        for (before, position) in [("", 0), (other, 1)] {
+            let marked = command(before, first);
+            assert_eq!(marked.start_first, Some(position));
+            assert_eq!(key(&marked, &inputs("a")), base);
+        }
     }
 
     #[test]

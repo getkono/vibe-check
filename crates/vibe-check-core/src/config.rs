@@ -823,6 +823,14 @@ pub enum CommandGroup {
     Cargo,
 }
 
+/// When a repository command starts among the checks it could run beside.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommandOrder {
+    /// Before every check of its group that is not marked first.
+    First,
+}
+
 /// A repository's own read-only gate: run `command`, pass on exit 0.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -834,6 +842,10 @@ pub struct RepoCommand {
     /// The exclusive group it joins.
     #[serde(default)]
     pub group: CommandGroup,
+    /// When it starts; without it, in no promised order. Commands marked
+    /// first keep the order they are listed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<CommandOrder>,
 }
 
 /// `[repo]`.
@@ -1431,13 +1443,15 @@ until = 2027-01-15
         let parse = |body: &str| Config::parse(&format!("version = 1\n[repo]\n{body}"));
         let config = parse(
             "[[repo.command]]\nname = \"lines\"\ncommand = [\"x\"]\n\
-             [[repo.command]]\nname = \"build-lean\"\ncommand = [\"cargo\", \"build\"]\ngroup = \"cargo\"\n\
+             [[repo.command]]\nname = \"build-lean\"\ncommand = [\"cargo\", \"build\"]\ngroup = \"cargo\"\norder = \"first\"\n\
              [[repo.freshness]]\nname = \"lines\"\ncommand = [\"x\"]\n",
         )
         .unwrap();
         let commands = config.repo.unwrap().command;
         assert_eq!(commands[0].group, CommandGroup::None);
         assert_eq!(commands[1].group, CommandGroup::Cargo);
+        assert_eq!(commands[0].order, None);
+        assert_eq!(commands[1].order, Some(CommandOrder::First));
         for bad in [
             "[[repo.command]]\nname = \"a b\"\ncommand = [\"x\"]\n",
             "[[repo.command]]\nname = \"\"\ncommand = [\"x\"]\n",
@@ -1446,6 +1460,8 @@ until = 2027-01-15
              [[repo.command]]\nname = \"a\"\ncommand = [\"y\"]\n",
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\ngroup = \"js\"\n",
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\nshell = true\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\norder = \"last\"\n",
+            "[[repo.freshness]]\nname = \"a\"\ncommand = [\"x\"]\norder = \"first\"\n",
         ] {
             assert!(parse(bad).is_err(), "{bad:?} parsed");
         }

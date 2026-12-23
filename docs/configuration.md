@@ -373,6 +373,7 @@ result cache keys it on every file in the repository.
 | `repo.command.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.command.<name>`. Unique. |
 | `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
 | `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. |
+| `repo.command.order` | `"first"` | none | `"first"` starts it before every check of its group that is not marked first; see below. |
 
 ```toml
 [[repo.command]]
@@ -380,6 +381,29 @@ name = "build-lean"
 command = ["cargo", "build", "-p", "core", "--no-default-features"]
 group = "cargo"
 ```
+
+Mark a cheap gate `order = "first"` so that it does not wait behind a long
+`cargo test` that shares its group:
+
+```toml
+[[repo.command]]
+name = "arch"
+command = ["cargo", "xtask", "arch"]
+group = "cargo"
+order = "first"
+```
+
+- Commands marked first in one group start in the order the file lists them,
+  and all of them before any other check of that group.
+- With `group = "none"` there is no group to be first in. The command is offered
+  a job before the checks that are not marked, which matters only when there are
+  more checks than `--jobs`.
+- It changes when a check starts, not what must finish before it: prerequisites
+  still come first, and `[[repo.freshness]]` commands still run alone at the end.
+- A failure does not stop the checks after it, and the report is printed once
+  they have all finished.
+- `order` is not part of the check's own cache key. `vibe-check.toml` is, as is
+  every other file in the repository, so editing it runs the command once more.
 
 ## Scopes
 

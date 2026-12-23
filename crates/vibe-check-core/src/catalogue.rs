@@ -16,9 +16,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::Serialize;
 
 use crate::config::{
-    ActionsTool, CommandGroup, Commits, Config, DepsTool, Features, GoLint, JsCheck, JsTest,
-    JsTypecheck, PackageManager, PythonCheck, PythonTest, PythonTypecheck, RepoConfig, RustFmt,
-    RustTest, Scope, ShellTool, TomlTool,
+    ActionsTool, CommandGroup, CommandOrder, Commits, Config, DepsTool, Features, GoLint, JsCheck,
+    JsTest, JsTypecheck, PackageManager, PythonCheck, PythonTest, PythonTypecheck, RepoConfig,
+    RustFmt, RustTest, Scope, ShellTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
 
@@ -457,6 +457,12 @@ pub struct CheckDef {
     /// adding it moved no other check's cache key.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub isolated: bool,
+    /// For a repository command marked `order = "first"`, its position among
+    /// the configuration's commands: it starts before every check of its wave
+    /// and group without one, lowest first. It says when the check runs, not
+    /// what it does, so [`crate::cache::key`] leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_first: Option<usize>,
 }
 
 /// A check tool the project can pin itself, by declaring the package that
@@ -676,6 +682,7 @@ impl Builder {
             solution_steps: Vec::new(),
             project_tool: None,
             isolated: false,
+            start_first: None,
         });
         let last = self.defs.len() - 1;
         &mut self.defs[last]
@@ -1573,7 +1580,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
     // A repository's own read-only gate. Unlike a freshness command it is not
     // a worktree writer, so it runs in the ordinary waves, where the engine's
     // tree guard still errors if it rewrites a tracked file.
-    for cmd in &repo.command {
+    for (position, cmd) in repo.command.iter().enumerate() {
         let mut command = cmd.command.iter();
         let Some(program) = command.next() else {
             continue;
@@ -1594,6 +1601,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             CommandGroup::None => None,
             CommandGroup::Cargo => Some("cargo".to_owned()),
         };
+        def.start_first = cmd.order.map(|CommandOrder::First| position);
     }
     defs.append(&mut b.defs);
 }
