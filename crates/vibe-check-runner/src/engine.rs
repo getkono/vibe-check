@@ -175,7 +175,9 @@ use vibe_check_core::catalogue::{
 use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig, leak_matches};
 use vibe_check_core::ecosystem::Ecosystem;
 use vibe_check_core::plan::PlannedCheck;
-use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
+use vibe_check_core::result::{
+    CheckResult, Finding, Outcome, Report, fingerprint as fingerprint_of, fingerprint_counts,
+};
 
 use crate::cargo_workspace;
 use crate::clock::Stopwatch;
@@ -1019,16 +1021,21 @@ fn judge_leaks(
         Ok(left) => left,
         Err(e) => return StepsOutcome::error(e, ran.log),
     };
-    // The directory's own path is new in every run, so the finding names it
-    // `$TMPDIR`, and a baseline can match it.
+    // Scratch names usually end in something random, and the directory's own
+    // path is new in every run. So the finding calls that `$TMPDIR`, and its
+    // identity is the pattern rather than the name: a baseline matches as
+    // many leftovers of a pattern as the merge base has.
     let mut findings: Vec<Finding> = left
         .iter()
         .filter_map(|name| {
             let pattern = def.test_leaks.iter().find(|p| leak_matches(p, name))?;
             let message =
                 format!("the tests left `$TMPDIR/{name}` behind, which matches `{pattern}`");
-            let rule = Some("rust.test-leaks".to_owned());
-            Some(Finding::new(&def.check, None, None, rule, message))
+            let rule = "rust.test-leaks";
+            let identity = fingerprint_of(&def.check, None, Some(rule), pattern);
+            let mut finding = Finding::new(&def.check, None, None, Some(rule.to_owned()), message);
+            finding.fingerprint = identity;
+            Some(finding)
         })
         .collect();
     if findings.is_empty() {

@@ -221,6 +221,9 @@ machine cannot fail it.
   `[env]` of a cargo configuration file that applies, your own
   `~/.cargo/config.toml` included: the leftovers would go elsewhere. What a
   test, or a nextest setup script, puts anywhere else itself is not seen.
+- Under a [baseline](#baselines), leftovers are counted for each pattern rather
+  than compared by name, since a scratch name usually ends in something random:
+  as many as the merge base leaves are pre-existing, and any more are new.
 
 Removing a pattern relative to the merge base, or replacing it with one that
 matches fewer names, is reported as [weakening](#rules).

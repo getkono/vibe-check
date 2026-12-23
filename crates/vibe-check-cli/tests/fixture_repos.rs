@@ -2059,10 +2059,112 @@ fn a_leftover_already_on_the_merge_base_can_be_baselined() {
         format!("{config}[baseline]\n\"rust.test\" = true\n"),
     );
     f.repo.commit("ci: adopt test-leaks");
-    suite(&f, "touch \"$TMPDIR/sift-1\"");
-    let out = run_in_temp(&f, &["--no-cache", "--base", "master"]);
+    let args = ["--no-cache", "--base", "master"];
+    // A new name every time, as `mktemp` gives.
+    suite(&f, "mktemp -d \"$TMPDIR/sift-XXXXXX\"");
+    let out = run_in_temp(&f, &args);
     assert_eq!(outcome_of(&out, "rust.test"), "pre-existing");
     assert_eq!(left_in_temp(&f), [""; 0]);
+
+    // One more than the merge base leaves is new.
+    f.repo.write("more", "");
+    f.repo.commit("test: leave more");
+    suite(
+        &f,
+        "mktemp -d \"$TMPDIR/sift-XXXXXX\"\n[ ! -e more ] || touch \"$TMPDIR/sift-more\"",
+    );
+    let out = run_in_temp(&f, &args);
+    assert_eq!(outcome_of(&out, "rust.test"), "fail");
+    let result = result_of(&out, "rust.test");
+    let findings = result["findings"].as_array().unwrap();
+    let old = findings.iter().filter(|f| f["pre_existing"] == true);
+    assert_eq!((old.count(), findings.len()), (1, 2), "{result}");
+
+    // Past the cap on findings not every one is compared, so none is excused.
+    suite(
+        &f,
+        "cd \"$TMPDIR\" && seq 5001 | sed 's/^/sift-/' | xargs touch",
+    );
+    let out = run_in_temp(&f, &args);
+    assert_eq!(outcome_of(&out, "rust.test"), "fail");
+    let result = result_of(&out, "rust.test");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("left 5001 path(s)"), "{summary}");
+    assert!(summary.contains("truncated"), "{summary}");
+    assert_eq!(result["findings"].as_array().unwrap().len(), 5000);
+}
+
+#[test]
+fn a_temporary_directory_that_cannot_be_made_read_or_removed_never_passes() {
+    let summary = |out: &Output| result_of(out, "rust.test")["summary"].to_string();
+    // What a suite that replaces its directory with a file leaves.
+    let replaced = "rm -r \"$TMPDIR\"; touch \"$TMPDIR\"";
+    for keys in [
+        "test = \"cargo\"\n",
+        "test = \"cargo\"\ntest-leaks = [\"a-*\"]\n",
+    ] {
+        let f = stub_suite_fixture(keys);
+        let args = ["--no-cache"];
+        suite(&f, replaced);
+        let out = run_in_temp(&f, &args);
+        assert_eq!(outcome_of(&out, "rust.test"), "error", "{}", stdout(&out));
+        assert_eq!(code(&out), 1);
+        let why = if keys.contains("leaks") {
+            "cannot be listed"
+        } else {
+            "cannot be removed"
+        };
+        assert!(summary(&out).contains(why), "{}", summary(&out));
+
+        // A suite that failed keeps its result, and says so as well.
+        suite(&f, &format!("{replaced}; exit 3"));
+        let out = run_in_temp(&f, &args);
+        assert_eq!(outcome_of(&out, "rust.test"), "fail", "{}", stdout(&out));
+        for part in ["exit 3", "cannot be removed"] {
+            assert!(summary(&out).contains(part), "{}", summary(&out));
+        }
+
+        suite(&f, "");
+        let log = f.stubs.dir().join("temps");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_dir_all(caller_temp(&f)).unwrap();
+        let out = run_in_temp(&f, &args);
+        assert_eq!(outcome_of(&out, "rust.test"), "error", "{}", stdout(&out));
+        let why = "no temporary directory";
+        assert!(summary(&out).contains(why), "{}", summary(&out));
+        assert!(!log.exists(), "the tests ran");
+    }
+}
+
+#[test]
+fn a_cargo_env_that_forces_the_temporary_directory_is_an_error_beside_test_leaks() {
+    let mut f = stub_suite_fixture("test = \"cargo\"\ntest-leaks = [\"sift-*\"]\n");
+    let forced = "[env]\nTMPDIR = { value = \"/elsewhere\", force = true }\n";
+    let user = Utf8Path::from_path(f.home.path()).unwrap().join(".cargo");
+    std::fs::create_dir(&user).unwrap();
+    std::fs::write(user.join("config.toml"), forced).unwrap();
+    let forces = |f: &Fixture| {
+        let out = run_in_temp(f, &["--no-cache"]);
+        assert_eq!(outcome_of(&out, "rust.test"), "error", "{}", stdout(&out));
+        let summary = result_of(&out, "rust.test")["summary"].to_string();
+        assert!(summary.contains("config.toml forces `TMPDIR`"), "{summary}");
+    };
+    forces(&f);
+    std::fs::remove_dir_all(user).unwrap();
+    f.repo.write(".cargo/config.toml", forced);
+    f.repo.commit("build: force");
+    forces(&f);
+    assert!(!f.stubs.dir().join("temps").exists(), "the tests ran");
+
+    // Without the key there is nothing to miss.
+    let config = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    f.repo.write(
+        "vibe-check.toml",
+        config.replace("test-leaks = [\"sift-*\"]\n", ""),
+    );
+    f.repo.commit("ci: drop test-leaks");
+    let out = run_in_temp(&f, &["--no-cache"]);
+    assert_eq!(outcome_of(&out, "rust.test"), "pass", "{}", stdout(&out));
 }
 
 #[test]
