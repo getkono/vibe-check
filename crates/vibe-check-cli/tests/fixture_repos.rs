@@ -924,6 +924,86 @@ fn a_stale_file_an_earlier_check_regenerated_still_blocks() {
     assert!(summary.contains("`generated.txt`"), "{summary}");
 }
 
+#[test]
+fn fix_restores_a_stale_file_and_accepts_one_already_regenerated() {
+    let mut f = freshness_fixture();
+    f.repo.write("source.in", "new\n");
+    f.repo.commit("build: change the source, not the output");
+    let args = ["--fix", "--no-cache", "--format", "json"];
+    let out = f.run(&args);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.freshness.gen");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("`generated.txt`"), "{summary}");
+    assert_eq!(f.repo.git(&["status", "--porcelain"]), "");
+
+    // Regenerated before `gen` runs, the file is up to date in the working
+    // tree, and like any other fix it is left there to be committed.
+    f.stubs.add(
+        "typos",
+        &format!("[ \"$1\" = --version ] || cat source.in > generated.txt\n{TYPOS_STUB}"),
+    );
+    let out = f.run(&args);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+    let generated = std::fs::read_to_string(f.repo.root().join("generated.txt")).unwrap();
+    assert_eq!(generated, "new\n");
+}
+
+#[test]
+fn a_freshness_command_that_commits_its_change_is_an_error() {
+    let mut f = freshness_fixture();
+    f.repo.write("source.in", "new\n");
+    f.repo.commit("build: change the source, not the output");
+    f.stubs.add(
+        "gen",
+        "cat source.in > generated.txt\n\
+         git -c user.name=gen -c user.email=gen@example.com -c commit.gpgsign=false \
+         commit --quiet --all --message hidden",
+    );
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.freshness.gen");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("moved `HEAD`"), "{summary}");
+}
+
+#[test]
+fn a_freshness_command_never_runs_over_a_tree_that_cannot_be_read() {
+    // The earlier check breaks the index, so `git status` fails.
+    let f = freshness_fixture();
+    let ran = f.stubs.dir().join("ran");
+    f.stubs.add("gen", &format!("touch '{ran}'"));
+    f.stubs.add(
+        "typos",
+        &format!("[ \"$1\" = --version ] || echo broken > .git/index\n{TYPOS_STUB}"),
+    );
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.freshness.gen");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("so nothing ran"), "{summary}");
+    assert!(!ran.exists(), "the command ran");
+}
+
+#[test]
+fn a_freshness_rewrite_is_undone_while_the_index_is_locked() {
+    // `git commit -a` holds the lock while its pre-commit hook runs.
+    let mut f = freshness_fixture();
+    f.repo.write("source.in", "new\n");
+    f.repo.commit("build: change the source, not the output");
+    let lock = f.repo.root().join(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    let result = result_of(&out, "repo.freshness.gen");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(f.repo.git(&["status", "--porcelain"]), "");
+}
+
 /// `repo.command.lines` runs the repository's own `lines` gate, a stub whose
 /// body each test supplies.
 fn repo_command_fixture(body: &str) -> Fixture {

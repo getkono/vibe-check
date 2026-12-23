@@ -305,6 +305,9 @@ passed or failed, vibe-check puts back the files it changed:
 - A tracked file with no uncommitted changes is restored to `HEAD`, under
   `--fix` too. To fix a stale file, run the command yourself and commit the
   result.
+- The working tree is judged, not the commit. If a fix step regenerated a stale
+  file earlier in a `--fix` run, the check passes and the file is left for you
+  to commit.
 - A tracked file that already had uncommitted changes is never restored, because
   nothing else holds a copy of them. What the command wrote stays, and the
   check fails naming the file.

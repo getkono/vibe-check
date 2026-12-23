@@ -116,6 +116,12 @@
 //! naming it, and so is a `HEAD` it moved. Once a command has left a tracked
 //! file changed, no later pass is cached: it did not run on the files its
 //! key names.
+//!
+//! What is judged is the working tree. A committed file that an earlier
+//! check regenerated is up to date there, so the freshness command changes
+//! nothing and passes. In a plain run [`TREE_CHECK`] names that file. Under
+//! `--fix` nothing does: the rewrite is left for the user to commit, like
+//! every other fix, and a run on the commit without it reports it stale.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2239,6 +2245,46 @@ mod tests {
             edited.settle(repo.root()).unwrap().uncommitted,
             paths(&["sub"])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_or_link_target_changed_over_an_earlier_edit_is_seen() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mut repo = committed(&["script"]);
+        let root = repo.root().to_owned();
+        symlink("first", root.join("link")).unwrap();
+        repo.commit("chore: a link");
+        let point_at = |target: &str| {
+            std::fs::remove_file(root.join("link")).unwrap();
+            symlink(target, root.join("link")).unwrap();
+        };
+        // Both already differ from `HEAD`, so `git status` says the same
+        // before and after; neither target exists.
+        repo.write("script", "mine\n");
+        point_at("mine");
+        let before = BeforeWriter::read(&root).unwrap();
+        assert_eq!(before.settle(&root).unwrap(), Written::default());
+
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(root.join("script"), mode).unwrap();
+        let written = before.settle(&root).unwrap();
+        assert_eq!(written.uncommitted, paths(&["script"]));
+
+        point_at("output");
+        let written = before.settle(&root).unwrap();
+        assert_eq!(written.uncommitted, paths(&["link", "script"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_file_that_cannot_be_read_is_an_error() {
+        // A socket cannot be opened as a file, whoever runs the test.
+        let repo = committed(&["file"]);
+        repo.remove("file");
+        let _socket = std::os::unix::net::UnixListener::bind(repo.root().join("file")).unwrap();
+        let why = tree_state(repo.root()).unwrap_err();
+        assert!(why.contains("cannot read `file`"), "{why}");
     }
 
     #[test]
