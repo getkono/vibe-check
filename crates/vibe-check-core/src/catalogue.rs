@@ -463,6 +463,11 @@ pub struct CheckDef {
     /// what it does, so [`crate::cache::key`] leaves it out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_first: Option<usize>,
+    /// The repository's own line for a repository command, carried to its
+    /// result. Text for the reader alone, so [`crate::cache::key`] leaves it
+    /// out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// A check tool the project can pin itself, by declaring the package that
@@ -683,6 +688,7 @@ impl Builder {
             project_tool: None,
             isolated: false,
             start_first: None,
+            description: None,
         });
         let last = self.defs.len() - 1;
         &mut self.defs[last]
@@ -1601,6 +1607,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             CommandGroup::None => None,
             CommandGroup::Cargo => Some("cargo".to_owned()),
         };
+        def.description.clone_from(&cmd.description);
         def.start_first = cmd.order.map(|CommandOrder::First| position);
     }
     defs.append(&mut b.defs);

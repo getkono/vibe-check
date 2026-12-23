@@ -371,6 +371,7 @@ result cache keys it on every file in the repository.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `repo.command.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.command.<name>`. Unique. |
+| `repo.command.description` | string | none | One line for the reader of the report, shown before the outcome's own explanation in every format, and by `vibe-check plan`. Use it for what the name cannot hold, such as a requirement id. |
 | `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
 | `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. |
 | `repo.command.order` | `"first"` | none | `"first"` starts it before every check of its group that is not marked first; see below. |
@@ -388,6 +389,7 @@ Mark a cheap gate `order = "first"` so that it does not wait behind a long
 ```toml
 [[repo.command]]
 name = "arch"
+description = "D-59: crate edges point one way"
 command = ["cargo", "xtask", "arch"]
 group = "cargo"
 order = "first"
@@ -402,8 +404,9 @@ order = "first"
   still come first, and `[[repo.freshness]]` commands still run alone at the end.
 - A failure does not stop the checks after it, and the report is printed once
   they have all finished.
-- `order` is not part of the check's own cache key. `vibe-check.toml` is, as is
-  every other file in the repository, so editing it runs the command once more.
+- Neither `order` nor `description` is part of the check's own cache key.
+  `vibe-check.toml` is, as is every other file in the repository, so editing it
+  runs the command once more.
 
 ## Scopes
 

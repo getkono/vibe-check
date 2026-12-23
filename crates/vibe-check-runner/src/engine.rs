@@ -2382,6 +2382,9 @@ pub async fn run(
                     ),
                 };
                 result.duration_ms = started.elapsed_ms();
+                // Set here so that no way a check can end leaves it out, a
+                // cached pass included.
+                result.description.clone_from(&planned.def.description);
                 result
             });
             running.push((task.id(), group));
@@ -2407,12 +2410,14 @@ pub async fn run(
     for p in &engine.prepared.planned {
         let id = p.def.instance_id();
         if !outcomes.contains_key(&id) {
-            results.push(CheckResult::new(
+            let mut lost = CheckResult::new(
                 &id,
                 &p.def.check,
                 Outcome::Error,
                 "the check did not report a result",
-            ));
+            );
+            lost.description.clone_from(&p.def.description);
+            results.push(lost);
         }
     }
     results.sort_by(|a, b| a.id.cmp(&b.id));

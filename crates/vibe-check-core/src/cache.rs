@@ -64,10 +64,11 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
         Inputs::CommitRange if inputs.range.is_none() => return None,
         _ => {}
     }
-    // When a check starts changes nothing it does, so no field that only says
-    // that is part of the key.
+    // When a check starts and what a report calls it change nothing it does,
+    // so neither is part of the key.
     let def = CheckDef {
         start_first: None,
+        description: None,
         ..def.clone()
     };
     let document = serde_json::json!({
@@ -250,11 +251,11 @@ mod tests {
     }
 
     #[test]
-    fn the_key_ignores_when_a_repository_command_starts() {
-        let command = |before: &str, order: &str| {
+    fn the_key_ignores_when_a_repository_command_starts_and_its_description() {
+        let command = |before: &str, extra: &str| {
             let config = format!(
                 "version = 1\n[repo]\n{before}\
-                 [[repo.command]]\nname = \"b\"\ncommand = [\"b\"]\n{order}"
+                 [[repo.command]]\nname = \"b\"\ncommand = [\"b\"]\n{extra}"
             );
             def("repo.command.b", &config)
         };
@@ -267,6 +268,9 @@ mod tests {
             assert_eq!(marked.start_first, Some(position));
             assert_eq!(key(&marked, &inputs("a")), base);
         }
+        let described = command("", "description = \"D-59\"\n");
+        assert_eq!(described.description.as_deref(), Some("D-59"));
+        assert_eq!(key(&described, &inputs("a")), base);
     }
 
     #[test]

@@ -232,6 +232,10 @@ pub struct CheckResult {
     pub check: String,
     /// What happened.
     pub outcome: Outcome,
+    /// The repository's own line saying what the check is, where its
+    /// configuration gives one. Shown beside `summary`, never instead of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// One line explaining the outcome.
     pub summary: String,
     /// Findings the tool reported, when its output is structured.
@@ -267,6 +271,7 @@ impl CheckResult {
             id: id.to_owned(),
             check: check.to_owned(),
             outcome,
+            description: None,
             summary: summary.into(),
             findings: Vec::new(),
             log: String::new(),
