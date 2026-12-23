@@ -483,9 +483,49 @@ pub struct RustConfig {
     /// group. Replaces the caller's `RUSTFLAGS`; an empty list means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustflags: Option<Vec<String>>,
+    /// Names a test must not leave in its temporary directory, as patterns
+    /// (`*` any text, `?` one character): `rust.test` and `rust.coverage` fail
+    /// on a top-level entry one matches, after their tests passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_leaks: Vec<String>,
     /// Directories checked as separate workspaces. Default: the root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope: Vec<Scope>,
+}
+
+/// Whether `name` matches `pattern`, an entry of `rust.test-leaks`: `*` is any
+/// text, the empty one included, `?` is one character, and anything else is
+/// itself.
+#[must_use]
+pub fn leak_matches(pattern: &str, name: &str) -> bool {
+    wildcard(pattern, name, |p, n| p == '?' || p == n)
+}
+
+/// [`leak_matches`] with `one` deciding whether a pattern character other
+/// than `*` stands for a character of `text`.
+fn wildcard(pattern: &str, text: &str, one: impl Fn(char, char) -> bool) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    // The last `*` passed and where its text ends so far. Only that one ever
+    // needs to take more, so this never backtracks further.
+    let mut star = None;
+    while t < text.len() {
+        if pattern.get(p) == Some(&'*') {
+            star = Some((p, t));
+            p += 1;
+        } else if pattern.get(p).is_some_and(|&c| one(c, text[t])) {
+            p += 1;
+            t += 1;
+        } else if let Some((at, end)) = star {
+            star = Some((at, end + 1));
+            p = at + 1;
+            t = end + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
 }
 
 impl RustConfig {
@@ -504,6 +544,17 @@ impl RustConfig {
                 return Err(ConfigError::Invalid(format!(
                     "rust.rustflags entry {flag:?} is not one argument: write each argument \
                      as its own entry, without spaces, such as `[\"-D\", \"warnings\"]`"
+                )));
+            }
+        }
+        for pattern in &self.test_leaks {
+            let unsupported =
+                |c: char| matches!(c, '/' | '\\' | '[' | ']' | '{' | '}') || c.is_control();
+            if pattern.is_empty() || pattern.contains(unsupported) {
+                return Err(ConfigError::Invalid(format!(
+                    "rust.test-leaks entry {pattern:?} is not a name pattern: it matches the \
+                     name of a file or directory, with `*` for any text and `?` for one \
+                     character, such as `\"myapp-*\"`"
                 )));
             }
         }
@@ -1351,6 +1402,46 @@ until = 2027-01-15
         for bad in ["-D warnings", "", "-D\\twarnings", "a\\u001fb"] {
             let err = parse(&format!("rustflags = [\"{bad}\"]")).unwrap_err();
             assert!(err.to_string().contains("is not one argument"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_test_leaks_entry_is_a_pattern_for_one_name() {
+        let parse = |entry: &str| {
+            Config::parse(&format!("version = 1\n[rust]\ntest-leaks = ['{entry}']\n"))
+        };
+        for good in ["sift-*", "*", "?", ".tmp*", "a b"] {
+            assert_eq!(parse(good).unwrap().rust.unwrap().test_leaks, [good]);
+        }
+        for bad in ["", "a/b", "/tmp/*", r"a\b", "[ab]", "{a,b}", "a\tb"] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.to_string().contains("rust.test-leaks"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_leak_pattern_matches_a_whole_name() {
+        for (pattern, name) in [
+            ("sift-*", "sift-"),
+            ("sift-*", "sift-leak-1"),
+            ("*", ".hidden"),
+            ("*-?", "a-b-c"),
+            ("a*b*c", "a-b-b-c"),
+            ("a**", "a"),
+            ("?", "é"),
+            ("a?", "a*"),
+        ] {
+            assert!(leak_matches(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [
+            ("sift-*", "a-sift-1"),
+            ("sift-*", "Sift-1"),
+            ("sift", "sift-1"),
+            ("*-?", "a-"),
+            ("a*b", "a-b-c"),
+            ("a.c", "abc"),
+        ] {
+            assert!(!leak_matches(pattern, name), "{pattern} {name}");
         }
     }
 

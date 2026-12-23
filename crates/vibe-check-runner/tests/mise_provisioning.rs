@@ -721,6 +721,22 @@ fn a_temporary_directory_the_mise_env_names_is_the_one_tests_use() {
     let seen = std::fs::read_to_string(&log).unwrap();
     assert!(seen.starts_with("/declared|"), "{seen}");
     assert!(!seen.contains("/vc-"), "{seen}");
+
+    // Leftovers there could be anyone's, so none can be asserted on.
+    std::fs::remove_file(&log).unwrap();
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{CONFIG}test-leaks = [\"a-*\"]\n"),
+    );
+    f.repo.commit("chore: leaks");
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        f.declare_env(&format!(r#"{{"{name}": "/declared"}}"#));
+        let report = f.run();
+        assert_eq!(outcome(&report, "rust.test"), Outcome::Error);
+        let summary = &report.results[0].summary;
+        assert!(summary.contains(&format!("sets `{name}`")), "{summary}");
+    }
+    assert!(!log.exists(), "the tests ran");
 }
 
 #[test]

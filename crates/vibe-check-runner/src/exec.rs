@@ -210,6 +210,30 @@ impl PrivateTemp {
         &self.path
     }
 
+    /// The names of what is directly in it, sorted: none where a test removed
+    /// the directory itself. A name that is not UTF-8 is shown lossily.
+    ///
+    /// # Errors
+    /// Where it cannot be listed, which is not the same as empty.
+    pub fn left(&self) -> Result<Vec<String>, String> {
+        let entries = match self.path.as_std_path().read_dir() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries.and_then(|entries| {
+                entries
+                    .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                    .collect::<std::io::Result<Vec<String>>>()
+            }),
+        };
+        let mut names = entries.map_err(|e| {
+            format!(
+                "the check's temporary directory {} cannot be listed: {e}",
+                self.path
+            )
+        })?;
+        names.sort_unstable();
+        Ok(names)
+    }
+
     /// Remove it with everything in it. A directory a test left without
     /// write permission is made writable first; one that is already gone is
     /// removed.
@@ -699,7 +723,27 @@ mod tests {
         // A test may remove it itself.
         let temp = PrivateTemp::create().unwrap();
         std::fs::remove_dir_all(temp.path()).unwrap();
+        assert_eq!(temp.left(), Ok(Vec::new()));
         temp.remove().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_left_is_listed_by_name_and_a_failed_listing_is_an_error() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let temp = PrivateTemp::create().unwrap();
+        std::fs::create_dir_all(temp.path().join("b/inner")).unwrap();
+        std::fs::write(temp.path().join(".a"), "").unwrap();
+        assert_eq!(temp.left().unwrap(), [".a", "b"]);
+        // Some filesystems refuse a name that is not UTF-8.
+        let odd = temp.path().as_std_path().join(OsStr::from_bytes(b"c\xff"));
+        if std::fs::write(odd, "").is_ok() {
+            assert_eq!(temp.left().unwrap(), [".a", "b", "c\u{fffd}"]);
+        }
+        std::fs::remove_dir_all(temp.path()).unwrap();
+        std::fs::write(temp.path(), "").unwrap();
+        assert!(temp.left().unwrap_err().contains("cannot be listed"));
+        std::fs::remove_file(temp.path()).unwrap();
     }
 
     #[test]

@@ -67,7 +67,10 @@
 //!    temporary directory of its own, shared by its steps and removed when
 //!    they end ([`PrivateTemp`]); one that cannot be made or removed is an
 //!    error. A repository whose mise `[env]` names the temporary directory
-//!    chose one itself, and the check uses that.
+//!    chose one itself, and the check uses that. Under `rust.test-leaks`,
+//!    a suite that passed fails when it left a matching entry there, and a
+//!    directory that cannot be listed is an error; so is one the mise
+//!    `[env]` names, where a leftover could not be told from another's.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -168,7 +171,7 @@ use vibe_check_core::catalogue::{
     Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, RUSTFLAGS, Step, WORKTREE_WRITER,
     instance_id,
 };
-use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig};
+use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig, leak_matches};
 use vibe_check_core::ecosystem::Ecosystem;
 use vibe_check_core::plan::PlannedCheck;
 use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
@@ -949,6 +952,45 @@ impl StepsOutcome {
     }
 }
 
+/// `ran`, a pass of `def`'s steps, judged by the names they `left` in their
+/// temporary directory: a failure with a finding for each that a pattern of
+/// [`CheckDef::test_leaks`] matches, and an error where they are not known.
+fn judge_leaks(
+    def: &CheckDef,
+    ran: StepsOutcome,
+    left: Result<Vec<String>, String>,
+) -> StepsOutcome {
+    let left = match left {
+        Ok(left) => left,
+        Err(e) => return StepsOutcome::error(e, ran.log),
+    };
+    // The directory's own path is new in every run, so the finding names it
+    // `$TMPDIR`, and a baseline can match it.
+    let mut findings: Vec<Finding> = left
+        .iter()
+        .filter_map(|name| {
+            let pattern = def.test_leaks.iter().find(|p| leak_matches(p, name))?;
+            let message =
+                format!("the tests left `$TMPDIR/{name}` behind, which matches `{pattern}`");
+            let rule = Some("rust.test-leaks".to_owned());
+            Some(Finding::new(&def.check, None, None, rule, message))
+        })
+        .collect();
+    if findings.is_empty() {
+        return ran;
+    }
+    let count = findings.len();
+    findings.truncate(parse::MAX_FINDINGS);
+    StepsOutcome {
+        outcome: Outcome::Fail,
+        summary: format!("the tests passed, but left {count} path(s) `rust.test-leaks` matches"),
+        incomplete: count > findings.len(),
+        findings,
+        log: ran.log,
+        failed_at: Some((def.steps.len(), Some(0))),
+    }
+}
+
 /// Why a head failure and a merge-base run cannot be compared finding for
 /// finding, if they cannot.
 fn incomparable(head: &StepsOutcome, base: &StepsOutcome) -> Option<String> {
@@ -1434,7 +1476,16 @@ impl Engine {
         };
         // `mise exec` would set the repository's own over ours, and a command
         // run directly would keep ours: with none of ours, both use it.
-        if declared.is_some() {
+        if let Some(name) = declared {
+            if !def.test_leaks.is_empty() {
+                return StepsOutcome::error(
+                    format!(
+                        "the `[env]` of the repository's mise configuration sets `{name}`, so \
+                         `rust.test-leaks` cannot tell what the tests left: remove one"
+                    ),
+                    String::new(),
+                );
+            }
             return self.run_steps_with(def, fix, tree, files, None).await;
         }
         let temp = match PrivateTemp::create() {
@@ -1444,6 +1495,9 @@ impl Engine {
         let mut ran = self
             .run_steps_with(def, fix, tree, files, Some(temp.path()))
             .await;
+        if ran.outcome == Outcome::Pass && !def.test_leaks.is_empty() {
+            ran = judge_leaks(def, ran, temp.left());
+        }
         let removed = tokio::task::spawn_blocking(move || temp.remove())
             .await
             .unwrap_or_else(|e| Err(format!("the removal did not complete: {e}")));

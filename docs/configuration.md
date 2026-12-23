@@ -161,6 +161,7 @@ Every key is optional once the section exists.
 | `rust.coverage` | integer 0–100 | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. |
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
 | `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
+| `rust.test-leaks` | list of strings | `[]` | Name patterns, such as `["myapp-*"]`, for what tests must not leave in their temporary directory; see [Temporary files](#temporary-files). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
 
 Every Rust check covers every member of the workspace (`--workspace`, which
@@ -194,6 +195,29 @@ what a test forgets to delete does not pile up on the machine.
   vibe-check.
 - If mise's `[env]` sets `TMPDIR`, `TMP` or `TEMP`, the checks use what it sets
   and get no directory of their own.
+
+`rust.test-leaks` makes a leftover a failure:
+
+```toml
+[rust]
+test-leaks = ["myapp-*"]
+```
+
+After the tests pass, any file or directory directly inside that directory
+whose name matches a pattern fails the check, with a finding naming it as
+`$TMPDIR/<name>`. Only this run's tests write there, so another build on the
+machine cannot fail it.
+
+- A pattern matches a whole name, case included: `*` is any text and `?` is one
+  character. An empty pattern, or one holding `/`, `\`, `[`, `]`, `{` or `}`, is
+  an error. `*` also matches what cargo and other tools leave there.
+- The patterns apply to `rust.test` with either runner and to `rust.coverage`,
+  in every scope, and are part of their result-cache key.
+- Tests that failed are reported as they are, without looking for leftovers.
+- Setting `TMPDIR`, `TMP` or `TEMP` in mise's `[env]` beside the key is an
+  error, since the leftovers would go elsewhere. Do not unset them there either
+  (`TMPDIR = false`): mise does not report that, and the leftovers would be
+  missed.
 
 ### Compiler flags
 
