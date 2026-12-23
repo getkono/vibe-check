@@ -76,6 +76,17 @@ until = 2027-01-15
   `\`, `..` or a glob character, with or without mise on PATH. mise
   configuration outside the repository, in your home directory or any
   directory above the repository root, is not applied to checks.
+- **mise's `[env]` reaches every check.** With mise on PATH, every command a
+  check runs sees the environment your mise configuration declares for the
+  directory it runs in, the files `MISE_ENV` selects included. A toolchain you
+  do not pin in mise, such as `cargo`, and your own `repo.command` and
+  `repo.freshness` commands get what `mise env` prints, `PATH` with the tools
+  mise has installed included; nothing is installed for it. For those
+  commands, a variable the check sets itself wins, such as `LC_ALL` or
+  `rust.docs`' `RUSTDOCFLAGS`, and a variable your configuration unsets
+  (`NAME = false`) stays as inherited. The values are part of the result-cache
+  key, as hashes. If mise cannot read the configuration, for example because
+  you have not run `mise trust` on it, the check is an error.
 - **A detected ecosystem needs a section.** If the repository tracks a
   `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` and the matching
   section is missing, vibe-check exits 2 and points at `vibe-check init`. Use

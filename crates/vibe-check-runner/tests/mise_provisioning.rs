@@ -14,6 +14,10 @@
 //! other platforms, and runs the configuration's `postinstall` hook, which
 //! here rewrites a tracked `hk.pkl`. Like mise, it refuses every install
 //! when the repository turns locked mode on and lockfiles are off.
+//!
+//! `mise env` installs nothing and prints the state directory's `env` file,
+//! the environment the configuration declares, or fails as mise does for a
+//! configuration it does not trust where there is an `env-fail` file.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -26,7 +30,7 @@ use vibe_check_core::result::{Outcome, Report};
 use vibe_check_runner::engine::{self, RunOptions};
 use vibe_check_runner::prepare::{self, Request};
 use vibe_check_runner::store::ResultCache;
-use vibe_check_runner::tools::{self, NO_MISE_CONFIG, Provision, Provisioner, ToolMap};
+use vibe_check_runner::tools::{self, NO_MISE_CONFIG, Provision, Provisioner, RepoFiles, ToolMap};
 use vibe_check_testkit::exec::PathExec;
 use vibe_check_testkit::{TestRepo, ToolStubs};
 
@@ -55,6 +59,13 @@ fn mise(state: &Utf8Path) -> String {
     format!(
         r#"echo "mise $* [$MISE_GLOBAL_CONFIG_FILE] [$MISE_SYSTEM_CONFIG_FILE] [$MISE_CEILING_PATHS]" >> {state}/log
 echo "$(pwd -P) $(cd "$MISE_CEILING_PATHS" && pwd -P)" >> {state}/ceilings
+if [ "$1" = env ]; then
+  [ "$2" = --json ] || exit 2
+  [ ! -e {state}/env-fail ] || {{ echo 'mise ERROR Config files in mise.toml are not trusted.' >&2; exit 1; }}
+  echo 'mise WARN  missing: java@temurin-21.0.12+101.0.LTS' >&2
+  if [ -e {state}/env ]; then cat {state}/env; else echo '{{}}'; fi
+  exit 0
+fi
 [ "$1" = exec ] || exit 2
 if grep -q '^locked = true' mise.toml && [ "$MISE_LOCKFILE" = false ] && [ "$MISE_LOCKED" != false ]; then
   echo 'mise ERROR locked mode requires lockfile to be enabled' >&2
@@ -88,6 +99,10 @@ struct Fixture {
     repo: TestRepo,
     stubs: ToolStubs,
     state: tempfile::TempDir,
+    /// The mise environments in force.
+    envs: Vec<String>,
+    /// The checks selected.
+    select: Vec<String>,
 }
 
 impl Fixture {
@@ -116,7 +131,8 @@ impl Fixture {
         stubs.add(
             "cargo",
             &format!(
-                "[ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\" && exit 0\n\
+                "echo \"cargo $* [$PKG_CONFIG_PATH] [$RUSTDOCFLAGS]\" >> {dir}/seen\n\
+                 [ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\" && exit 0\n\
                  [ \"$1\" = test ] && [ -e {dir}/touch ] && echo changed >> \"$(cat {dir}/touch)\"\n\
                  [ \"$1\" = deny ] && [ -e {dir}/deny-fail ] && exit 1\n\
                  exit 0"
@@ -126,7 +142,22 @@ impl Fixture {
             "cargo-deny",
             "[ \"$1\" = \"--version\" ] && echo \"cargo-deny 0.0.0-stub\"\nexit 0",
         );
-        Self { repo, stubs, state }
+        // What the repository's own commands see of the environment.
+        stubs.add(
+            "gate",
+            &format!("echo \"gate [$PKG_CONFIG_PATH] [$MISE_NO_HOOKS]\" >> {dir}/seen\nexit 0"),
+        );
+        stubs.add(
+            "rustup",
+            &format!("echo \"rustup $* [$PKG_CONFIG_PATH]\" >> {dir}/seen\nexit 0"),
+        );
+        Self {
+            repo,
+            stubs,
+            state,
+            envs: Vec::new(),
+            select: vec!["rust".to_owned()],
+        }
     }
 
     fn state(&self) -> &Utf8Path {
@@ -141,6 +172,20 @@ impl Fixture {
             .collect()
     }
 
+    /// Each command that logged the environment it saw.
+    fn seen(&self) -> Vec<String> {
+        std::fs::read_to_string(self.state().join("seen"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The environment `mise env` prints.
+    fn declare_env(&self, json: &str) {
+        std::fs::write(self.state().join("env"), json).unwrap();
+    }
+
     fn run(&self) -> Report {
         self.run_with(ResultCache::new(None))
     }
@@ -153,7 +198,7 @@ impl Fixture {
     fn run_against(&self, cache: ResultCache, base: Option<String>) -> Report {
         let prepared = prepare::prepare(&Request {
             root: self.repo.root().to_owned(),
-            select: vec!["rust".to_owned()],
+            select: self.select.clone(),
             base,
             env: BTreeMap::new(),
             ..Request::default()
@@ -170,7 +215,14 @@ impl Fixture {
             pins,
             self.repo.root(),
         )
-        .unwrap();
+        .unwrap()
+        .resolve_fallbacks(
+            Vec::new(),
+            &self.envs,
+            &RepoFiles {
+                root: self.repo.root(),
+            },
+        );
         let options = RunOptions {
             jobs: 8,
             timeout: Duration::from_secs(60),
@@ -516,4 +568,106 @@ fn a_repository_in_locked_mode_is_an_error_naming_the_conflict() {
         );
     }
     assert_eq!(report.exit_code(), 1, "locked mode is not switched off");
+}
+
+/// A fixture whose only `[env]` is in a file `MISE_ENV=trial` selects, as in
+/// the Beam trial (run 49176337043), with a command of the repository's own.
+fn with_selected_env() -> Fixture {
+    let mut f = Fixture::new(MISE_TOML);
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{CONFIG}[[repo.command]]\nname = \"gate\"\ncommand = [\"gate\"]\n"),
+    );
+    f.repo.write(
+        "mise.trial.toml",
+        "[env]\nPKG_CONFIG_PATH = \"/opt/ffmpeg/lib/pkgconfig\"\n",
+    );
+    f.repo
+        .write("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n");
+    f.repo.commit("chore: trial");
+    f.envs = vec!["trial".to_owned()];
+    f.select.push("repo.command.gate".to_owned());
+    f.declare_env(
+        r#"{"PKG_CONFIG_PATH": "/opt/ffmpeg/lib/pkgconfig", "RUSTDOCFLAGS": "-A warnings"}"#,
+    );
+    f
+}
+
+#[test]
+fn the_repositorys_mise_env_reaches_every_command_mise_does_not_run() {
+    let f = with_selected_env();
+    let report = f.run();
+    for result in &report.results {
+        assert_eq!(result.outcome, Outcome::Pass, "{}: {report:#?}", result.id);
+    }
+    let seen = f.seen();
+    for prefix in [
+        "rustup toolchain install",
+        "cargo --version",
+        "cargo clippy",
+        "cargo test",
+        "gate ",
+    ] {
+        let lines: Vec<&String> = seen.iter().filter(|l| l.starts_with(prefix)).collect();
+        assert!(!lines.is_empty(), "`{prefix}` never ran: {seen:#?}");
+        for line in lines {
+            assert!(line.contains("[/opt/ffmpeg/lib/pkgconfig]"), "{line}");
+        }
+    }
+    // mise's isolation stays on mise's own call.
+    assert!(
+        seen.contains(&"gate [/opt/ffmpeg/lib/pkgconfig] []".to_owned()),
+        "{seen:#?}"
+    );
+    // What a check itself sets wins over the repository's configuration.
+    let doc = seen.iter().find(|l| l.starts_with("cargo doc")).unwrap();
+    assert!(doc.ends_with("[-D warnings]"), "{doc}");
+    // Read, never installed: the unresolvable Java pin fails nothing.
+    let log = f.log();
+    assert!(
+        log.iter().any(|l| l.starts_with("mise env --json")),
+        "{log:#?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.starts_with("mise exec --")),
+        "{log:#?}"
+    );
+}
+
+#[test]
+fn a_mise_env_that_cannot_be_read_is_an_error_and_nothing_runs_without_it() {
+    let f = with_selected_env();
+    std::fs::write(f.state().join("env-fail"), "").unwrap();
+    let report = f.run();
+    assert!(!report.results.is_empty());
+    for result in &report.results {
+        assert_eq!(result.outcome, Outcome::Error, "{}: {report:#?}", result.id);
+        assert!(
+            result.summary.contains("are not trusted"),
+            "{}: {}",
+            result.id,
+            result.summary
+        );
+    }
+    assert_eq!(report.exit_code(), 1);
+    assert!(
+        !f.seen()
+            .iter()
+            .any(|l| l.starts_with("cargo clippy") || l.starts_with("gate")),
+        "{:#?}",
+        f.seen()
+    );
+}
+
+#[test]
+fn a_changed_mise_env_value_misses_the_cache() {
+    let f = with_selected_env();
+    let cache = tempfile::tempdir().unwrap();
+    let cache = Utf8Path::from_path(cache.path()).unwrap().to_owned();
+    let cached = || ResultCache::new(Some(cache.clone()));
+    assert_eq!(outcome(&f.run_with(cached()), "rust.test"), Outcome::Pass);
+    assert_eq!(outcome(&f.run_with(cached()), "rust.test"), Outcome::Cached);
+    // As a template or an untracked `_.file` changes it: no tracked file moves.
+    f.declare_env(r#"{"PKG_CONFIG_PATH": "/opt/ffmpeg-8/lib/pkgconfig"}"#);
+    assert_eq!(outcome(&f.run_with(cached()), "rust.test"), Outcome::Pass);
 }
