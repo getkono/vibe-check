@@ -1611,6 +1611,79 @@ fn the_commit_range_reaches_the_tool() {
     );
 }
 
+/// A convco stand-in for one message on stdin: the scope must match the
+/// `scopeRegex` of the `.convco` in the directory it runs in, as convco reads
+/// it, and otherwise be plain letters.
+const CONVCO_STDIN: &str = r#"for last; do :; done
+[ "$1 $last" = "check --from-stdin" ] || { echo "unexpected: $*" >&2; exit 2; }
+IFS= read -r subject
+scope=$(sed -n 's/^scopeRegex: //p' .convco 2>/dev/null)
+if echo "$subject" | grep -Eq "^[a-z]+(\((${scope:-[a-z]+})\))?: ."; then exit 0; fi
+echo "FAIL  -  not conventional  $subject"; exit 1"#;
+
+/// `vibe-check commit-msg` on a file holding `message`.
+fn commit_msg(f: &Fixture, message: &str) -> (i32, String) {
+    let file = f.repo.root().join(".git/COMMIT_EDITMSG");
+    std::fs::write(&file, message).unwrap();
+    let out = f.sub(&["commit-msg", file.as_str(), "--tools", "path"]);
+    (code(&out), format!("{}{}", stdout(&out), stderr(&out)))
+}
+
+#[test]
+fn commit_msg_applies_the_repositorys_convention_to_one_message() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", CONVCO_STDIN);
+    assert_eq!(commit_msg(&f, "feat(a,b): x\n").0, 1);
+    f.repo.write(".convco", "scopeRegex: [a-z,]+\n");
+    assert_eq!(commit_msg(&f, "feat(a,b): x\n"), (0, String::new()));
+    assert_eq!(
+        commit_msg(&f, "# a comment\n\nfeat(a,b): x\n# another\n").0,
+        0
+    );
+    let (bad, text) = commit_msg(&f, "bad message\n# a comment\n");
+    assert_eq!(bad, 1, "{text}");
+    assert!(text.contains("`bad message`: not conventional"), "{text}");
+    let (empty, text) = commit_msg(&f, "# feat: only a comment\n");
+    assert_eq!(empty, 1, "{text}");
+    assert!(text.contains("empty"), "{text}");
+
+    // Exempt from `repo.commits`, so exempt here, and said so.
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let revert = format!("Revert \"feat: x\"\n\nThis reverts commit {hash}.\n\n# c\n");
+    let (exempt, text) = commit_msg(&f, &revert);
+    assert_eq!(exempt, 0, "{text}");
+    assert!(text.contains("revert template"), "{text}");
+    std::fs::write(f.repo.root().join(".git/MERGE_HEAD"), hash).unwrap();
+    let (merging, text) = commit_msg(&f, "Merge branch 'x'\n");
+    assert_eq!(merging, 0, "{text}");
+    assert!(text.contains("a merge is in progress"), "{text}");
+}
+
+#[test]
+fn commit_msg_that_cannot_judge_the_message_never_passes_it() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    let (missing, text) = commit_msg(&f, "feat: x\n");
+    assert_eq!(missing, 1, "{text}");
+    assert!(text.contains("ERROR") && text.contains("convco"), "{text}");
+    f.stubs
+        .add("convco", "echo 'cannot read .convco' >&2; exit 1");
+    let (broken, text) = commit_msg(&f, "feat: x\n");
+    assert_eq!(broken, 1, "{text}");
+    assert!(
+        text.contains("ERROR") && text.contains("cannot read .convco"),
+        "{text}"
+    );
+    let out = f.sub(&["commit-msg", "no-such-file"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+
+    let off = Fixture::new(TYPOS_ONLY);
+    let (off, text) = commit_msg(&off, "anything\n");
+    assert_eq!(off, 0, "{text}");
+    assert!(text.contains("`repo.commits` is off"), "{text}");
+}
+
 #[test]
 fn a_range_checks_exactly_its_own_commits() {
     let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");

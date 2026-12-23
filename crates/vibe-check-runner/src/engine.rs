@@ -652,7 +652,7 @@ impl Default for RunOptions {
 /// configuration cannot change what a check is; over the inherited
 /// variables and `[env] pass`, as `mise exec` has it.
 #[derive(Default)]
-struct MiseEnvs {
+pub(crate) struct MiseEnvs {
     /// Set on `mise env` itself: a configuration can require or interpolate
     /// a variable `[env]` passes through.
     passed: BTreeMap<String, String>,
@@ -664,6 +664,14 @@ struct MiseEnvs {
 }
 
 impl MiseEnvs {
+    /// None read yet, with `passed` set on `mise env`.
+    pub(crate) fn new(passed: BTreeMap<String, String>) -> Self {
+        Self {
+            passed,
+            ..Self::default()
+        }
+    }
+
     /// The environment for commands run in `dir` of the checkout `tree`,
     /// where `root` is the repository's own.
     ///
@@ -765,7 +773,7 @@ impl MiseEnvs {
     /// leaving every variable it already sets. `via_mise` is whether
     /// vibe-check routed it through mise, which then applies it. A
     /// repository's command that is itself `mise` does too.
-    async fn apply(
+    pub(crate) async fn apply(
         &self,
         run: (&Provisioner, &dyn Exec),
         (root, tree, dir): (&Utf8Path, &Utf8Path, &Utf8Path),
@@ -958,7 +966,7 @@ fn copy_tree(root: &Utf8Path, files: &[Utf8PathBuf], dest: &Utf8Path) -> Result<
 
 /// The last lines of a process's output, stdout read as `format` would
 /// show it to a human.
-fn tail(output: &ProcessOutput, format: OutputFormat) -> String {
+pub(crate) fn tail(output: &ProcessOutput, format: OutputFormat) -> String {
     let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
     let stdout = parse::readable_stdout(format, &output.stdout);
     let stdout = String::from_utf8_lossy(&stdout);
@@ -2542,10 +2550,7 @@ pub async fn run(
     let host: Vec<(String, String)> = std::env::vars().collect();
     let passed = passed_env(host.iter().cloned(), &pass);
     notices.extend(replaced_rustflags(&prepared.planned, &host));
-    let mise_envs = MiseEnvs {
-        passed: passed.clone(),
-        ..MiseEnvs::default()
-    };
+    let mise_envs = MiseEnvs::new(passed.clone());
     let (toolchain_errors, provisioning) = provision_rust_toolchains(
         &prepared,
         &provisioner,

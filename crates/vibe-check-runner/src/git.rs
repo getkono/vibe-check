@@ -397,6 +397,46 @@ fn feed(mut command: Command, args: &[&str], input: &[u8]) -> Result<Vec<u8>, Gi
     Ok(out.stdout)
 }
 
+/// Whether a merge is in progress in the checkout at `root`: the commit being
+/// made will be a merge commit.
+///
+/// # Errors
+/// [`GitError`] when it cannot be told.
+pub fn merging(root: &Utf8Path) -> Result<bool, GitError> {
+    // Asked of git, since a linked worktree keeps its own.
+    let out = run_git(root, &["rev-parse", "--git-path", "MERGE_HEAD"])?;
+    let path = std::str::from_utf8(&out)
+        .map_err(|_| GitError::NonUtf8Path(String::from_utf8_lossy(&out).into_owned()))?;
+    let path = root.join(path.trim_end_matches(['\r', '\n']));
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(GitError::Git(format!("cannot read {path}: {e}"))),
+    }
+}
+
+/// How git's scissors line ends, after the comment character. `git commit
+/// --verbose` writes the diff below it.
+const SCISSORS: &[u8] = b" ------------------------ >8 ------------------------";
+
+/// The commit message git makes of the contents of its message file: without
+/// the scissors line and what follows, comment lines (by the repository's
+/// `core.commentChar`) and surplus blank lines.
+///
+/// # Errors
+/// [`GitError`] when git fails.
+pub fn strip_message(root: &Utf8Path, message: &[u8]) -> Result<Vec<u8>, GitError> {
+    let mut kept = Vec::with_capacity(message.len());
+    for line in message.split_inclusive(|b| *b == b'\n') {
+        let comment = line.trim_ascii_end().strip_suffix(SCISSORS);
+        if comment.is_some_and(|c| !c.is_empty() && !c.contains(&b' ')) {
+            break;
+        }
+        kept.extend_from_slice(line);
+    }
+    raw_git(root, &["stripspace", "--strip-comments"], &kept)
+}
+
 /// Tracked files plus untracked files that are not ignored, sorted.
 ///
 /// # Errors
@@ -1134,6 +1174,40 @@ mod tests {
         std::fs::remove_dir_all(repo.root().join("vendor/lib")).unwrap();
         std::fs::create_dir(repo.root().join("vendor/lib")).unwrap();
         assert_eq!(list(), ["new"]);
+    }
+
+    #[test]
+    fn a_message_is_stripped_as_git_strips_it() {
+        let repo = TestRepo::init();
+        let strip = |text: &str| {
+            String::from_utf8(strip_message(repo.root(), text.as_bytes()).unwrap()).unwrap()
+        };
+        assert_eq!(
+            strip("\n# c\nfeat: x  \n\n\nbody\n# c\n"),
+            "feat: x\n\nbody\n"
+        );
+        assert_eq!(
+            strip("feat: x\n# ------------------------ >8 ------------------------\n+diff\n"),
+            "feat: x\n"
+        );
+        assert_eq!(strip("# only a comment\n"), "");
+        repo.git(&["config", "core.commentChar", ";"]);
+        assert_eq!(strip("; c\n#1 fix\n"), "#1 fix\n");
+    }
+
+    #[test]
+    fn a_merge_in_progress_is_seen_in_the_checkout_that_has_it() {
+        let (repo, base) = diverged();
+        let dir = tempfile::tempdir().unwrap();
+        let at = Utf8Path::from_path(dir.path()).unwrap().join("linked");
+        add_worktree(repo.root(), "HEAD", &at).unwrap();
+        assert!(!merging(repo.root()).unwrap());
+        assert!(!merging(&at).unwrap());
+        let git_dir = repo.git(&["-C", at.as_str(), "rev-parse", "--absolute-git-dir"]);
+        std::fs::write(Utf8Path::new(git_dir.trim()).join("MERGE_HEAD"), base).unwrap();
+        assert!(merging(&at).unwrap());
+        assert!(!merging(repo.root()).unwrap());
+        remove_worktree(repo.root(), &at).unwrap();
     }
 
     #[test]

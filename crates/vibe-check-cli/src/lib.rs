@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use vibe_check_core::catalogue;
+use vibe_check_core::catalogue::{self, CheckDef};
 use vibe_check_core::config::{self, Config};
 use vibe_check_core::ecosystem::{detect, fixture_paths};
 use vibe_check_core::{init, report};
@@ -23,6 +23,7 @@ use vibe_check_runner::cache_spec::{self, SpecRequest};
 use vibe_check_runner::engine::{self, RunOptions};
 use vibe_check_runner::exec::SystemExec;
 use vibe_check_runner::git;
+use vibe_check_runner::message::{self, Verdict};
 use vibe_check_runner::prepare::{self, PrepareError, Prepared, Request};
 use vibe_check_runner::store::{self, ResultCache};
 use vibe_check_runner::tools::{self, Provision, Provisioner, ToolKind, ToolMap};
@@ -118,9 +119,10 @@ fn which_mise(env: &BTreeMap<String, String>) -> bool {
     tools::which("mise", path.as_deref()).is_some()
 }
 
-fn provisioner(
+fn provisioner<'d>(
     mode: ToolsMode,
-    prepared: &Prepared,
+    root: &Utf8Path,
+    defs: impl Iterator<Item = &'d CheckDef>,
     env: &BTreeMap<String, String>,
 ) -> Result<Provisioner, Failure> {
     let map = ToolMap::builtin().map_err(internal)?;
@@ -143,20 +145,16 @@ fn provisioner(
         }
     };
     let envs = tools::mise_environments(&|key| env.get(key).cloned());
-    let files = tools::RepoFiles {
-        root: &prepared.root,
-    };
+    let files = tools::RepoFiles { root };
     // Read under `--tools path` too, so a pin file that cannot be read is
     // refused the same way whatever provides the tools.
     let pins = tools::root_mise_pins(&envs, &files).map_err(Failure::Usage)?;
-    let uses = prepared.planned.iter().flat_map(|planned| {
-        planned
-            .def
-            .tools()
+    let uses = defs.flat_map(|def| {
+        def.tools()
             .into_iter()
-            .map(|tool| (planned.def.scope.clone(), tool.to_owned()))
+            .map(|tool| (def.scope.clone(), tool.to_owned()))
     });
-    Ok(Provisioner::new(mode, map, pins, &prepared.root)
+    Ok(Provisioner::new(mode, map, pins, root)
         .map_err(Failure::Usage)?
         .resolve_fallbacks(uses, &envs, &files))
 }
@@ -182,7 +180,8 @@ async fn run_checks(
     let prepared = tokio::task::spawn_blocking(move || prepare::prepare(&request))
         .await
         .map_err(internal)??;
-    let provisioner = provisioner(args.tools, &prepared, &env)?;
+    let defs = prepared.planned.iter().map(|planned| &planned.def);
+    let provisioner = provisioner(args.tools, &prepared.root, defs, &env)?;
     let cache_dir = if args.no_cache {
         None
     } else {
@@ -271,6 +270,38 @@ fn step_outputs(report: &vibe_check_core::result::Report) -> String {
         })
         .count();
     format!("errored={errored}\nexecuted={executed}\n")
+}
+
+/// `commit-msg`: 0 when the message in `file` passes or is exempt, 1 when it
+/// does not or could not be judged.
+async fn commit_msg(
+    root: &Utf8Path,
+    file: &Utf8Path,
+    tools: ToolsMode,
+    env: &BTreeMap<String, String>,
+) -> Result<u8, Failure> {
+    let config = prepare::read_config(root)?;
+    let message =
+        std::fs::read(file).map_err(|e| Failure::Usage(format!("cannot read {file}: {e}")))?;
+    let defs = catalogue::build(&config);
+    let commits = defs.iter().filter(|def| def.check == "repo.commits");
+    let provisioner = provisioner(tools, root, commits, env)?;
+    match message::check(root, &config, &message, &provisioner, &SystemExec).await {
+        // Quiet, as a hook that has nothing to say should be.
+        Ok(Verdict::Pass) => Ok(exit::EXIT_OK),
+        Ok(Verdict::Exempt(why)) => {
+            print(&format!("commit message not checked: {why}"));
+            Ok(exit::EXIT_OK)
+        }
+        Ok(Verdict::Fail(why)) => {
+            print(&format!("FAIL repo.commits\n{why}"));
+            Ok(exit::EXIT_BLOCKING)
+        }
+        Err(why) => {
+            print(&format!("ERROR repo.commits\n{why}"));
+            Ok(exit::EXIT_BLOCKING)
+        }
+    }
 }
 
 fn prepare_for(
@@ -570,6 +601,10 @@ pub async fn run(cli: Cli) -> Result<u8, Failure> {
         Command::Tools { format } => {
             print(&render_tools(format)?);
             Ok(exit::EXIT_OK)
+        }
+        Command::CommitMsg { file, tools } => {
+            let root = repo_root(repo.repo.as_deref())?;
+            commit_msg(&root, &file, tools, &env).await
         }
         Command::Init { workflow, force } => {
             let root = repo_root(repo.repo.as_deref())?;

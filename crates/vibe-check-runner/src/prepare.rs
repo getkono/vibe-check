@@ -113,7 +113,12 @@ impl Prepared {
     }
 }
 
-fn read_config(root: &Utf8Path) -> Result<Config, PrepareError> {
+/// Read and validate the configuration at `root`.
+///
+/// # Errors
+/// [`PrepareError::Usage`] when there is none or it is invalid,
+/// [`PrepareError::Failure`] when it cannot be read.
+pub fn read_config(root: &Utf8Path) -> Result<Config, PrepareError> {
     let path = root.join(config::FILE_NAME);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

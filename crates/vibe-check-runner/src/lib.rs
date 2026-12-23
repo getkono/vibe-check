@@ -13,6 +13,7 @@
 //! - [`store`]: the on-disk result cache;
 //! - [`prepare`]: everything decided before a check runs;
 //! - [`engine`]: the scheduler and the per-check decision sequence;
+//! - [`message`]: `repo.commits` on one commit message, for a hook;
 //! - [`cache_spec`]: cache paths and keys for CI.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -24,6 +25,7 @@ pub mod engine;
 pub mod exec;
 pub mod git;
 pub mod guard;
+pub mod message;
 pub mod parse;
 pub mod prepare;
 mod project;

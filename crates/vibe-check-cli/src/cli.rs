@@ -125,6 +125,16 @@ pub enum CiCommand {
 pub enum Command {
     /// Run the planned checks (the default).
     Run(RunArgs),
+    /// Check one commit message as `repo.commits` will check the commit: for a
+    /// `commit-msg` hook.
+    CommitMsg {
+        /// The file holding the message, as git passes it to the hook.
+        #[arg(value_name = "FILE")]
+        file: Utf8PathBuf,
+        /// Where tools come from.
+        #[arg(long, value_enum, default_value_t, env = "VIBE_CHECK_TOOLS")]
+        tools: ToolsMode,
+    },
     /// Detect ecosystems and write an explicit `vibe-check.toml`.
     Init {
         /// Also write `.github/workflows/vibe-check.yml`.
@@ -175,6 +185,7 @@ pub struct Cli {
 /// Subcommand names, and the arguments that are answered without one.
 const SUBCOMMANDS: &[&str] = &[
     "run",
+    "commit-msg",
     "init",
     "plan",
     "tools",
@@ -256,6 +267,7 @@ mod tests {
                 "main",
             ],
             vec!["vibe-check", "run", "--changed", "--range", "a..HEAD"],
+            vec!["vibe-check", "commit-msg", ".git/COMMIT_EDITMSG"],
             vec!["vibe-check", "init", "--workflow"],
             vec!["vibe-check", "plan", "--format", "github-matrix"],
             vec!["vibe-check", "tools", "--format", "md"],

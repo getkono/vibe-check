@@ -79,7 +79,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as _};
 
 use crate::clock::Stopwatch;
 
@@ -405,6 +405,8 @@ pub struct ProcessPlan {
     pub env: BTreeMap<String, String>,
     /// Wall-clock limit.
     pub timeout: Duration,
+    /// Standard input; `None` is an empty one.
+    pub stdin: Option<Vec<u8>>,
 }
 
 impl ProcessPlan {
@@ -423,6 +425,7 @@ impl ProcessPlan {
             cwd,
             env,
             timeout: Duration::from_secs(3600),
+            stdin: None,
         }
     }
 
@@ -681,7 +684,11 @@ impl SystemExec {
             .current_dir(plan.cwd.as_std_path())
             .env_clear()
             .envs(&env)
-            .stdin(Stdio::null())
+            .stdin(if plan.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -706,6 +713,15 @@ impl SystemExec {
         // `process_group(0)` made the child the leader of a new group, so its
         // pid is the group id.
         let group = child.id();
+        let input = child.stdin.take().zip(plan.stdin.clone());
+        // Its own task, so a long input cannot deadlock against full output
+        // pipes. Dropping the pipe at the end is what ends the input.
+        let in_task = tokio::spawn(async move {
+            match input {
+                Some((mut pipe, bytes)) => pipe.write_all(&bytes).await,
+                None => Ok(()),
+            }
+        });
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let out_task = tokio::spawn(async move {
@@ -741,6 +757,24 @@ impl SystemExec {
         kill_group(group);
         let (stdout, out_cut) = drain(out_task).await;
         let (stderr, err_cut) = drain(err_task).await;
+        // Bounded like the readers: a process that left the group can hold the
+        // pipe open and never read it. A program that succeeded without
+        // reading what it was given judged something else; one that failed has
+        // already said so.
+        let in_abort = in_task.abort_handle();
+        let written = match tokio::time::timeout(DRAIN_GRACE, in_task).await {
+            Ok(joined) => joined.map_err(std::io::Error::other).flatten(),
+            Err(_) => {
+                in_abort.abort();
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
+        };
+        if let (Err(e), Some(0)) = (written, exit_code) {
+            return Err(ExecError::Spawn {
+                program: plan.program.clone(),
+                detail: format!("it exited 0 without reading its input: {e}"),
+            });
+        }
         Ok(ProcessOutput {
             exit_code,
             stdout,
@@ -988,6 +1022,27 @@ mod tests {
         async fn sh(&self, script: &str) -> ProcessOutput {
             SystemExec.run(&self.plan(script)).await.unwrap()
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plans_stdin_reaches_the_child_and_a_pass_that_ignored_it_is_an_error() {
+        let long = vec![b'a'; 1 << 20];
+        let run = |script: &str, stdin: Option<Vec<u8>>| {
+            let mut plan = ProcessPlan::new(
+                "/bin/sh",
+                vec!["-c".into(), script.into()],
+                Utf8PathBuf::from("/"),
+            );
+            plan.stdin = stdin;
+            async move { SystemExec.run(&plan).await }
+        };
+        assert_eq!(run("cat", None).await.unwrap().stdout, b"");
+        assert_eq!(run("cat", Some(long.clone())).await.unwrap().stdout, long);
+        let err = run("exit 0", Some(long.clone())).await.unwrap_err();
+        assert!(err.to_string().contains("without reading"), "{err}");
+        let failed = run("exit 3", Some(long)).await.unwrap();
+        assert_eq!(failed.exit_code, Some(3));
     }
 
     #[cfg(unix)]
