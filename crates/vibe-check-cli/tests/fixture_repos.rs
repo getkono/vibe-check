@@ -13,7 +13,7 @@
 
 use std::process::{Command, Output};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_testkit::{TestRepo, ToolStubs};
 
 /// Only `repo.typos` runs, so each test controls exactly one check.
@@ -1872,6 +1872,333 @@ fn a_baseline_run_uses_the_heads_rustflags() {
         "{}",
         stdout(&out)
     );
+}
+
+/// A Rust crate whose `cargo` is a stub: every step logs its `$TMPDIR`,
+/// `$TMP` and `$TEMP` to `temps` beside the stubs, then runs [`suite`]'s
+/// script. `keys` are lines of `[rust]`; only the checks they turn on run.
+fn stub_suite_fixture(keys: &str) -> Fixture {
+    let mut f = Fixture::new(&format!(
+        "{TYPOS_ONLY}[rust]\nfmt = false\nclippy = false\ndocs = false\ndeny = false\n\
+         advisories = false\n{keys}"
+    ));
+    f.repo
+        .write("Cargo.toml", "[package]\nname = \"fixture\"\n");
+    f.repo.commit("feat: crate");
+    for tool in ["cargo-nextest", "cargo-llvm-cov"] {
+        f.stubs.add(tool, "echo 'stub 1.0'");
+    }
+    suite(&f, "");
+    std::fs::create_dir(caller_temp(&f)).unwrap();
+    f
+}
+
+/// Make `script` what each cargo step of [`stub_suite_fixture`] does.
+fn suite(f: &Fixture, script: &str) {
+    f.stubs.add(
+        "cargo",
+        &format!(
+            "[ \"$1\" = \"--version\" ] && echo 'cargo 0.0.0-stub' && exit 0\n\
+             echo \"$TMPDIR $TMP $TEMP\" >> \"$(dirname \"$0\")/temps\"\n{script}"
+        ),
+    );
+}
+
+/// The `TMPDIR` the caller of [`run_in_temp`] has.
+fn caller_temp(f: &Fixture) -> Utf8PathBuf {
+    Utf8Path::from_path(f.home.path()).unwrap().join("tmp")
+}
+
+/// A JSON run whose caller has a `TMPDIR` of its own.
+fn run_in_temp(f: &Fixture, args: &[&str]) -> Output {
+    let temp = caller_temp(f);
+    f.run_with(
+        &[args, &["--format", "json"]].concat(),
+        &[("TMPDIR", temp.as_str())],
+    )
+}
+
+/// What is in the caller's temporary directory.
+fn left_in_temp(f: &Fixture) -> Vec<String> {
+    let entries = caller_temp(f).read_dir_utf8().unwrap();
+    entries.map(|e| e.unwrap().file_name().to_owned()).collect()
+}
+
+#[test]
+fn a_test_suite_runs_in_a_temporary_directory_removed_however_it_ends() {
+    let f = stub_suite_fixture("test = \"nextest\"\ncoverage = 80\n");
+    for (script, expected) in [
+        ("touch \"$TMPDIR/left\"", "pass"),
+        ("mkdir -p \"$TMPDIR/a/b\"; chmod 500 \"$TMPDIR/a\"", "pass"),
+        ("touch \"$TMPDIR/left\"; exit 1", "fail"),
+        // The next step then has no cargo to run.
+        ("touch \"$TMPDIR/left\"; rm \"$0\"", "error"),
+    ] {
+        for check in ["rust.test", "rust.coverage"] {
+            suite(&f, script);
+            let out = run_in_temp(&f, &["--no-cache", "--check", check]);
+            assert_eq!(outcome_of(&out, check), expected, "{}", stdout(&out));
+            assert_eq!(left_in_temp(&f), [""; 0], "{check}: {script}");
+        }
+    }
+
+    let log = f.stubs.dir().join("temps");
+    std::fs::remove_file(&log).unwrap();
+    suite(&f, "");
+    run_in_temp(&f, &["--no-cache"]);
+    let seen = std::fs::read_to_string(log).unwrap();
+    let mut dirs = Vec::new();
+    for line in seen.lines() {
+        let named: Vec<&str> = line.split(' ').collect();
+        assert_eq!(named, [named[0]; 3], "{seen}");
+        assert_eq!(Utf8Path::new(named[0]).parent(), Some(&*caller_temp(&f)));
+        dirs.push(named[0]);
+    }
+    // nextest and doctests, then coverage and its two reports.
+    assert_eq!(dirs.len(), 5, "{seen}");
+    dirs.sort_unstable();
+    dirs.dedup();
+    assert_eq!(dirs.len(), 2, "one directory for each check: {seen}");
+}
+
+/// The messages of `id`'s findings.
+fn messages(output: &Output, id: &str) -> Vec<String> {
+    let result = result_of(output, id);
+    // Left out of the document when there are none.
+    let findings = result["findings"].as_array();
+    findings
+        .into_iter()
+        .flatten()
+        .map(|f| f["message"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_crate_whose_test_leaves_a_matching_path_fails_until_it_is_removed() {
+    let mut f = Fixture::new(&warning_config("test-leaks = [\"sift-*\"]\n"));
+    f.repo.write(".gitignore", "target\n");
+    f.repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    f.repo
+        .write("Cargo.lock", STALE_LOCK.replace("0.0.9", "0.1.0"));
+    std::fs::create_dir(caller_temp(&f)).unwrap();
+    let toolchain = Utf8Path::new(env!("CARGO")).parent().unwrap();
+    let path = format!("{toolchain}:{}", f.stubs.path());
+    let temp = caller_temp(&f);
+    let env = [
+        ("PATH", path.as_str()),
+        ("CARGO_NET_OFFLINE", "true"),
+        ("TMPDIR", temp.as_str()),
+    ];
+    for (name, cleanup, expected) in [
+        ("sift-leak-1", "", "fail"),
+        ("sift-leak-1", "std::fs::remove_dir(&dir).unwrap();", "pass"),
+        ("other-1", "", "pass"),
+    ] {
+        f.repo.write(
+            "src/lib.rs",
+            format!(
+                "#[test]\nfn t() {{\n    let dir = std::env::temp_dir().join(\"{name}\");\n    \
+                 std::fs::create_dir(&dir).unwrap();\n    {cleanup}\n}}\n"
+            ),
+        );
+        f.repo.commit("test: scratch");
+        let args = ["--check", "rust.test", "--format", "json"];
+        let out = f.run_with(&args, &env);
+        assert_eq!(outcome_of(&out, "rust.test"), expected, "{}", stdout(&out));
+        let found = messages(&out, "rust.test");
+        if expected == "fail" {
+            assert_eq!(code(&out), 1);
+            assert_eq!(
+                found,
+                ["the tests left `$TMPDIR/sift-leak-1` behind, which matches `sift-*`"]
+            );
+        } else {
+            assert_eq!(found, [""; 0]);
+        }
+        assert_eq!(left_in_temp(&f), [""; 0]);
+    }
+}
+
+#[test]
+fn leftovers_are_judged_for_each_runner_and_for_coverage() {
+    for runner in ["cargo", "nextest"] {
+        let f = stub_suite_fixture(&format!(
+            "test = \"{runner}\"\ncoverage = 80\ntest-leaks = [\"sift-*\", \"x?\"]\n"
+        ));
+        for (script, expected, count) in [
+            ("touch \"$TMPDIR/sift-1\" \"$TMPDIR/x1\"", "fail", 2),
+            (
+                "touch \"$TMPDIR/x\"; mkdir -p \"$TMPDIR/a/sift-1\"",
+                "pass",
+                0,
+            ),
+            // A suite that failed is reported for its own failure.
+            ("touch \"$TMPDIR/sift-1\"; exit 3", "fail", 0),
+        ] {
+            suite(&f, script);
+            let out = run_in_temp(&f, &["--no-cache"]);
+            for check in ["rust.test", "rust.coverage"] {
+                assert_eq!(outcome_of(&out, check), expected, "{}", stdout(&out));
+                assert_eq!(messages(&out, check).len(), count, "{}", stdout(&out));
+            }
+            assert_eq!(left_in_temp(&f), [""; 0]);
+        }
+    }
+}
+
+#[test]
+fn a_leftover_already_on_the_merge_base_can_be_baselined() {
+    let mut f = stub_suite_fixture("test = \"cargo\"\ntest-leaks = [\"sift-*\"]\n");
+    let config = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    f.repo.branch("feature");
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{config}[baseline]\n\"rust.test\" = true\n"),
+    );
+    f.repo.commit("ci: adopt test-leaks");
+    let args = ["--no-cache", "--base", "master"];
+    // A new name every time, as `mktemp` gives.
+    suite(&f, "mktemp -d \"$TMPDIR/sift-XXXXXX\"");
+    let out = run_in_temp(&f, &args);
+    assert_eq!(outcome_of(&out, "rust.test"), "pre-existing");
+    assert_eq!(left_in_temp(&f), [""; 0]);
+
+    // One more than the merge base leaves is new.
+    f.repo.write("more", "");
+    f.repo.commit("test: leave more");
+    suite(
+        &f,
+        "mktemp -d \"$TMPDIR/sift-XXXXXX\"\n[ ! -e more ] || touch \"$TMPDIR/sift-more\"",
+    );
+    let out = run_in_temp(&f, &args);
+    assert_eq!(outcome_of(&out, "rust.test"), "fail");
+    let result = result_of(&out, "rust.test");
+    let findings = result["findings"].as_array().unwrap();
+    let old = findings.iter().filter(|f| f["pre_existing"] == true);
+    assert_eq!((old.count(), findings.len()), (1, 2), "{result}");
+
+    // Past the cap on findings not every one is compared, so none is excused.
+    suite(
+        &f,
+        "cd \"$TMPDIR\" && seq 5001 | sed 's/^/sift-/' | xargs touch",
+    );
+    let out = run_in_temp(&f, &args);
+    assert_eq!(outcome_of(&out, "rust.test"), "fail");
+    let result = result_of(&out, "rust.test");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("left 5001 path(s)"), "{summary}");
+    assert!(summary.contains("truncated"), "{summary}");
+    assert_eq!(result["findings"].as_array().unwrap().len(), 5000);
+}
+
+#[test]
+fn a_temporary_directory_that_cannot_be_made_read_or_removed_never_passes() {
+    let summary = |out: &Output| result_of(out, "rust.test")["summary"].to_string();
+    // What a suite that replaces its directory with a file leaves.
+    let replaced = "rm -r \"$TMPDIR\"; touch \"$TMPDIR\"";
+    for keys in [
+        "test = \"cargo\"\n",
+        "test = \"cargo\"\ntest-leaks = [\"a-*\"]\n",
+    ] {
+        let f = stub_suite_fixture(keys);
+        let args = ["--no-cache"];
+        suite(&f, replaced);
+        let out = run_in_temp(&f, &args);
+        assert_eq!(outcome_of(&out, "rust.test"), "error", "{}", stdout(&out));
+        assert_eq!(code(&out), 1);
+        let why = if keys.contains("leaks") {
+            "cannot be listed"
+        } else {
+            "cannot be removed"
+        };
+        assert!(summary(&out).contains(why), "{}", summary(&out));
+
+        // A suite that failed keeps its result, and says so as well.
+        suite(&f, &format!("{replaced}; exit 3"));
+        let out = run_in_temp(&f, &args);
+        assert_eq!(outcome_of(&out, "rust.test"), "fail", "{}", stdout(&out));
+        for part in ["exit 3", "cannot be removed"] {
+            assert!(summary(&out).contains(part), "{}", summary(&out));
+        }
+
+        suite(&f, "");
+        let log = f.stubs.dir().join("temps");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_dir_all(caller_temp(&f)).unwrap();
+        let out = run_in_temp(&f, &args);
+        assert_eq!(outcome_of(&out, "rust.test"), "error", "{}", stdout(&out));
+        let why = "no temporary directory";
+        assert!(summary(&out).contains(why), "{}", summary(&out));
+        assert!(!log.exists(), "the tests ran");
+    }
+}
+
+#[test]
+fn a_cargo_env_that_forces_the_temporary_directory_is_an_error_beside_test_leaks() {
+    let mut f = stub_suite_fixture("test = \"cargo\"\ntest-leaks = [\"sift-*\"]\n");
+    let forced = "[env]\nTMPDIR = { value = \"/elsewhere\", force = true }\n";
+    let user = Utf8Path::from_path(f.home.path()).unwrap().join(".cargo");
+    std::fs::create_dir(&user).unwrap();
+    std::fs::write(user.join("config.toml"), forced).unwrap();
+    let forces = |f: &Fixture| {
+        let out = run_in_temp(f, &["--no-cache"]);
+        assert_eq!(outcome_of(&out, "rust.test"), "error", "{}", stdout(&out));
+        let summary = result_of(&out, "rust.test")["summary"].to_string();
+        assert!(summary.contains("config.toml forces `TMPDIR`"), "{summary}");
+    };
+    forces(&f);
+    std::fs::remove_dir_all(user).unwrap();
+    f.repo.write(".cargo/config.toml", forced);
+    f.repo.commit("build: force");
+    forces(&f);
+    assert!(!f.stubs.dir().join("temps").exists(), "the tests ran");
+
+    // Without the key there is nothing to miss.
+    let config = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    f.repo.write(
+        "vibe-check.toml",
+        config.replace("test-leaks = [\"sift-*\"]\n", ""),
+    );
+    f.repo.commit("ci: drop test-leaks");
+    let out = run_in_temp(&f, &["--no-cache"]);
+    assert_eq!(outcome_of(&out, "rust.test"), "pass", "{}", stdout(&out));
+}
+
+#[test]
+fn concurrent_runs_see_only_their_own_leftovers() {
+    let keys = "test = \"cargo\"\ntest-leaks = [\"sift-*\"]\n";
+    let fixtures = [stub_suite_fixture(keys), stub_suite_fixture(keys)];
+    // Both share the first's temporary directory, and each waits, within its
+    // suite, until the other has left its path.
+    let shared = caller_temp(&fixtures[0]);
+    let meet = fixtures[0].stubs.dir();
+    for (index, f) in fixtures.iter().enumerate() {
+        let other = 1 - index;
+        suite(
+            f,
+            &format!(
+                "touch \"$TMPDIR/sift-{index}\" {meet}/left-{index}\nn=0\n\
+                 while [ ! -e {meet}/left-{other} ]; do\n\
+                 n=$((n + 1)); [ $n -gt 600 ] && exit 1; sleep 0.1\ndone"
+            ),
+        );
+    }
+    let args = ["--no-cache", "--format", "json"];
+    let run = |f: &Fixture| f.run_with(&args, &[("TMPDIR", shared.as_str())]);
+    let outputs = std::thread::scope(|scope| {
+        let runs = fixtures.each_ref().map(|f| scope.spawn(|| run(f)));
+        runs.map(|r| r.join().unwrap())
+    });
+    for (index, out) in outputs.iter().enumerate() {
+        let found = messages(out, "rust.test");
+        assert_eq!(found.len(), 1, "{}", stdout(out));
+        let own = format!("`$TMPDIR/sift-{index}`");
+        assert!(found[0].contains(&own), "{found:?}");
+    }
+    assert_eq!(left_in_temp(&fixtures[0]), [""; 0]);
 }
 
 /// A `package.json` with a `test` script, so `init` proposes `js.test`.

@@ -4,13 +4,13 @@
 //! request can turn its own checks off. That is allowed — it is how a
 //! repository changes its mind — but it is never silent: every check disabled,
 //! waiver added, baseline widened, ecosystem ignored, compiler flag dropped
-//! (`rust.rustflags`) or host variable passed through (`[env]`) is listed in
-//! the report.
+//! (`rust.rustflags`), leftover pattern dropped (`rust.test-leaks`) or host
+//! variable passed through (`[env]`) is listed in the report.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalogue::{self, RUSTFLAGS};
-use crate::config::Config;
+use crate::config::{Config, leak_covers};
 use crate::result::Weakening;
 
 fn weakening(kind: &str, detail: String) -> Weakening {
@@ -154,6 +154,23 @@ pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
                 ),
             ));
         }
+    }
+
+    // Every check that has the patterns has the same ones, so the first that
+    // runs on both sides and lost any says it for all. One that no longer
+    // runs is listed as disabled.
+    let narrowed = head_defs.iter().find_map(|def| {
+        let old = base_defs
+            .iter()
+            .find(|d| d.instance_id() == def.instance_id())?;
+        let kept = |p: &String| def.test_leaks.iter().any(|new| leak_covers(new, p));
+        (!old.test_leaks.iter().all(kept)).then_some((&old.test_leaks, &def.test_leaks))
+    });
+    if let Some((old, new)) = narrowed {
+        out.push(weakening(
+            "test-leaks-narrowed",
+            format!("`rust.test-leaks` is `{old:?}` on the merge base and `{new:?}` here"),
+        ));
     }
 
     for waiver in &head.waive {
@@ -398,6 +415,49 @@ mod tests {
         assert_eq!(
             details(&deny, &unset)[0].1,
             "`rust.rustflags` is `[\"-D\", \"warnings\"]` on the merge base and unset here"
+        );
+    }
+
+    #[test]
+    fn narrowing_the_leftover_patterns_is_surfaced_once() {
+        let with = |rust: &str| format!("version = 1\n[rust]\ncoverage = 80\n{rust}\n");
+        let list = |patterns: &[&str]| with(&format!("test-leaks = {patterns:?}"));
+        let both = list(&["a-*", "b-*"]);
+        for head in [
+            with(""),
+            list(&[]),
+            list(&["a-*"]),
+            list(&["a-*", "b-1*"]),
+            list(&["a-*", "b-?"]),
+        ] {
+            assert_eq!(kinds(&both, &head), ["test-leaks-narrowed"], "{head}");
+        }
+        for head in [
+            list(&["b-*", "a-*", "c"]),
+            list(&["*"]),
+            list(&["a*", "b*"]),
+        ] {
+            assert!(kinds(&both, &head).is_empty(), "{head}");
+        }
+        assert!(kinds(&with(""), &both).is_empty(), "a new key narrows none");
+        assert_eq!(
+            details(&both, &list(&["a-*"]))[0].1,
+            "`rust.test-leaks` is `[\"a-*\", \"b-*\"]` on the merge base and `[\"a-*\"]` here"
+        );
+
+        // Coverage alone still ran them; with no check left there is nothing
+        // the patterns applied to.
+        let base = with("test = \"none\"\ntest-leaks = [\"a\"]");
+        assert_eq!(
+            kinds(&base, &with("test = \"none\"")),
+            ["test-leaks-narrowed"]
+        );
+        assert!(
+            kinds(
+                "version = 1\n[rust]\ntest = \"none\"\ntest-leaks = [\"a\"]\n",
+                "version = 1\n[rust]\ntest = \"none\"\n"
+            )
+            .is_empty()
         );
     }
 

@@ -93,8 +93,9 @@ until = 2027-01-15
   `ignore` to opt out on purpose.
 - **Weakening is reported.** The file is read from the pull request's head, so
   a pull request can change its own checks. Every check disabled, waiver added,
-  baseline widened, ecosystem ignored, compiler flag dropped or host variable
-  passed through relative to the merge base is listed in the report.
+  baseline widened, ecosystem ignored, compiler flag or leftover pattern
+  dropped, or host variable passed through relative to the merge base is listed
+  in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
@@ -161,6 +162,7 @@ Every key is optional once the section exists.
 | `rust.coverage` | integer 0–100 | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. |
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
 | `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
+| `rust.test-leaks` | list of strings | `[]` | Name patterns, such as `["myapp-*"]`, for what tests must not leave in their temporary directory; see [Temporary files](#temporary-files). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
 
 Every Rust check covers every member of the workspace (`--workspace`, which
@@ -177,6 +179,54 @@ so a check never rewrites `Cargo.lock`. A lockfile that does not match the
 manifests fails the check, and so does a missing one: run
 `cargo update --workspace` (`cargo generate-lockfile` where there is none) and
 commit `Cargo.lock`, for a library too. The failing check's summary says so.
+
+### Temporary files
+
+`rust.test` and `rust.coverage` each run with a temporary directory of their
+own: vibe-check creates it inside the caller's, points `TMPDIR`, `TMP` and
+`TEMP` at it, and removes it when the check ends, whether it passed or not. So
+what a test forgets to delete does not pile up on the machine.
+
+- A directory that cannot be removed, such as one holding another user's files,
+  is an error.
+- Its path is a little longer than the caller's `TMPDIR`. A test that binds a
+  Unix socket in it has about 10 bytes less for the name.
+- A background process that outlives the check, such as an sccache server a
+  test build started, keeps pointing at the removed directory. Start it before
+  vibe-check.
+- If mise's `[env]` sets `TMPDIR`, `TMP` or `TEMP`, the checks use what it sets
+  and get no directory of their own. Tests also miss the directory where mise's
+  `[env]` unsets the variable, or cargo's forces it.
+
+`rust.test-leaks` makes a leftover a failure:
+
+```toml
+[rust]
+test-leaks = ["myapp-*"]
+```
+
+After the tests pass, any file or directory directly inside that directory
+whose name matches a pattern fails the check, with a finding naming it as
+`$TMPDIR/<name>`. Only this run's tests write there, so another build on the
+machine cannot fail it.
+
+- A pattern matches a whole name, case included: `*` is any text and `?` is one
+  character. An empty pattern, or one holding `/`, `\`, `[`, `]`, `{` or `}`, is
+  an error. `*` also matches what cargo and other tools leave there.
+- The patterns apply to `rust.test` with either runner and to `rust.coverage`,
+  in every scope, and are part of their result-cache key.
+- Tests that failed are reported as they are, without looking for leftovers.
+- Beside the key, it is an error to set or unset (`TMPDIR = false`) `TMPDIR`,
+  `TMP` or `TEMP` in mise's `[env]`, or to set one with `force = true` in the
+  `[env]` of a cargo configuration file that applies, your own
+  `~/.cargo/config.toml` included: the leftovers would go elsewhere. What a
+  test, or a nextest setup script, puts anywhere else itself is not seen.
+- Under a [baseline](#baselines), leftovers are counted for each pattern rather
+  than compared by name, since a scratch name usually ends in something random:
+  as many as the merge base leaves are pre-existing, and any more are new.
+
+Removing a pattern relative to the merge base, or replacing it with one that
+matches fewer names, is reported as [weakening](#rules).
 
 ### Compiler flags
 

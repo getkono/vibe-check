@@ -29,6 +29,17 @@
 //! as well; leaving it unset needs neither. vibe-check's own decisions never
 //! read a zone: they compare the head commit's committer date in UTC.
 //!
+//! # Temporary directory
+//!
+//! A check that runs a test suite ([`CheckDef::private_temp`]) gets a
+//! [`PrivateTemp`]: a fresh directory under the caller's own temporary
+//! directory, named by each of [`TEMP_VARS`] and removed when the check ends,
+//! however it ends. What is in it was left by that check, so a concurrent run
+//! or another checkout is never blamed for it. Its path is not in the
+//! result-cache key, as the caller's `TMPDIR` is not.
+//!
+//! [`CheckDef::private_temp`]: vibe_check_core::catalogue::CheckDef::private_temp
+//!
 //! # Git signing
 //!
 //! A test suite that runs `git commit` reads the developer's global git
@@ -60,7 +71,7 @@
 //! The result-cache key hashes only what is inherited, so none of this enters
 //! it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write as _;
 use std::process::Stdio;
@@ -161,6 +172,184 @@ pub const NOT_KEYED: &[&str] = &[
     "https_proxy",
     "no_proxy",
 ];
+
+/// The variables a program finds its temporary directory in: `TMPDIR` on
+/// Unix, `TMP` and `TEMP` on Windows. All three are set everywhere, since
+/// some runtimes read the Windows names on Unix as well.
+pub const TEMP_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+
+/// A temporary directory of one check's own. [`Self::remove`] takes it away
+/// and says whether that worked; dropping it removes what it can.
+#[derive(Debug)]
+pub struct PrivateTemp {
+    dir: tempfile::TempDir,
+    path: Utf8PathBuf,
+}
+
+impl PrivateTemp {
+    /// A new, empty directory in the caller's temporary directory. Its name
+    /// is short, because a Unix socket's path may hold about 100 bytes, and
+    /// does not start with a dot, which some tools skip.
+    ///
+    /// # Errors
+    /// Where it cannot be made, or its path is not UTF-8.
+    pub fn create() -> Result<Self, String> {
+        let dir = tempfile::Builder::new()
+            .prefix("vc-")
+            .tempdir()
+            .map_err(|e| format!("no temporary directory: {e}"))?;
+        let path = Utf8Path::from_path(dir.path())
+            .ok_or_else(|| "temporary directory is not UTF-8".to_owned())?
+            .to_owned();
+        Ok(Self { dir, path })
+    }
+
+    /// Where it is.
+    #[must_use]
+    pub fn path(&self) -> &Utf8Path {
+        &self.path
+    }
+
+    /// The names of what is directly in it, sorted: none where a test removed
+    /// the directory itself. A name that is not UTF-8 is shown lossily.
+    ///
+    /// # Errors
+    /// Where it cannot be listed, which is not the same as empty.
+    pub fn left(&self) -> Result<Vec<String>, String> {
+        let entries = match self.path.as_std_path().read_dir() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries.and_then(|entries| {
+                entries
+                    .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                    .collect::<std::io::Result<Vec<String>>>()
+            }),
+        };
+        let mut names = entries.map_err(|e| {
+            format!(
+                "the check's temporary directory {} cannot be listed: {e}",
+                self.path
+            )
+        })?;
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    /// Remove it with everything in it. A directory a test left without
+    /// write permission is made writable first; one that is already gone is
+    /// removed.
+    ///
+    /// # Errors
+    /// Where something in it cannot be removed.
+    pub fn remove(self) -> Result<(), String> {
+        let removed = || match std::fs::remove_dir_all(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        let result = removed().or_else(|_| {
+            make_writable(&self.path);
+            removed()
+        });
+        // Nothing is left for the drop to do, or nothing it could.
+        drop(self.dir);
+        result.map_err(|e| {
+            format!(
+                "the check's temporary directory {} cannot be removed: {e}",
+                self.path
+            )
+        })
+    }
+}
+
+/// Let the owner list and empty `dir` and each directory below it, following
+/// no link. What cannot be changed is left for the removal to report.
+fn make_writable(dir: &Utf8Path) {
+    if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    for entry in dir.as_std_path().read_dir().into_iter().flatten().flatten() {
+        if let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) {
+            make_writable(&path);
+        }
+    }
+}
+
+/// Cargo's home directory as `env` names it: `CARGO_HOME`, or `.cargo` in the
+/// user's home.
+#[must_use]
+pub fn cargo_home(env: &[(String, String)]) -> Option<Utf8PathBuf> {
+    let named = |name: &str| {
+        let value = env.iter().find(|(k, v)| k == name && !v.is_empty());
+        value.map(|(_, v)| Utf8PathBuf::from(v))
+    };
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    named("CARGO_HOME").or_else(|| named(home).map(|home| home.join(".cargo")))
+}
+
+/// The cargo configuration file whose `[env]` forces one of [`TEMP_VARS`] on
+/// the programs cargo runs in `dir`, and which one: `force = true` replaces
+/// what cargo itself was given, and without it cargo keeps that. Read as
+/// cargo finds them: in `.cargo` of `dir` and of each directory above it,
+/// then in `cargo_home`, each with the files it `include`s.
+///
+/// # Errors
+/// Where one cannot be read or is not TOML.
+pub fn cargo_forced_temp(
+    dir: &Utf8Path,
+    cargo_home: Option<&Utf8Path>,
+) -> Result<Option<(Utf8PathBuf, &'static str)>, String> {
+    // The real path, whose parents are those cargo sees.
+    let real = dir
+        .canonicalize_utf8()
+        .map_err(|e| format!("cannot resolve {dir}: {e}"))?;
+    // The last first, as they are popped from the end; the order only decides
+    // which file is named.
+    let mut pending: Vec<Utf8PathBuf> = real
+        .ancestors()
+        .map(|at| at.join(".cargo"))
+        .chain(cargo_home.map(|home| real.join(home)))
+        .flat_map(|at| [at.join("config.toml"), at.join("config")])
+        .collect();
+    pending.reverse();
+    let mut seen = BTreeSet::new();
+    while let Some(file) = pending.pop() {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let failed = |why: &str| format!("cannot read cargo's configuration {file}: {why}");
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failed(&e.to_string())),
+        };
+        let table: toml::Table = text.parse().map_err(|_| failed("it is not TOML"))?;
+        let forced = table.get("env").and_then(toml::Value::as_table);
+        for (name, value) in forced.into_iter().flatten() {
+            let same =
+                |var: &&str| name == *var || (cfg!(windows) && name.eq_ignore_ascii_case(var));
+            if value.get("force").and_then(toml::Value::as_bool) == Some(true)
+                && let Some(var) = TEMP_VARS.into_iter().find(same)
+            {
+                return Ok(Some((file, var)));
+            }
+        }
+        let includes = match table.get("include") {
+            Some(toml::Value::Array(entries)) => entries.iter().collect(),
+            Some(entry) => vec![entry],
+            None => Vec::new(),
+        };
+        let beside = file.parent().unwrap_or(&real);
+        pending.extend(includes.into_iter().filter_map(|entry| {
+            let path = entry.as_str().or_else(|| entry.get("path")?.as_str())?;
+            Some(beside.join(path))
+        }));
+    }
+    Ok(None)
+}
 
 /// Git configuration that turns commit and tag signing off, ending the global
 /// config a check sees when the host signs, so a check never needs the
@@ -580,6 +769,118 @@ mod tests {
             env.keys().map(String::as_str).collect::<Vec<_>>(),
             ["LC_ALL", "MISE_DATA_DIR", "PATH"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_temporary_directory_is_removed_whatever_is_left_in_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let outside = tempfile::tempdir().unwrap();
+        let outside = Utf8Path::from_path(outside.path()).unwrap();
+        std::fs::set_permissions(outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let temp = PrivateTemp::create().unwrap();
+        let path = temp.path().to_owned();
+        let locked = path.join("a/locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        std::fs::write(locked.join("inner/file"), "x").unwrap();
+        std::os::unix::fs::symlink(outside, path.join("a/link")).unwrap();
+        for dir in [locked.join("inner"), locked] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        temp.remove().unwrap();
+        assert!(path.symlink_metadata().is_err());
+        let mode = outside.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o500, "a link out of it is not followed");
+
+        // A test may remove it itself.
+        let temp = PrivateTemp::create().unwrap();
+        std::fs::remove_dir_all(temp.path()).unwrap();
+        assert_eq!(temp.left(), Ok(Vec::new()));
+        temp.remove().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_left_is_listed_by_name_and_a_failed_listing_is_an_error() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let temp = PrivateTemp::create().unwrap();
+        std::fs::create_dir_all(temp.path().join("b/inner")).unwrap();
+        std::fs::write(temp.path().join(".a"), "").unwrap();
+        assert_eq!(temp.left().unwrap(), [".a", "b"]);
+        // Some filesystems refuse a name that is not UTF-8.
+        let odd = temp.path().as_std_path().join(OsStr::from_bytes(b"c\xff"));
+        if std::fs::write(odd, "").is_ok() {
+            assert_eq!(temp.left().unwrap(), [".a", "b", "c\u{fffd}"]);
+        }
+        std::fs::remove_dir_all(temp.path()).unwrap();
+        std::fs::write(temp.path(), "").unwrap();
+        assert!(temp.left().unwrap_err().contains("cannot be listed"));
+        std::fs::remove_file(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn a_cargo_config_that_forces_the_temporary_directory_is_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let root = root.canonicalize_utf8().unwrap();
+        let (scope, home) = (root.join("repo/crates/a"), root.join("home"));
+        for dir in [&scope.join(".cargo"), &root.join("repo/.cargo"), &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let find = || cargo_forced_temp(&scope, Some(&home));
+        assert_eq!(find(), Ok(None));
+
+        let forced = "[env]\nTMP = { value = \"/x\", force = true }\n";
+        for at in [
+            "repo/crates/a/.cargo/config.toml",
+            "repo/.cargo/config.toml",
+            "repo/.cargo/config",
+            "home/config.toml",
+        ] {
+            let file = root.join(at);
+            std::fs::write(&file, forced).unwrap();
+            assert_eq!(find(), Ok(Some((file.clone(), "TMP"))));
+            // Cargo keeps what it was given over each of these.
+            for kept in [
+                "[env]\nTMP = \"/x\"\nTEMP = { value = \"/x\", force = false }\n",
+                "[env]\nOTHER = { value = \"/x\", force = true }\n",
+                "[build]\njobs = 1\n",
+            ] {
+                std::fs::write(&file, kept).unwrap();
+                assert_eq!(find(), Ok(None), "{kept}");
+            }
+            std::fs::write(&file, "[env").unwrap();
+            assert!(find().unwrap_err().contains(file.as_str()));
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        let config = root.join("repo/.cargo/config.toml");
+        let included = root.join("repo/.cargo/more.toml");
+        std::fs::write(&included, format!("include = \"config.toml\"\n{forced}")).unwrap();
+        for include in [
+            "\"more.toml\"",
+            "[\"gone.toml\", \"more.toml\"]",
+            "[{ path = \"more.toml\", optional = true }]",
+        ] {
+            std::fs::write(&config, format!("include = {include}\n")).unwrap();
+            assert_eq!(find(), Ok(Some((included.clone(), "TMP"))), "{include}");
+        }
+        // A cycle ends.
+        std::fs::write(&included, "include = \"config.toml\"\n").unwrap();
+        assert_eq!(find(), Ok(None));
+    }
+
+    #[test]
+    fn cargos_home_is_its_variable_or_in_the_users_home() {
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let user = (home.to_owned(), "/u".to_owned());
+        let set = |value: &str| ("CARGO_HOME".to_owned(), value.to_owned());
+        let of_user = Some(Utf8Path::new("/u").join(".cargo"));
+        assert_eq!(cargo_home(&[user.clone(), set("/c")]), Some("/c".into()));
+        assert_eq!(cargo_home(&[user.clone(), set("")]), of_user);
+        assert_eq!(cargo_home(&[user]), of_user);
+        assert_eq!(cargo_home(&[]), None);
     }
 
     #[test]

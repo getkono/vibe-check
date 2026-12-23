@@ -473,6 +473,20 @@ pub struct CheckDef {
     /// adding it moved no other check's cache key.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub isolated: bool,
+    /// Whether the steps run with a temporary directory of the check's own,
+    /// made for it and removed after it: for the checks that run a test
+    /// suite, whose leftovers would otherwise pile up in the caller's. Left
+    /// out of the serialized form when `false`, so adding it moved no other
+    /// check's cache key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private_temp: bool,
+    /// The patterns of `rust.test-leaks`: with [`Self::private_temp`], what
+    /// fails the check when its steps passed and left an entry one of them
+    /// matches ([`crate::config::leak_matches`]) in that directory. Left out
+    /// of the serialized form when empty, so adding it moved no other
+    /// check's cache key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub test_leaks: Vec<String>,
     /// For a repository command marked `order = "first"`, its position among
     /// the configuration's commands: it starts before every check of its wave
     /// and group without one, lowest first. It says when the check runs, not
@@ -703,6 +717,8 @@ impl Builder {
             solution_steps: Vec::new(),
             project_tool: None,
             isolated: false,
+            private_temp: false,
+            test_leaks: Vec::new(),
             start_first: None,
             description: None,
         });
@@ -1069,6 +1085,10 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
         }
         for def in &mut b.defs {
             set_rustflags(config, def);
+            if matches!(def.check.as_str(), "rust.test" | "rust.coverage") {
+                def.private_temp = true;
+                def.test_leaks.clone_from(&rust.test_leaks);
+            }
         }
         defs.append(&mut b.defs);
     }
@@ -1670,6 +1690,7 @@ pub fn every_variant() -> Vec<CheckDef> {
         coverage: Some(80),
         unused_deps: true,
         rustflags: None,
+        test_leaks: Vec::new(),
         scope: Vec::new(),
     };
     let js = |package_manager| JsConfig {
@@ -2118,6 +2139,49 @@ group = "cargo"
             crate::cache::key(def, &crate::cache::KeyInputs::default()).unwrap()
         };
         assert_ne!(key(""), key("rustflags = [\"-D\", \"warnings\"]\n"));
+    }
+
+    #[test]
+    fn test_leaks_reach_the_checks_that_run_tests_and_key_their_results() {
+        for runner in ["cargo", "nextest"] {
+            let build = |leaks: &str| {
+                build(
+                    &Config::parse(&format!(
+                        "version = 1\n[rust]\ntest = \"{runner}\"\ncoverage = 80\n\
+                         msrv = true\n{leaks}[go]\n[repo]\n"
+                    ))
+                    .unwrap(),
+                )
+            };
+            let keys = |leaks: &str| -> Vec<Option<String>> {
+                build(leaks)
+                    .iter()
+                    .filter(|def| {
+                        let runs_tests = ["rust.test", "rust.coverage"].contains(&&*def.check);
+                        assert_eq!(def.private_temp, runs_tests, "{}", def.check);
+                        assert_eq!(
+                            !def.test_leaks.is_empty(),
+                            runs_tests && !leaks.is_empty(),
+                            "{}",
+                            def.check
+                        );
+                        runs_tests
+                    })
+                    .map(|def| crate::cache::key(def, &crate::cache::KeyInputs::default()))
+                    .collect()
+            };
+            let (none, one, other) = (
+                keys(""),
+                keys("test-leaks = [\"a-*\"]\n"),
+                keys("test-leaks = [\"b-*\"]\n"),
+            );
+            assert_eq!(none.len(), 2);
+            for (index, key) in none.iter().enumerate() {
+                assert!(key.is_some());
+                assert_ne!(key, &one[index]);
+                assert_ne!(one[index], other[index]);
+            }
+        }
     }
 
     fn msrv(features: Features) -> String {

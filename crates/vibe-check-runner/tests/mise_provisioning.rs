@@ -18,7 +18,8 @@
 //! `mise env` installs nothing and prints the state directory's `env` file,
 //! the environment the configuration declares, or fails as mise does for a
 //! configuration it does not trust where there is an `env-fail` file. An
-//! `env-NAME` file stands for the `[env]` of the directory called `NAME`.
+//! `env-NAME` file stands for the `[env]` of the directory called `NAME`. For
+//! a shell it prints the `env-script` file, or fails where that says `exit 1`.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -61,6 +62,11 @@ fn mise(state: &Utf8Path) -> String {
         r#"echo "mise $* [$MISE_GLOBAL_CONFIG_FILE] [$MISE_SYSTEM_CONFIG_FILE] [$MISE_CEILING_PATHS]" >> {state}/log
 echo "$(pwd -P) $(cd "$MISE_CEILING_PATHS" && pwd -P)" >> {state}/ceilings
 echo "$(pwd -P)|mise $*" >> {state}/calls
+if [ "$1" = env ] && [ "$2 $3" = "--shell bash" ]; then
+  [ -e {state}/env-script ] || exit 0
+  ! grep -q '^exit 1$' {state}/env-script || {{ echo 'mise ERROR no script' >&2; exit 1; }}
+  cat {state}/env-script; exit 0
+fi
 if [ "$1" = env ]; then
   [ "$2" = --json ] || exit 2
   [ ! -e {state}/env-fail ] || {{ echo 'mise ERROR Config files in mise.toml are not trusted.' >&2; exit 1; }}
@@ -705,6 +711,59 @@ fn a_mise_env_that_would_replace_the_configured_rustflags_is_an_error() {
             );
         }
     }
+}
+
+#[test]
+fn a_temporary_directory_the_mise_env_names_is_the_one_tests_use() {
+    let mut f = with_selected_env();
+    f.select = vec!["rust.test".to_owned()];
+    let log = f.state().join("temp");
+    f.stubs.add(
+        "cargo",
+        &format!("[ \"$1\" = test ] && echo \"$TMPDIR|$TMP\" > {log}\nexit 0"),
+    );
+    f.declare_env(r#"{"TMPDIR": "/declared"}"#);
+    assert_eq!(outcome(&f.run(), "rust.test"), Outcome::Pass);
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert!(seen.starts_with("/declared|"), "{seen}");
+    assert!(!seen.contains("/vc-"), "{seen}");
+
+    // Leftovers there could be anyone's, so none can be asserted on.
+    std::fs::remove_file(&log).unwrap();
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{CONFIG}test-leaks = [\"a-*\"]\n"),
+    );
+    f.repo.commit("chore: leaks");
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        f.declare_env(&format!(r#"{{"{name}": "/declared"}}"#));
+        let report = f.run();
+        assert_eq!(outcome(&report, "rust.test"), Outcome::Error);
+        let summary = &report.results[0].summary;
+        assert!(summary.contains(&format!("sets `{name}`")), "{summary}");
+    }
+    // Nor where it unsets one, which its JSON does not say.
+    f.declare_env("{}");
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        std::fs::write(f.state().join("env-script"), format!("unset {name}\n")).unwrap();
+        let report = f.run();
+        assert_eq!(outcome(&report, "rust.test"), Outcome::Error);
+        let summary = &report.results[0].summary;
+        assert!(summary.contains(&format!("unsets `{name}`")), "{summary}");
+    }
+    std::fs::write(f.state().join("env-script"), "exit 1\n").unwrap();
+    let report = f.run();
+    assert_eq!(outcome(&report, "rust.test"), Outcome::Error);
+    let summary = &report.results[0].summary;
+    assert!(
+        summary.contains("mise configuration is unknown"),
+        "{summary}"
+    );
+    assert!(!log.exists(), "the tests ran");
+
+    std::fs::write(f.state().join("env-script"), "unset OTHER\n").unwrap();
+    assert_eq!(outcome(&f.run(), "rust.test"), Outcome::Pass);
+    assert!(std::fs::read_to_string(&log).unwrap().contains("/vc-"));
 }
 
 #[test]
