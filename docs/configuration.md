@@ -160,6 +160,7 @@ Every key is optional once the section exists.
 | `rust.powerset` | bool | `false` | `rust.powerset`: every feature combination builds (`cargo hack check --feature-powerset`), libraries and binaries only. Dev-dependencies stay in resolution (no `--no-dev-deps`, which rewrites `Cargo.toml` while the check runs); under feature resolver 2, the default from edition 2021, they enable no feature in these builds. |
 | `rust.coverage` | integer 0–100 | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. |
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
+| `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
 
 Every Rust check covers every member of the workspace (`--workspace`, which
@@ -176,6 +177,34 @@ so a check never rewrites `Cargo.lock`. A lockfile that does not match the
 manifests fails the check, and so does a missing one: run
 `cargo update --workspace` (`cargo generate-lockfile` where there is none) and
 commit `Cargo.lock`, for a library too. The failing check's summary says so.
+
+### Compiler flags
+
+`rust.rustflags` sets `RUSTFLAGS`, so a local run and CI build with the same
+flags:
+
+```toml
+[rust]
+rustflags = ["-D", "warnings"]
+```
+
+- Each entry is one argument. An empty entry, or one holding a space, is an
+  error.
+- The flags apply to every Rust check in every scope, to the merge-base run of
+  a [baseline](#baselines), and to each [`[[repo.command]]`](#repocommand) with
+  `group = "cargo"`, so cargo builds the dependencies once for all of them.
+  Other commands, and `[[repo.freshness]]` commands, do not get them.
+- The list replaces the `RUSTFLAGS` of the environment vibe-check runs in; the
+  two are never combined. `rustflags = []` means no flags. Without the key, an
+  inherited `RUSTFLAGS` reaches the checks.
+- Cargo ignores `build.rustflags` and `target.*.rustflags` in
+  `.cargo/config.toml` whenever `RUSTFLAGS` is set. Repeat any you need in the
+  list.
+- Cargo gives these flags to rustc, not to rustdoc. `rust.docs` always sets
+  `RUSTDOCFLAGS` to `-D warnings`, whatever the caller exports.
+- A command that sets its own `RUSTFLAGS` keeps its own. Listing
+  `CARGO_ENCODED_RUSTFLAGS`, which cargo prefers to `RUSTFLAGS`, in
+  [`[env]`](#env) beside the key is an error.
 
 ## `[js]`
 
@@ -388,7 +417,7 @@ result cache keys it on every file in the repository.
 | `repo.command.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.command.<name>`. Unique. |
 | `repo.command.description` | string | none | One line for the reader of the report, shown before the outcome's own explanation in every format, and by `vibe-check plan`. Use it for what the name cannot hold, such as a requirement id. |
 | `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
-| `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. |
+| `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. It also gets [`rust.rustflags`](#compiler-flags). |
 | `repo.command.order` | `"first"` | none | `"first"` starts it before every check of its group that is not marked first; see below. |
 
 ```toml
