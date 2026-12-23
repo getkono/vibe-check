@@ -55,8 +55,9 @@
 //!    (rustfmt skipping nightly-only options), whatever its exit status.
 //!    That includes a repository's own command (a freshness command) whose
 //!    program is not installed, or is a mise shim that could not start it:
-//!    a freshness failure means the command ran and changed a tracked file,
-//!    or the command itself failed. A check whose steps rewrite tracked files
+//!    a freshness failure means the command ran and changed a tracked file
+//!    or wrote an untracked one that is not ignored, or the command itself
+//!    failed. A check whose steps rewrite tracked files
 //!    on purpose (`rust.msrv-fresh`'s `cargo generate-lockfile`) runs them
 //!    in a throwaway copy of the tree instead, removed when it finishes; a
 //!    copy that cannot be made is an error. Its baseline run gets its own
@@ -115,12 +116,30 @@
 //! pass or fail, so a command that failed part-way leaves no half-written
 //! file for the next one, or the next run, to read. A file that had
 //! uncommitted changes is never written, since no copy of them exists
-//! anywhere else, and nothing is ever deleted: untracked files a command
-//! creates stay. A clean path that could not be put back (a submodule, a
+//! anywhere else, and nothing is ever deleted. A clean path that could not be put back (a submodule, a
 //! file it newly staged, a file it replaced with a directory) is an error
-//! naming it, and so is a `HEAD` it moved. Once a command has left a tracked
-//! file changed, no later pass is cached: it did not run on the files its
-//! key names.
+//! naming it, and so is a `HEAD` it moved. Once a command has left any of
+//! these files changed, no later pass is cached: it did not run on the files
+//! its key names.
+//!
+//! An untracked file that is not ignored fails the command that created or
+//! wrote it, in a submodule too: it is a generated file nobody committed. It
+//! stays where it is. Untracked files are compared by their metadata, as
+//! above, so writing one again with the same content still fails: otherwise
+//! the file a first run left behind would make the next run pass, still
+//! uncommitted. One the command never touched is not blamed on it, and
+//! neither is one it removed, which leaves nothing to commit. They are listed
+//! after the restore, so a file the command only un-ignored, by editing a
+//! clean `.gitignore`, is not blamed either. The cache key of a freshness
+//! check marks which files are untracked, so a pass stored while a generated
+//! file was staged or committed is not served once it is untracked again.
+//!
+//! One limit follows: a generator that writes only when the content differs
+//! never touches the file its first run left, so the first run fails and the
+//! next passes with the file still untracked. Nothing then tells that file
+//! from a developer's notes, and failing on every untracked file would fail
+//! on those too. A fresh checkout does not have the file, so there, as in CI,
+//! the check fails until it is committed.
 //!
 //! What is judged is the working tree. A committed file that an earlier
 //! check regenerated is up to date there, so the freshness command changes
@@ -238,9 +257,10 @@ fn head_of(root: &Utf8Path) -> Result<Option<String>, String> {
 struct BeforeWriter {
     head: Option<String>,
     state: TreeState,
+    untracked: TreeState,
 }
 
-/// What a check that rewrites tracked files did to them.
+/// What a check that rewrites tracked files did to the tree.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Written {
     /// Changed, had no uncommitted changes, and put back.
@@ -249,6 +269,27 @@ struct Written {
     uncommitted: Vec<Utf8PathBuf>,
     /// Changed, had no uncommitted changes, and could not be put back.
     stuck: Vec<Utf8PathBuf>,
+    /// Untracked and not ignored, created or written, and left as they are.
+    untracked: Vec<Utf8PathBuf>,
+    /// Untracked and not ignored before, and no longer so. Not a failure, but
+    /// the tree is not the one the command found.
+    gone: Vec<Utf8PathBuf>,
+}
+
+impl Written {
+    /// Whether the tree is not as the command found it.
+    fn left_changed(&self) -> bool {
+        let Self {
+            restored: _,
+            uncommitted,
+            stuck,
+            untracked,
+            gone,
+        } = self;
+        [uncommitted, stuck, untracked, gone]
+            .iter()
+            .any(|list| !list.is_empty())
+    }
 }
 
 impl BeforeWriter {
@@ -256,15 +297,37 @@ impl BeforeWriter {
         Ok(Self {
             head: head_of(root)?,
             state: tree_state(root)?,
+            untracked: untracked_state(root, git::untracked_files_and_in_submodules)?,
         })
     }
 
     /// Put back each tracked file that changed since and had no uncommitted
-    /// changes then, and say what happened to every file that changed.
+    /// changes then, and say what happened to every file that changed,
+    /// untracked ones included.
     fn settle(&self, root: &Utf8Path) -> Result<Written, String> {
         if head_of(root)? != self.head {
             return Err("it moved `HEAD`, so what it changed cannot be told".to_owned());
         }
+        let mut written = self.settle_tracked(root)?;
+        // After the restore, which can put back a rewritten `.gitignore`.
+        let now = untracked_state(root, git::untracked_files_and_in_submodules)?;
+        for (path, state) in &now {
+            // A file the command took out of the index is already named.
+            let named = written.uncommitted.contains(path) || written.stuck.contains(path);
+            if !named && self.untracked.get(path) != Some(state) {
+                written.untracked.push(path.clone());
+            }
+        }
+        written.gone = self
+            .untracked
+            .keys()
+            .filter(|path| !now.contains_key(*path))
+            .cloned()
+            .collect();
+        Ok(written)
+    }
+
+    fn settle_tracked(&self, root: &Utf8Path) -> Result<Written, String> {
         let now = tree_state(root)?;
         let changed: BTreeSet<&Utf8PathBuf> = self
             .state
@@ -309,7 +372,9 @@ fn listed(paths: &[Utf8PathBuf]) -> String {
 }
 
 /// Decide the result of a check that rewrites tracked files: `ran`, its
-/// command's own result, and what the command did to them.
+/// command's own result, and what the command did to the tree. The summary
+/// names up to ten files of a kind; the log names every untracked one when
+/// there are more, since nothing else in the report would.
 fn judge_writer(command: &str, mut ran: StepsOutcome, written: &Written) -> StepsOutcome {
     let mut did = Vec::new();
     if !written.restored.is_empty() {
@@ -330,12 +395,31 @@ fn judge_writer(command: &str, mut ran: StepsOutcome, written: &Written) -> Step
             listed(&written.stuck)
         ));
     }
+    if !written.untracked.is_empty() {
+        did.push(format!(
+            "`{command}` created or wrote {}, neither tracked nor ignored, and left in place",
+            listed(&written.untracked)
+        ));
+    }
+    if written.untracked.len() > 10 {
+        if !ran.log.is_empty() && !ran.log.ends_with('\n') {
+            ran.log.push('\n');
+        }
+        for path in &written.untracked {
+            ran.log.push_str(&format!("{path}: created or written\n"));
+        }
+    }
     if did.is_empty() {
         return ran;
     }
     if ran.outcome == Outcome::Pass {
         ran.outcome = Outcome::Fail;
-        did.push("run it and commit the result".to_owned());
+        did.push(if written.untracked.is_empty() {
+            "run it and commit the result".to_owned()
+        } else {
+            "run it and commit the result, or ignore a file that is not meant to be committed"
+                .to_owned()
+        });
     } else {
         did.insert(0, ran.summary);
     }
@@ -346,11 +430,14 @@ fn judge_writer(command: &str, mut ran: StepsOutcome, written: &Written) -> Step
     ran
 }
 
-/// Each untracked file that is not ignored, to its metadata: cheap to read
-/// for a large unignored build tree, and it changes whenever the file is
-/// written (module docs).
-fn untracked_state(root: &Utf8Path) -> Result<TreeState, String> {
-    let files = git::untracked_files(root).map_err(|e| e.to_string())?;
+/// Each untracked file `list` finds, to its metadata: cheap to read for a
+/// large unignored build tree, and it changes whenever the file is written
+/// (module docs).
+fn untracked_state(
+    root: &Utf8Path,
+    list: fn(&Utf8Path) -> Result<Vec<Utf8PathBuf>, git::GitError>,
+) -> Result<TreeState, String> {
+    let files = list(root).map_err(|e| e.to_string())?;
     Ok(files
         .into_iter()
         .map(|path| {
@@ -411,6 +498,10 @@ impl TreeGuard {
             .unwrap_or_else(|e| Err(format!("the read did not complete: {e}")))
     }
 
+    fn untracked_state(root: &Utf8Path) -> Result<TreeState, String> {
+        untracked_state(root, git::untracked_files)
+    }
+
     async fn start(root: &Utf8Path) -> Self {
         Self {
             root: root.to_owned(),
@@ -426,7 +517,7 @@ impl TreeGuard {
         if self.last.is_err() {
             return;
         }
-        match Self::read(&self.root, untracked_state).await {
+        match Self::read(&self.root, Self::untracked_state).await {
             Ok(state) => self.untracked = Some(state),
             Err(e) => self.last = Err(e),
         }
@@ -457,7 +548,7 @@ impl TreeGuard {
         }
         self.last = now;
         if let (Some(before), Ok(_)) = (untracked, &self.last) {
-            match Self::read(&self.root, untracked_state).await {
+            match Self::read(&self.root, Self::untracked_state).await {
                 Ok(after) => self.blame(&before, &after, commands),
                 Err(e) => self.last = Err(e),
             }
@@ -652,8 +743,8 @@ struct Engine {
     /// Results to store in the cache once the run is over, each under its
     /// key: held back so a run that changed a tracked file stores none.
     pending: Mutex<Vec<(String, CheckResult)>>,
-    /// Whether a check that rewrites tracked files left one changed, or may
-    /// have: from then on no pass is stored (module docs).
+    /// Whether a check that rewrites tracked files left the tree changed, or
+    /// may have: from then on no pass is stored (module docs).
     tree_left_changed: AtomicBool,
 }
 
@@ -985,6 +1076,34 @@ impl Engine {
             out.push((file.clone(), hash));
         }
         out
+    }
+
+    /// `files`, hashed, with each untracked one marked, for the cache key of
+    /// a check that rewrites tracked files: it fails on an untracked file it
+    /// would accept once tracked, so the content alone does not key it.
+    /// Untracked files that are not in `files` (those in a submodule) are
+    /// added by path, without reading them.
+    async fn mark_untracked(
+        &self,
+        files: Vec<(Utf8PathBuf, String)>,
+    ) -> Result<Vec<(Utf8PathBuf, String)>, String> {
+        let root = self.prepared.root.clone();
+        let listed =
+            tokio::task::spawn_blocking(move || git::untracked_files_and_in_submodules(&root))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|listed| listed.map_err(|e| e.to_string()))
+                .map_err(|e| {
+                    format!("the untracked files cannot be listed, so nothing ran: {e}")
+                })?;
+        let mut keyed: BTreeMap<Utf8PathBuf, String> = files.into_iter().collect();
+        for path in listed {
+            keyed
+                .entry(path)
+                .and_modify(|hash| *hash = format!("untracked {hash}"))
+                .or_insert_with(|| "untracked".to_owned());
+        }
+        Ok(keyed.into_iter().collect())
     }
 
     /// Probe a tool once per run and directory it is probed in: present,
@@ -1405,8 +1524,8 @@ impl Engine {
     }
 
     /// Run a check that rewrites tracked files ([`WORKTREE_WRITER`]) in the
-    /// worktree, judge it by the tracked files its command changed, and put
-    /// back those that had no uncommitted changes, whatever the command's
+    /// worktree, judge it by the files its command changed, and put back the
+    /// tracked ones that had no uncommitted changes, whatever the command's
     /// result. A tree that cannot be read before the command means it does
     /// not run; one that cannot be read or put back after it is an error.
     async fn run_writer(&self, def: &CheckDef, files: &[Utf8PathBuf]) -> StepsOutcome {
@@ -1434,14 +1553,14 @@ impl Engine {
             .unwrap_or_else(|e| Err(format!("the restore did not complete: {e}")));
         match written {
             Ok(written) => {
-                if written.uncommitted.is_empty() && written.stuck.is_empty() {
+                if !written.left_changed() {
                     self.tree_left_changed.store(was_changed, Ordering::SeqCst);
                 }
                 judge_writer(&command, ran, &written)
             }
             Err(e) => {
                 let mut summary =
-                    format!("the tracked files could not be restored after `{command}`: {e}");
+                    format!("the tree could not be read or restored after `{command}`: {e}");
                 if ran.outcome != Outcome::Pass {
                     summary = format!("{}; {summary}", ran.summary);
                 }
@@ -1715,6 +1834,15 @@ impl Engine {
             ),
             Inputs::Uncacheable => (Vec::new(), None),
         });
+        let hashed = match hashed {
+            Some((files, range)) if def.exclusive.as_deref() == Some(WORKTREE_WRITER) => {
+                match self.mark_untracked(files).await {
+                    Ok(files) => Some((files, range)),
+                    Err(e) => return Some(made(Outcome::Error, e, &versions)),
+                }
+            }
+            other => other,
+        };
         let key_for = |tool_versions: Vec<(String, String)>| {
             let (files, range) = hashed.clone()?;
             cache::key(
@@ -2318,6 +2446,8 @@ mod tests {
                 restored: paths(&["changed", "deleted", "staged"]),
                 uncommitted: paths(&["edited"]),
                 stuck: Vec::new(),
+                untracked: paths(&["notes", "out/new"]),
+                gone: Vec::new(),
             }
         );
         for path in ["changed", "deleted", "staged"] {
@@ -2354,8 +2484,51 @@ mod tests {
         repo.write(".gitignore", "");
         let written = before.settle(repo.root()).unwrap();
         assert_eq!(written.restored, paths(&[".gitignore"]));
+        assert_eq!(written.untracked, paths(&[]), "they are ignored again");
         assert_eq!(read(&repo, ".env").as_deref(), Some("mine\n"));
         assert_eq!(read(&repo, "secret/key").as_deref(), Some("mine\n"));
+    }
+
+    #[test]
+    fn an_untracked_file_is_blamed_only_when_the_command_wrote_it() {
+        let mut repo = committed(&["a"]);
+        repo.write(".gitignore", "cache\n");
+        repo.commit("chore: ignore the cache");
+        for path in ["scratch", "same", "removed"] {
+            repo.write(path, "mine\n");
+        }
+        let before = BeforeWriter::read(repo.root()).unwrap();
+        assert_eq!(before.settle(repo.root()).unwrap(), Written::default());
+
+        // A new file in its place, as a generator that writes then renames
+        // leaves, with the content that was there.
+        repo.write("same.tmp", "mine\n");
+        let at = |path: &str| repo.root().join(path);
+        std::fs::rename(at("same.tmp"), at("same")).unwrap();
+        repo.write("cache", "output\n");
+        repo.write("out/new", "output\n");
+        repo.remove("removed");
+        let written = before.settle(repo.root()).unwrap();
+        assert_eq!(
+            written,
+            Written {
+                untracked: paths(&["out/new", "same"]),
+                gone: paths(&["removed"]),
+                ..Written::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_file_named_as_changed_is_not_named_again_as_untracked() {
+        // Out of the index and still on disk, `a` is in both listings.
+        let repo = committed(&["a"]);
+        repo.git(&["rm", "--quiet", "--cached", "a"]);
+        let before = BeforeWriter::read(repo.root()).unwrap();
+        repo.write("a", "output, longer\n");
+        let written = before.settle(repo.root()).unwrap();
+        assert_eq!(written.uncommitted, paths(&["a"]));
+        assert_eq!(written.untracked, paths(&[]));
     }
 
     #[cfg(unix)]
@@ -2411,6 +2584,11 @@ mod tests {
             clean.settle(repo.root()).unwrap().stuck,
             paths(&["sub"]),
             "a submodule is never restored"
+        );
+        repo.write("sub/new", "output\n");
+        assert_eq!(
+            clean.settle(repo.root()).unwrap().untracked,
+            paths(&["sub/new"])
         );
         assert_eq!(read(&repo, "sub/lib").as_deref(), Some("mine\n"));
 
@@ -2502,6 +2680,26 @@ mod tests {
             assert_eq!(outcome, Outcome::Fail, "{summary}");
             assert!(summary.contains("`gen` changed `a`"), "{summary}");
         }
+
+        let many: Vec<String> = (10..21).map(|n| format!("new{n}")).collect();
+        let created = Written {
+            untracked: many.iter().map(Utf8PathBuf::from).collect(),
+            ..Written::default()
+        };
+        let named = judge_writer("gen", passed(), &created);
+        assert_eq!(named.outcome, Outcome::Fail);
+        assert!(named.summary.contains("`new10`"), "{}", named.summary);
+        for path in &many {
+            assert!(named.log.contains(path), "{path}: {}", named.log);
+        }
+        // Nothing to commit, but the tree is not the one it found.
+        let gone = Written {
+            gone: paths(&["a"]),
+            ..Written::default()
+        };
+        assert_eq!(judged(passed(), &gone).0, Outcome::Pass);
+        assert!(gone.left_changed() && created.left_changed());
+        assert!(!restored.left_changed());
 
         let stuck = Written {
             stuck: paths(&["a"]),

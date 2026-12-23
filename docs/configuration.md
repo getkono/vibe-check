@@ -304,7 +304,8 @@ ruff. `python.typecheck` and `python.test` already run through `uv run`.
 
 ### `[[repo.freshness]]`
 
-Runs a command, then fails if the command changed a tracked file. Use it for
+Runs a command, then fails if the command changed a tracked file, or created or
+wrote an untracked file that is not ignored, naming the files. Use it for
 generated files that are committed. A command that exits non-zero also fails.
 A command whose program is not installed, or whose toolchain a mise shim could
 not start, is an error naming the cause, never a stale-file failure.
@@ -326,7 +327,17 @@ passed or failed, vibe-check puts back the files it changed:
   file the command staged, a file it replaced with a directory) is left as it
   is, and the check errors naming it. It also errors if the command moved
   `HEAD`.
-- Untracked files the command created or changed stay, and do not fail the check.
+- An untracked file that is not ignored fails the check if the command created
+  or wrote it, in a submodule too. It stays where it is. Commit it, or ignore it
+  if it is not meant to be committed, as build output (`target/`,
+  `__pycache__/`) is not. Writing it again with the same content fails again:
+  the file is still not committed. Staging it with `git add` is enough for the
+  next run to accept it.
+- Untracked files the command did not write, such as your own notes, and ones it
+  removed do not fail the check. So a generator that writes a file only when its
+  content differs fails the run that creates the file, but passes the next local
+  run although the file is still not committed. A fresh checkout, as in CI, does
+  not have the file, and fails there until you commit it.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

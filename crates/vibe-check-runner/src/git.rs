@@ -414,6 +414,29 @@ pub fn untracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
     ls_files(root, &["--others", "--exclude-standard"])
 }
 
+/// [`untracked_files`] of `root` and of every submodule checked out in it,
+/// recursively, each path relative to `root`: git lists nothing inside a
+/// submodule from outside it.
+///
+/// # Errors
+/// [`GitError`] when git fails or a path is not UTF-8.
+pub fn untracked_files_and_in_submodules(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
+    let mut files = untracked_files(root)?;
+    for (path, _) in gitlinks(root)? {
+        let checkout = root.join(&path);
+        // Not through a link, and only where git finds the submodule rather
+        // than the repository around it.
+        let is_dir = checkout.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+        if is_dir && checkout.join(".git").symlink_metadata().is_ok() {
+            let inside = untracked_files_and_in_submodules(&checkout)?;
+            files.extend(inside.into_iter().map(|file| path.join(file)));
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 fn ls_files(root: &Utf8Path, which: &[&str]) -> Result<Vec<Utf8PathBuf>, GitError> {
     let mut args = vec!["--no-optional-locks", "ls-files", "-z"];
     args.extend_from_slice(which);
@@ -1079,6 +1102,26 @@ mod tests {
             .map(Into::into)
             .collect();
         assert_eq!(files, ["new/clippy.toml"]);
+    }
+
+    #[test]
+    fn untracked_files_in_submodules_are_listed_from_the_outer_root() {
+        let mut lib = TestRepo::init();
+        lib.write(".gitignore", "ignored\n");
+        lib.commit("chore: lib");
+        let mut repo = TestRepo::init();
+        repo.add_submodule("vendor/lib", &lib);
+        repo.commit("chore: a submodule");
+        repo.write("new", "x");
+        repo.write("vendor/lib/new", "x");
+        repo.write("vendor/lib/ignored", "x");
+        let list = || untracked_files_and_in_submodules(repo.root()).unwrap();
+        assert_eq!(list(), ["new", "vendor/lib/new"]);
+
+        // Never checked out: git run there would list the outer repository.
+        std::fs::remove_dir_all(repo.root().join("vendor/lib")).unwrap();
+        std::fs::create_dir(repo.root().join("vendor/lib")).unwrap();
+        assert_eq!(list(), ["new"]);
     }
 
     #[test]

@@ -22,8 +22,9 @@ wave that runs a `[[repo.command]]`, an untracked file that is not ignored and
 appears or changes is an ERROR too; builtin checks' untracked output
 (`target/`, `__pycache__/`) is not.
 `[[repo.freshness]]` commands, which rewrite files on purpose, are exempt:
-their own check fails, and the files they changed are
-[restored](configuration.md#repofreshness). `--fix` is exempt too. mise cannot
+their own check fails, and the tracked files they changed that had no
+uncommitted changes are [restored](configuration.md#repofreshness). Every other
+file they wrote stays as they left it. `--fix` is exempt too. mise cannot
 run locked mode with lockfiles off, so a repository whose mise configuration
 sets `locked = true` gets an ERROR on every check that needs a tool from mise;
 vibe-check does not switch locked mode off for you. Remove it, or run with
