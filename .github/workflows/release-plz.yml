@@ -147,16 +147,15 @@ jobs:
       - name: Install Rust toolchain
         run: rustup show
       # With `git_only`, release-plz takes the highest `vX.Y.Z` tag as the last
-      # release and reads every workspace package from that tag's tree. `v0.1.0`
-      # predates the rewrite (#129): its tree has none of today's crates, so
-      # release-plz fails with `cannot find package "vibe-check-cli"` (#227).
-      # The remote tag stays where it is. In this job's clone only, it is
-      # pointed at the rewrite commit, the first commit with today's workspace,
-      # still at version 0.1.0. This job pushes only its PR branch, never a tag.
-      # Inert once any later `vX.Y.Z` exists, because release-plz then reads
-      # that one.
-      - name: Point the pre-rewrite v0.1.0 tag at the rewrite, in this clone only
-        run: git update-ref refs/tags/v0.1.0 9c26c38bf1e26eb6da17c5c442426f2b658be173
+      # release and walks history back to it. `v0.2.0` belongs to an immutable
+      # release, and master's history was rewritten after it was cut (author
+      # identities and signatures only; every tree is unchanged), so its commit
+      # is no longer an ancestor of master. The remote tag stays where it is. In
+      # this job's clone only, it is pointed at the same commit in the rewritten
+      # history. This job pushes only its PR branch, never a tag. Inert once any
+      # later `vX.Y.Z` exists, because release-plz then reads that one.
+      - name: Point v0.2.0 at its rewritten commit, in this clone only
+        run: git update-ref refs/tags/v0.2.0 a71ee7b7a179bbc17c12c70047f2530085acc5ec
       - name: Run release-plz
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:

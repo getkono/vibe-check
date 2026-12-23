@@ -36,9 +36,9 @@ The release is published last because an immutable release accepts no new
 assets once it is published.
 
 Before 1.0, a `feat` bumps the minor version and a `fix` the patch. release-plz
-reads the last release from the highest `vX.Y.Z` tag. `v0.1.0` predates the
-rewrite, so the pull request job points it at the rewrite commit in its own
-clone; the remote tag never moves.
+reads the last release from the highest `vX.Y.Z` tag. `master`'s history was
+rewritten after `v0.2.0`, so the pull request job points that tag at the
+matching rewritten commit in its own clone; the remote tag never moves.
 
 ## Prerelease
 
