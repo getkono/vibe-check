@@ -501,6 +501,15 @@ pub fn leak_matches(pattern: &str, name: &str) -> bool {
     wildcard(pattern, name, |p, n| p == '?' || p == n)
 }
 
+/// Whether `pattern` matches every name `other`, a pattern too, matches.
+/// `true` is certain; `false` also covers the odd pair this cannot tell, such
+/// as `*?` against `?*`.
+#[must_use]
+pub fn leak_covers(pattern: &str, other: &str) -> bool {
+    // A `*` of `other` stands for any text, so only a `*` can take it.
+    wildcard(pattern, other, |p, o| o != '*' && (p == '?' || p == o))
+}
+
 /// [`leak_matches`] with `one` deciding whether a pattern character other
 /// than `*` stands for a character of `text`.
 fn wildcard(pattern: &str, text: &str, one: impl Fn(char, char) -> bool) -> bool {
@@ -1442,6 +1451,23 @@ until = 2027-01-15
             ("a.c", "abc"),
         ] {
             assert!(!leak_matches(pattern, name), "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn a_leak_pattern_covers_only_what_it_matches_every_name_of() {
+        for (pattern, other) in [
+            ("a-*", "a-*"),
+            ("*", "a-?"),
+            ("a*", "a-*"),
+            ("a-?", "a-?"),
+            ("a-?", "a-b"),
+            ("*-*", "a-*-b"),
+        ] {
+            assert!(leak_covers(pattern, other), "{pattern} {other}");
+        }
+        for (pattern, other) in [("a-*", "a*"), ("a-?", "a-*"), ("a-b", "a-?"), ("?", "*")] {
+            assert!(!leak_covers(pattern, other), "{pattern} {other}");
         }
     }
 

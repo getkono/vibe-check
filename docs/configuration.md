@@ -93,8 +93,9 @@ until = 2027-01-15
   `ignore` to opt out on purpose.
 - **Weakening is reported.** The file is read from the pull request's head, so
   a pull request can change its own checks. Every check disabled, waiver added,
-  baseline widened, ecosystem ignored, compiler flag dropped or host variable
-  passed through relative to the merge base is listed in the report.
+  baseline widened, ecosystem ignored, compiler flag or leftover pattern
+  dropped, or host variable passed through relative to the merge base is listed
+  in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
@@ -218,6 +219,9 @@ machine cannot fail it.
   error, since the leftovers would go elsewhere. Do not unset them there either
   (`TMPDIR = false`): mise does not report that, and the leftovers would be
   missed.
+
+Removing a pattern relative to the merge base, or replacing it with one that
+matches fewer names, is reported as [weakening](#rules).
 
 ### Compiler flags
 
