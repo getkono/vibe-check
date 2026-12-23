@@ -374,8 +374,9 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// The exclusive group of checks that rewrite tracked files (a freshness
 /// command). Sharing a lock among themselves is not enough, since every other
 /// check reads those files: the engine runs each of them alone, after
-/// everything else has finished, fails it when it changed a tracked file, and
-/// puts back the files it changed that had no uncommitted changes.
+/// everything else has finished, fails it when it changed a tracked file or
+/// wrote an untracked one that is not ignored, and puts back the tracked files
+/// it changed that had no uncommitted changes.
 pub const WORKTREE_WRITER: &str = "worktree";
 
 /// The exclusive group every `js.install` runs in, whatever its scope.
@@ -1554,7 +1555,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
         };
         let def = b.add(
             &format!("repo.freshness.{}", fresh.name),
-            "generated files are up to date",
+            "generated files are up to date and committed",
             vec![Step {
                 tool: None,
                 program: program.clone(),

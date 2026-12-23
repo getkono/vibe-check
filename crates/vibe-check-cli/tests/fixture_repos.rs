@@ -906,6 +906,64 @@ fn uncommitted_work_is_kept_and_not_blamed_on_a_freshness_command() {
 }
 
 #[test]
+fn a_freshness_command_that_creates_a_file_fails_until_it_is_tracked() {
+    let mut f = freshness_fixture();
+    f.stubs.add(
+        "gen",
+        "cat source.in > generated.txt\nmkdir -p out\ncat source.in > out/new.txt",
+    );
+    f.repo.write("notes.md", "mine\n");
+    let args = ["--format", "json"];
+    // The first run leaves the file, and the second writes it again as it is.
+    for run in ["first", "second"] {
+        let out = f.run(&args);
+        assert_eq!(code(&out), 1, "{run}: {}{}", stdout(&out), stderr(&out));
+        let result = result_of(&out, "repo.freshness.gen");
+        assert_eq!(result["outcome"], "fail", "{run}: {result}");
+        let summary = result["summary"].as_str().unwrap();
+        assert!(summary.contains("`out/new.txt`"), "{run}: {summary}");
+        assert!(!summary.contains("notes.md"), "{run}: {summary}");
+        assert!(!summary.contains("generated.txt"), "{run}: {summary}");
+    }
+    assert!(f.repo.root().join("out/new.txt").exists());
+
+    f.repo.git(&["add", "out/new.txt"]);
+    let out = f.run(&args);
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+    f.repo.commit("build: the new generated file");
+    let out = f.run(&args);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+}
+
+#[test]
+fn a_freshness_command_may_create_ignored_files() {
+    let mut f = freshness_fixture();
+    f.repo.write(".gitignore", "cache/\n");
+    f.repo.commit("chore: ignore the generator's cache");
+    f.stubs.add(
+        "gen",
+        "cat source.in > generated.txt\nmkdir -p cache\necho x > cache/state",
+    );
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+}
+
+#[test]
+fn a_freshness_pass_over_a_new_file_is_not_cached() {
+    // `gen` runs with a file its cache key does not name, and is not blamed
+    // for the one `broken` left.
+    let f = two_freshness_checks("echo x > new.json");
+    let out = f.run(&["--format", "json"]);
+    assert_eq!(outcome_of(&out, "repo.freshness.broken"), "fail");
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+    f.repo.remove("new.json");
+    let again = f.run(&["--format", "json"]);
+    assert_eq!(outcome_of(&again, "repo.freshness.gen"), "pass");
+    assert_eq!(outcome_of(&again, "repo.typos"), "cached");
+}
+
+#[test]
 fn a_stale_file_an_earlier_check_regenerated_still_blocks() {
     // The earlier check hides the staleness from `gen`; the tree guard
     // names the file instead.

@@ -802,7 +802,7 @@ pub enum DepsTool {
 }
 
 /// A generated file that must be up to date: run `command`, then require that
-/// it changed no tracked file.
+/// it changed no tracked file and wrote no untracked one that is not ignored.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Freshness {

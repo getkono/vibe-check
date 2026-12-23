@@ -40,7 +40,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 
 ## Checks
 
-`Findings` names the parser that turns the tool's output into findings; `exit-code` means the exit status alone decides. `Baseline` marks checks whose findings already on the merge base do not block unless configured otherwise. `repo.freshness.<name>` runs a command the repository configures and fails if it changed a tracked file. `repo.command.<name>` runs a read-only command the repository configures and passes on exit 0.
+`Findings` names the parser that turns the tool's output into findings; `exit-code` means the exit status alone decides. `Baseline` marks checks whose findings already on the merge base do not block unless configured otherwise. `repo.freshness.<name>` runs a command the repository configures and fails if it changed a tracked file, or created or wrote an untracked one that is not ignored. `repo.command.<name>` runs a read-only command the repository configures and passes on exit 0.
 
 | Check | Ecosystem | What it does | Tools | Findings | Baseline |
 |---|---|---|---|---|---|
