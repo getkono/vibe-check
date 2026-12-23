@@ -470,6 +470,91 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
     Ok(changes)
 }
 
+/// Put `paths` back to what `commit` records, in the index and the working
+/// tree, skipping each path that git could only write by losing something: one
+/// `commit` does not record as a file (git would have nothing to write), a
+/// submodule, and one where a directory now stands, or a file where a
+/// directory above it was (git would remove either to write the path). The
+/// caller reads the tree again to learn which paths came back.
+///
+/// Only for paths known to have matched `commit` before something changed
+/// them; anything uncommitted at a path is overwritten. A link at a path or
+/// above it is replaced, never written through. `--overlay` keeps git from
+/// deleting a file, no hook runs, and nothing is fetched.
+///
+/// # Errors
+/// [`GitError`] when git fails or a path in `commit` is not UTF-8.
+pub fn restore(root: &Utf8Path, commit: &str, paths: &[Utf8PathBuf]) -> Result<(), GitError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let recorded = files_at(root, commit)?;
+    let mut list = Vec::new();
+    for path in paths {
+        if recorded.contains(path) && !in_the_way(root, path) {
+            list.extend_from_slice(path.as_str().as_bytes());
+            list.push(0);
+        }
+    }
+    // An empty list would name no path, which git may read as an error.
+    if list.is_empty() {
+        return Ok(());
+    }
+    raw_git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "restore",
+            "--source",
+            commit,
+            "--staged",
+            "--worktree",
+            "--overlay",
+            "--no-recurse-submodules",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        &list,
+    )
+    .map(|_| ())
+}
+
+/// The files and links `commit` records, submodules left out.
+fn files_at(root: &Utf8Path, commit: &str) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+    let out = run_git(root, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
+    let mut files = BTreeSet::new();
+    for raw in out.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let entry = std::str::from_utf8(raw)
+            .map_err(|_| GitError::NonUtf8Path(String::from_utf8_lossy(raw).into_owned()))?;
+        // `<mode> <type> <object>\t<path>`; a submodule's type is `commit`.
+        let Some((meta, path)) = entry.split_once('\t') else {
+            return Err(GitError::Git(format!(
+                "git ls-tree printed an entry it does not document: {entry}"
+            )));
+        };
+        if meta.split(' ').nth(1) == Some("blob") {
+            files.insert(Utf8PathBuf::from(path));
+        }
+    }
+    Ok(files)
+}
+
+/// Whether writing the file `path` would make git remove something that is
+/// not a link: a directory at the path, or a file at a directory above it.
+fn in_the_way(root: &Utf8Path, path: &Utf8Path) -> bool {
+    let at = |p: &Utf8Path| root.join(p).symlink_metadata().ok();
+    at(path).is_some_and(|meta| meta.is_dir())
+        || path
+            .ancestors()
+            .skip(1)
+            .filter(|dir| !dir.as_str().is_empty())
+            .any(|dir| at(dir).is_some_and(|meta| !meta.is_dir() && !meta.is_symlink()))
+}
+
 /// Check out `rev` detached at `dir`, which must not exist yet, with every
 /// submodule `root` has checked out populated at the commit `rev` records
 /// for it, offline and from the objects `root` already holds. On a failure
@@ -875,6 +960,40 @@ mod tests {
                 ("R ".to_owned(), "src/renamed.rs".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn restore_writes_only_the_named_files_the_commit_records() {
+        let mut repo = TestRepo::init();
+        for path in ["a.txt", "*.txt", "b.txt", "dir/c.txt", "file"] {
+            repo.write(path, "committed\n");
+        }
+        let head = repo.commit("chore: base");
+        for path in ["a.txt", "*.txt", "b.txt"] {
+            repo.write(path, "changed\n");
+        }
+        repo.write("new.txt", "mine\n");
+        repo.git(&["add", "--all"]);
+        // A directory now stands where `file` was, and a file where `dir` was.
+        repo.remove("file");
+        repo.write("file/kept", "mine\n");
+        std::fs::remove_dir_all(repo.root().join("dir")).unwrap();
+        repo.write("dir", "mine\n");
+
+        let paths: Vec<Utf8PathBuf> = ["*.txt", "dir/c.txt", "file", "new.txt"]
+            .iter()
+            .map(Utf8PathBuf::from)
+            .collect();
+        restore(repo.root(), &head, &paths).unwrap();
+        let read = |path: &str| std::fs::read_to_string(repo.root().join(path)).unwrap();
+        // `*.txt` is a file name, not a pattern.
+        assert_eq!(read("*.txt"), "committed\n");
+        assert_eq!(read("a.txt"), "changed\n");
+        assert_eq!(read("b.txt"), "changed\n");
+        // Nothing is removed to make room, nor for being absent from the commit.
+        assert_eq!(read("file/kept"), "mine\n");
+        assert_eq!(read("dir"), "mine\n");
+        assert_eq!(read("new.txt"), "mine\n");
     }
 
     #[test]

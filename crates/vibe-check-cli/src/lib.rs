@@ -329,7 +329,7 @@ fn render_checks_md(defs: &[catalogue::CheckDef], out: &mut String) {
          `exit-code` means the exit status alone decides. `Baseline` marks checks \
          whose findings already on the merge base do not block unless configured \
          otherwise. `repo.freshness.<name>` runs a command the repository \
-         configures, then `git diff --exit-code`. `repo.command.<name>` runs a \
+         configures and fails if it changed a tracked file. `repo.command.<name>` runs a \
          read-only command the repository configures and passes on exit 0.\n\n\
          | Check | Ecosystem | What it does | Tools | Findings | Baseline |\n\
          |---|---|---|---|---|---|\n",

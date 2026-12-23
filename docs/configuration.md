@@ -293,10 +293,26 @@ ruff. `python.typecheck` and `python.test` already run through `uv run`.
 
 ### `[[repo.freshness]]`
 
-Runs a command, then fails if `git diff --exit-code` shows a change. Use it for
+Runs a command, then fails if the command changed a tracked file. Use it for
 generated files that are committed. A command that exits non-zero also fails.
 A command whose program is not installed, or whose toolchain a mise shim could
 not start, is an error naming the cause, never a stale-file failure.
+
+Each command is judged by its own changes: `git status` is read before and after
+it, so an edit you had not committed is not blamed on it. Afterwards, whether it
+passed or failed, vibe-check puts back the files it changed:
+
+- A tracked file with no uncommitted changes is restored to `HEAD`, under
+  `--fix` too. To fix a stale file, run the command yourself and commit the
+  result.
+- A tracked file that already had uncommitted changes is never restored, because
+  nothing else holds a copy of them. What the command wrote stays, and the
+  check fails naming the file.
+- A file that cannot be restored without losing something (a submodule, a new
+  file the command staged, a file it replaced with a directory) is left as it
+  is, and the check errors naming it. It also errors if the command moved
+  `HEAD`.
+- Untracked files the command created or changed stay, and do not fail the check.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

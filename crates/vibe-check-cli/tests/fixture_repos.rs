@@ -835,6 +835,93 @@ fn a_stale_generated_file_blocks_and_no_other_check_reads_the_rewrite() {
     // Regeneration writes `teh` into `generated.txt`. Freshness runs alone
     // after every other check, so typos saw the committed file, not that.
     assert_eq!(outcome_of(&out, "repo.typos"), "pass");
+    let result = result_of(&out, "repo.freshness.gen");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("`generated.txt`"), "{summary}");
+    // The regeneration is undone: the tree is as the run found it.
+    assert_eq!(f.repo.git(&["status", "--porcelain"]), "");
+}
+
+/// [`freshness_fixture`] with a check that runs before `gen`, whose command
+/// is a stub each test supplies.
+fn two_freshness_checks(broken: &str) -> Fixture {
+    let config = format!(
+        "{TYPOS_ONLY}[[repo.freshness]]\nname = \"broken\"\ncommand = [\"broken\"]\n\
+         [[repo.freshness]]\nname = \"gen\"\ncommand = [\"gen\"]\n"
+    );
+    let mut f = Fixture::new(&config);
+    f.repo.write("source.in", "the\n");
+    f.repo.write("generated.txt", "the\n");
+    f.repo.write("openapi.json", "{}\n");
+    f.repo.commit("build: generated files");
+    f.stubs.add("gen", "cat source.in > generated.txt");
+    f.stubs.add("broken", broken);
+    f
+}
+
+#[test]
+fn a_failed_freshness_command_leaves_nothing_for_the_next_one() {
+    // The command fails part-way through writing a committed file.
+    let f = two_freshness_checks("printf '{' > openapi.json\nexit 1");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let broken = result_of(&out, "repo.freshness.broken");
+    assert_eq!(broken["outcome"], "fail", "{broken}");
+    let summary = broken["summary"].as_str().unwrap();
+    assert!(summary.contains("exit 1"), "{summary}");
+    assert!(summary.contains("`openapi.json`"), "{summary}");
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+    assert_eq!(f.repo.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_freshness_pass_over_a_file_left_changed_is_not_cached() {
+    // `broken` rewrites a file with uncommitted changes, which is never
+    // restored, so `gen` runs on a tree its cache key does not describe.
+    let f = two_freshness_checks("printf '{' > openapi.json");
+    f.repo.write("openapi.json", "{\"mine\": 1}\n");
+    let out = f.run(&["--format", "json"]);
+    assert_eq!(outcome_of(&out, "repo.freshness.broken"), "fail");
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+    f.repo.write("openapi.json", "{\"mine\": 1}\n");
+    let again = f.run(&["--format", "json"]);
+    assert_eq!(outcome_of(&again, "repo.freshness.gen"), "pass");
+    // The check before it ran on the files its key names.
+    assert_eq!(outcome_of(&again, "repo.typos"), "cached");
+}
+
+#[test]
+fn uncommitted_work_is_kept_and_not_blamed_on_a_freshness_command() {
+    let mut f = freshness_fixture();
+    f.repo.write("readme.md", "committed\n");
+    f.repo.commit("docs: readme");
+    f.repo.write("readme.md", "mine\n");
+    f.repo.write("notes.md", "mine\n");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.freshness.gen"), "pass");
+    let read = |path: &str| std::fs::read_to_string(f.repo.root().join(path)).unwrap();
+    assert_eq!(read("readme.md"), "mine\n");
+    assert_eq!(read("notes.md"), "mine\n");
+}
+
+#[test]
+fn a_stale_file_an_earlier_check_regenerated_still_blocks() {
+    // The earlier check hides the staleness from `gen`; the tree guard
+    // names the file instead.
+    let mut f = freshness_fixture();
+    f.repo.write("source.in", "new\n");
+    f.repo.commit("build: change the source, not the output");
+    f.stubs.add(
+        "typos",
+        &format!("[ \"$1\" = --version ] || cat source.in > generated.txt\n{TYPOS_STUB}"),
+    );
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let tree = result_of(&out, "vibe-check.tree");
+    assert_eq!(tree["outcome"], "error", "{tree}");
+    let summary = tree["summary"].as_str().unwrap();
+    assert!(summary.contains("`generated.txt`"), "{summary}");
 }
 
 /// `repo.command.lines` runs the repository's own `lines` gate, a stub whose

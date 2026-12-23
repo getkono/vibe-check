@@ -374,7 +374,8 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// The exclusive group of checks that rewrite tracked files (a freshness
 /// command). Sharing a lock among themselves is not enough, since every other
 /// check reads those files: the engine runs each of them alone, after
-/// everything else has finished.
+/// everything else has finished, fails it when it changed a tracked file, and
+/// puts back the files it changed that had no uncommitted changes.
 pub const WORKTREE_WRITER: &str = "worktree";
 
 /// The exclusive group every `js.install` runs in, whatever its scope.
@@ -1554,18 +1555,18 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
         let def = b.add(
             &format!("repo.freshness.{}", fresh.name),
             "generated files are up to date",
-            vec![
-                Step {
-                    tool: None,
-                    program: program.clone(),
-                    args: command.map(|a| Arg::Lit(a.clone())).collect(),
-                    env: BTreeMap::new(),
-                    with: Vec::new(),
-                },
-                Step::new("git", "git", &["diff", "--exit-code", "--stat"]),
-            ],
+            vec![Step {
+                tool: None,
+                program: program.clone(),
+                args: command.map(|a| Arg::Lit(a.clone())).collect(),
+                env: BTreeMap::new(),
+                with: Vec::new(),
+            }],
             all_files(),
         );
+        // The engine compares the tree before and after a worktree writer: a
+        // `git diff` step here would also blame it for changes that were
+        // there before it ran.
         def.exclusive = Some(WORKTREE_WRITER.to_owned());
     }
     // A repository's own read-only gate. Unlike a freshness command it is not
