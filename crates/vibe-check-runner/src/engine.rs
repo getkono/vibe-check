@@ -70,7 +70,8 @@
 //! fresh machine.
 //!
 //! Checks run concurrently up to `jobs`, except that checks sharing an
-//! exclusive resource (cargo's `target/`) run one at a time, a check that
+//! exclusive resource (cargo's `target/`, the `node_modules` of a JS
+//! workspace) run one at a time, a check that
 //! rewrites tracked files (a freshness command) runs alone after all the
 //! others, and a check waits for its prerequisites. Results are sorted by id, so completion order
 //! never reaches the report.

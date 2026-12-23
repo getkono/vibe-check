@@ -976,6 +976,39 @@ fn a_freshness_command_whose_toolchain_a_shim_cannot_start_errors_with_the_cause
     assert!(!summary.contains("--verbose"), "{summary}");
 }
 
+#[test]
+fn installs_in_one_js_workspace_never_overlap() {
+    // A workspace root and its member, each its own scope. The stub fails an
+    // install that starts while another runs, as two installs into one
+    // `node_modules` do. The pause only widens the window: serialized
+    // installs pass however long it is.
+    let config = format!(
+        "{TYPOS_ONLY}[js]\ncheck = \"none\"\ntypecheck = \"none\"\ntest = \"none\"\n\
+         [[js.scope]]\npath = \".\"\n[[js.scope]]\npath = \"web\"\n"
+    );
+    let mut f = Fixture::new(&config);
+    f.repo.write(
+        "package.json",
+        "{\"name\": \"root\", \"workspaces\": [\"web\"]}\n",
+    );
+    f.repo.write("web/package.json", "{\"name\": \"web\"}\n");
+    f.repo.commit("feat: a workspace");
+    let busy = f.stubs.dir().join("installing");
+    f.stubs.add(
+        "bun",
+        &format!(
+            "[ \"$1\" = install ] || {{ echo 1.0.0; exit 0; }}\n\
+             mkdir '{busy}' || exit 1\n\
+             sleep 0.3\n\
+             rmdir '{busy}'"
+        ),
+    );
+    let out = f.run(&["--no-cache", "--format", "json", "--jobs", "4"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "js.install"), "pass");
+    assert_eq!(outcome_of(&out, "js.install@web"), "pass");
+}
+
 /// `js.typecheck` alone, under bun, whose install provides a tsc that
 /// records that it ran and prints tsc's answer to a run with no project:
 /// its help, and exit 1. `extra` is appended to the config.

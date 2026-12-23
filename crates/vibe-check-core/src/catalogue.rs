@@ -377,6 +377,15 @@ fn named_above(scope: &Utf8Path, names: &[String], path: &Utf8Path) -> bool {
 /// everything else has finished.
 pub const WORKTREE_WRITER: &str = "worktree";
 
+/// The exclusive group every `js.install` runs in, whatever its scope.
+///
+/// Scopes in one package-manager workspace (a root and its `workspaces`
+/// members) install into the same `node_modules`, and two installs there at
+/// once fail on each other's copies and links. Which scopes share a workspace
+/// is in files the catalogue does not read, and scopes that share none still
+/// share the package manager's global cache, so installs run one at a time.
+pub const JS_INSTALL: &str = "js-install";
+
 /// Where `rust.coverage` writes its lcov report, relative to the scope it
 /// runs in. dist/run.sh reads the same path for the action's output.
 const COVERAGE_LCOV: &str = "target/lcov.info";
@@ -1064,7 +1073,7 @@ fn build_js(config: &Config, defs: &mut Vec<CheckDef>) {
             // an install runs, reach outside the scope.
             all_files(),
         );
-        def.exclusive = Some(format!("js-install:{}", def.scope));
+        def.exclusive = Some(JS_INSTALL.to_owned());
         if settings.check == JsCheck::Biome {
             const CI: &[&str] = &["ci", "--reporter=github", "--colors=off", "."];
             const FIX: &[&str] = &["check", "--write", "."];
@@ -1765,6 +1774,29 @@ group = "cargo"
         let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
         known.sort();
         assert_eq!(built, known);
+    }
+
+    #[test]
+    fn every_js_install_shares_one_exclusive_group() {
+        let defs = build(
+            &Config::parse(
+                "version = 1\n[js]\n[[js.scope]]\npath = \".\"\n\
+                 [[js.scope]]\npath = \"web\"\n",
+            )
+            .unwrap(),
+        );
+        let groups: Vec<(String, Option<&str>)> = defs
+            .iter()
+            .filter(|d| d.check == "js.install")
+            .map(|d| (d.instance_id(), d.exclusive.as_deref()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("js.install".to_owned(), Some(JS_INSTALL)),
+                ("js.install@web".to_owned(), Some(JS_INSTALL)),
+            ]
+        );
     }
 
     #[test]
