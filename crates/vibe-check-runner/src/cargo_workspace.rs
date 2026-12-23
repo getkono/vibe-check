@@ -1,4 +1,5 @@
-//! Which members of a Cargo workspace declare a `rust-version`.
+//! What the members of a Cargo workspace declare: a `rust-version`, for
+//! `rust.msrv`, and their features, for a `[[rust.leg]]` ([`check_legs`]).
 //!
 //! `rust.msrv` builds every member at the `rust-version` it declares, and
 //! cargo-hack refuses `--rust-version` outright on a member that declares
@@ -26,6 +27,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use vibe_check_core::config::RustLeg;
 
 /// The largest manifest read; a larger one is an error.
 pub const MANIFEST_CAP: u64 = 1024 * 1024;
@@ -41,6 +43,7 @@ const DEPTH_CAP: usize = 16;
 struct Member {
     name: String,
     has_rust_version: bool,
+    features: BTreeSet<String>,
 }
 
 /// `--exclude NAME` for each member of the workspace rooted at `root` that
@@ -69,6 +72,150 @@ pub fn exclude_without_rust_version(root: &Utf8Path) -> Result<Vec<String>, Stri
         .into_iter()
         .flat_map(|name| ["--exclude".to_owned(), name.to_owned()])
         .collect())
+}
+
+/// Why a feature leg cannot run.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LegError {
+    /// It names a package or feature that is not there.
+    Unknown(String),
+    /// Cargo would run it without its features.
+    Unapplied(String),
+    /// The workspace's manifests could not be read, so nobody can tell.
+    Unreadable(String),
+}
+
+/// Check that each of `legs` names members of the workspace rooted at
+/// `root`, and features at least one of them declares, which is what cargo
+/// asks of `-p` and `--features`.
+///
+/// Unlike [`exclude_without_rust_version`], this cannot leave a member it
+/// misses to cargo, so one cargo adds implicitly has to be listed in
+/// `workspace.members` before a leg can name it.
+///
+/// Under feature resolver 1, cargo gives `--features` to the root package
+/// alone, whatever `-p` selects, so a leg over another member would pass with
+/// its features off. Such a leg is refused.
+///
+/// # Errors
+///
+/// [`LegError::Unknown`] for a name that is not there,
+/// [`LegError::Unapplied`] for a leg cargo would run without its features, and
+/// [`LegError::Unreadable`] where the workspace's members cannot be read.
+pub fn check_legs<'a>(
+    root: &Utf8Path,
+    legs: impl Iterator<Item = &'a RustLeg>,
+) -> Result<(), LegError> {
+    let mut legs = legs.peekable();
+    if legs.peek().is_none() {
+        return Ok(());
+    }
+    let members = members(root).map_err(LegError::Unreadable)?;
+    let takes_all = takes_all_features(root).map_err(LegError::Unreadable)?;
+    for leg in legs {
+        let mut declared = BTreeSet::new();
+        for package in &leg.packages {
+            let Some(member) = members.iter().find(|m| m.name == *package) else {
+                return Err(LegError::Unknown(format!(
+                    "rust.leg `{}` names the package `{package}`, which is neither the root \
+                     package nor one in `workspace.members`",
+                    leg.name
+                )));
+            };
+            declared.extend(&member.features);
+        }
+        if let Some(feature) = leg.features.iter().find(|f| !declared.contains(f)) {
+            return Err(LegError::Unknown(format!(
+                "rust.leg `{}` names the feature `{feature}`, which none of its packages ({}) \
+                 declares",
+                leg.name,
+                leg.packages.join(", ")
+            )));
+        }
+        if let Some(taker) = &takes_all
+            && let Some(other) = leg.packages.iter().find(|p| *p != taker)
+        {
+            return Err(LegError::Unapplied(format!(
+                "rust.leg `{}` names the package `{other}`, but this workspace uses cargo's \
+                 feature resolver 1, which turns `--features` on for the root package \
+                 (`{taker}`) alone; set `resolver = \"2\"` in the root Cargo.toml",
+                leg.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The root package's name, where cargo gives it every `--features` and the
+/// other members none: feature resolver 1, in a workspace with a root package.
+/// The resolver is the one `[workspace]` or `[package]` names, or else 2 from
+/// edition 2021 on. An edition or resolver that is not a string is taken for
+/// the old one; cargo refuses it.
+fn takes_all_features(root: &Utf8Path) -> Result<Option<String>, String> {
+    let path = "Cargo.toml";
+    let base = root
+        .canonicalize_utf8()
+        .map_err(|e| format!("cannot resolve the workspace root {root}: {e}"))?;
+    let manifest = read_manifest(root, &base, Utf8Path::new(path))?;
+    let Some(package) = table(&manifest, "package", path)? else {
+        return Ok(None);
+    };
+    let workspace = table(&manifest, "workspace", path)?;
+    let resolver = workspace
+        .and_then(|w| w.get("resolver"))
+        .or_else(|| package.get("resolver"));
+    let old = if let Some(resolver) = resolver {
+        resolver.as_str().is_none_or(|r| r == "1")
+    } else {
+        let edition = match package.get("edition") {
+            // `edition.workspace = true`
+            Some(toml::Value::Table(_)) => match workspace {
+                Some(w) => table(w, "package", path)?.and_then(|p| p.get("edition")),
+                None => None,
+            },
+            own => own,
+        };
+        edition
+            .and_then(toml::Value::as_str)
+            .is_none_or(|e| e < "2021")
+    };
+    if !old {
+        return Ok(None);
+    }
+    Ok(Some(member(&manifest, path, true)?.name))
+}
+
+/// The features a manifest declares: its `[features]`, and one for each
+/// optional dependency no feature names as `dep:NAME`. A part of the wrong
+/// shape declares nothing; cargo refuses it.
+fn features(manifest: &toml::Table) -> BTreeSet<String> {
+    let table = |parent: &toml::Table, key: &str| {
+        parent
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let explicit = table(manifest, "features");
+    let hidden: BTreeSet<&str> = explicit
+        .values()
+        .filter_map(toml::Value::as_array)
+        .flatten()
+        .filter_map(|v| v.as_str()?.strip_prefix("dep:"))
+        .collect();
+    let targets = table(manifest, "target");
+    let implicit = targets
+        .values()
+        .filter_map(toml::Value::as_table)
+        .chain([manifest])
+        .flat_map(|t| [table(t, "dependencies"), table(t, "build-dependencies")])
+        .flatten()
+        .filter(|(name, dep)| {
+            dep.get("optional").and_then(toml::Value::as_bool) == Some(true)
+                && !hidden.contains(name.as_str())
+        })
+        .map(|(name, _)| name);
+    implicit.chain(explicit.keys().cloned()).collect()
 }
 
 /// Every member of the workspace rooted at `root`: the root package, if
@@ -164,6 +311,7 @@ fn member(manifest: &toml::Table, path: &str, inherited: bool) -> Result<Member,
     Ok(Member {
         name,
         has_rust_version,
+        features: features(manifest),
     })
 }
 
@@ -403,8 +551,124 @@ mod tests {
         format!("[package]\nname = \"{name}\"\nrust-version = \"1.80\"\n")
     }
 
+    fn leg(packages: &[&str], features: &[&str]) -> RustLeg {
+        let owned = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect();
+        RustLeg {
+            name: "x".to_owned(),
+            packages: owned(packages),
+            features: owned(features),
+            checks: Vec::new(),
+            scope: None,
+        }
+    }
+
     fn unversioned(name: &str) -> String {
         format!("[package]\nname = \"{name}\"\n")
+    }
+
+    #[test]
+    fn a_leg_names_members_and_features_one_of_them_declares() {
+        let dir = tree(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\n[package]\nname = \"root\"\n\
+                 edition = \"2021\"\n[features]\nr = []\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\n[features]\nf = [\"dep:hidden\"]\n\
+                 [dependencies]\nplain = \"1\"\nhidden = { version = \"1\", optional = true }\n\
+                 seen = { workspace = true, optional = true }\n\
+                 [target.'cfg(unix)'.build-dependencies]\nunix = { path = \"u\", optional = true }\n",
+            ),
+            ("crates/b/Cargo.toml", "[package]\nname = \"b\"\n"),
+        ]);
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let check = |packages: &[&str], features: &[&str]| {
+            check_legs(root, std::iter::once(&leg(packages, features)))
+        };
+        assert_eq!(check(&["a"], &["f", "seen", "unix"]), Ok(()));
+        assert_eq!(check(&["root", "b"], &["r"]), Ok(()));
+        for (packages, features, named) in [
+            (&["a", "c"][..], &["f"][..], "the package `c`"),
+            // A pattern or version is not a name, though cargo's `-p` takes one.
+            (&["*"], &["f"], "the package `*`"),
+            (&["a@1.0.0"], &["f"], "the package `a@1.0.0`"),
+            (&["a"], &["f", "g"], "the feature `g`"),
+            (&["b"], &["f"], "the feature `f`"),
+            (&["a"], &["hidden"], "the feature `hidden`"),
+            (&["a"], &["plain"], "the feature `plain`"),
+            (&["a"], &["a/f"], "the feature `a/f`"),
+        ] {
+            match check(packages, features) {
+                Err(LegError::Unknown(why)) => assert!(why.contains(named), "{why}"),
+                other => panic!("{packages:?} {features:?}: {other:?}"),
+            }
+        }
+
+        std::fs::write(root.join("crates/b/Cargo.toml"), "[package").unwrap();
+        assert!(matches!(
+            check(&["a"], &["f"]),
+            Err(LegError::Unreadable(_))
+        ));
+        // Without a leg nothing is read.
+        assert_eq!(check_legs(root, std::iter::empty()), Ok(()));
+    }
+
+    #[test]
+    fn a_leg_over_a_member_is_refused_where_only_the_root_package_takes_features() {
+        let member = "[package]\nname = \"a\"\n[features]\nf = []\n";
+        // Lines of the root's [package], of its [workspace], and whether cargo
+        // gives `--features` to the member `a`.
+        for (package, workspace, applies) in [
+            ("", "", false),
+            ("edition = \"2018\"", "", false),
+            ("edition = \"2021\"", "", true),
+            ("edition = \"2024\"", "", true),
+            ("edition = \"2021\"", "resolver = \"1\"", false),
+            ("edition = \"2021\"\nresolver = \"1\"", "", false),
+            ("edition = \"2018\"", "resolver = \"2\"", true),
+            ("edition = \"2018\"\nresolver = \"2\"", "", true),
+            ("edition = \"2018\"", "resolver = \"3\"", true),
+            (
+                "edition.workspace = true",
+                "package.edition = \"2021\"",
+                true,
+            ),
+            (
+                "edition.workspace = true",
+                "package.edition = \"2018\"",
+                false,
+            ),
+        ] {
+            let manifest = format!(
+                "[package]\nname = \"root\"\n{package}\n[features]\nf = []\n\
+                 [workspace]\nmembers = [\"a\"]\n{workspace}\n"
+            );
+            let dir = tree(&[("Cargo.toml", &manifest), ("a/Cargo.toml", member)]);
+            let root = Utf8Path::from_path(dir.path()).unwrap();
+            let check =
+                |packages: &[&str]| check_legs(root, std::iter::once(&leg(packages, &["f"])));
+            assert_eq!(check(&["root"]), Ok(()), "{manifest}");
+            for packages in [&["a"][..], &["root", "a"]] {
+                match check(packages) {
+                    Ok(()) => assert!(applies, "{manifest}"),
+                    Err(LegError::Unapplied(why)) => {
+                        assert!(!applies, "{manifest}");
+                        assert!(why.contains("the package `a`"), "{why}");
+                    }
+                    other => panic!("{manifest}: {other:?}"),
+                }
+            }
+        }
+        // Without a root package, every selected member takes them.
+        let dir = tree(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
+            ("a/Cargo.toml", member),
+        ]);
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let checked = check_legs(root, std::iter::once(&leg(&["a"], &["f"])));
+        assert_eq!(checked, Ok(()));
     }
 
     #[test]

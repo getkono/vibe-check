@@ -8,13 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_core::catalogue;
 use vibe_check_core::config::{self, Config};
-use vibe_check_core::ecosystem::{Detected, detect};
+use vibe_check_core::ecosystem::{Detected, Ecosystem, detect};
 use vibe_check_core::plan::{self, PlanRequest, PlannedCheck};
 use vibe_check_core::report;
 use vibe_check_core::result::Weakening;
 use vibe_check_core::waiver::{DecisionTime, Waivers, parse_trailers};
 use vibe_check_core::weaken;
 
+use crate::cargo_workspace::{self, LegError};
 use crate::git::{self, HeadCommit};
 
 /// What the caller asks for.
@@ -119,11 +120,42 @@ fn base_revision(request: &Request, root: &Utf8Path) -> Option<String> {
         .default_base_branch()
 }
 
+/// Refuse a `[[rust.leg]]` that names a package or feature its scope does not
+/// have, or that cargo would run without its features, whichever checks were
+/// selected: like a waiver that names nothing, it is a mistake in the file.
+fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
+    let Some(rust) = &config.rust else {
+        return Ok(());
+    };
+    let listed = config.scope_paths(Ecosystem::Rust).unwrap_or_default();
+    let scopes = if listed.is_empty() {
+        vec![Utf8Path::new(".")]
+    } else {
+        listed
+    };
+    for scope in scopes {
+        cargo_workspace::check_legs(&root.join(scope), rust.legs_in(scope)).map_err(
+            |e| match e {
+                LegError::Unknown(why) | LegError::Unapplied(why) => PrepareError::Usage(format!(
+                    "{} is invalid: {why} (scope `{scope}`)",
+                    config::FILE_NAME
+                )),
+                LegError::Unreadable(why) => PrepareError::Failure(format!(
+                    "cannot check the packages and features of rust.leg in scope `{scope}`: {why}"
+                )),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Resolve the configuration, the change, waivers and the plan.
 ///
 /// # Errors
 /// [`PrepareError::Usage`] for a missing or invalid configuration, an
-/// unconfigured ecosystem, an unknown selector, or `--skip` in CI;
+/// unconfigured ecosystem, an unknown selector, a `[[rust.leg]]` naming an
+/// unknown package or feature, or one cargo would run without its features, or
+/// `--skip` in CI;
 /// [`PrepareError::Failure`] when the repository cannot be read.
 pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     let root = request.root.clone();
@@ -196,6 +228,7 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
         select: &request.select,
     })
     .map_err(|e| PrepareError::Usage(e.to_string()))?;
+    check_legs(&root, &config)?;
     let defs: Vec<_> = planned.iter().map(|p| p.def.clone()).collect();
 
     if !request.skip.is_empty() && ci {

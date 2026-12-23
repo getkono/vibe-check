@@ -14,6 +14,8 @@
 //! version: versions come from the tool map compiled into vibe-check, and a
 //! pin in the repository's own mise configuration wins over it.
 
+use std::collections::BTreeSet;
+
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use jiff::civil::Date;
 use schemars::JsonSchema;
@@ -242,6 +244,38 @@ pub enum RustTest {
     Cargo,
     /// No tests.
     None,
+}
+
+/// A check a `[[rust.leg]]` can run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum LegCheck {
+    /// The tests, with the runner `rust.test` names: `rust.test#NAME`.
+    Test,
+    /// Clippy with warnings denied: `rust.clippy#NAME`.
+    Clippy,
+}
+
+/// Extra features for chosen packages, checked on top of what `rust.features`
+/// covers: a feature that must be tested but never be on by default.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RustLeg {
+    /// The leg's name. Its checks' ids are `rust.test#NAME` and
+    /// `rust.clippy#NAME`.
+    pub name: String,
+    /// The workspace members it covers, by package name.
+    pub packages: Vec<String>,
+    /// The features it turns on besides the default ones; each must be
+    /// declared by one of `packages`.
+    pub features: Vec<String>,
+    /// What it runs.
+    pub checks: Vec<LegCheck>,
+    /// The `[[rust.scope]]` path its packages are in. Required when there is
+    /// more than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub scope: Option<Utf8PathBuf>,
 }
 
 /// Which feature set Rust checks build with.
@@ -488,6 +522,10 @@ pub struct RustConfig {
     /// on a top-level entry one matches, after their tests passed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_leaks: Vec<String>,
+    /// Extra feature legs of `rust.test` and `rust.clippy`, each limited to
+    /// chosen packages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leg: Vec<RustLeg>,
     /// Directories checked as separate workspaces. Default: the root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope: Vec<Scope>,
@@ -538,6 +576,59 @@ fn wildcard(pattern: &str, text: &str, one: impl Fn(char, char) -> bool) -> bool
 }
 
 impl RustConfig {
+    /// The legs that run in `scope`, one of this section's scope paths. One
+    /// that names no scope is in the only one there is, which validation
+    /// makes sure of.
+    pub fn legs_in(&self, scope: &Utf8Path) -> impl Iterator<Item = &RustLeg> {
+        self.leg.iter().filter(move |leg| {
+            leg.scope
+                .as_deref()
+                .is_none_or(|s| path_components(s) == path_components(scope))
+        })
+    }
+
+    fn validate_legs(&self) -> Result<(), ConfigError> {
+        let mut scopes: BTreeSet<_> = self
+            .scope
+            .iter()
+            .map(|s| path_components(&s.path))
+            .collect();
+        if scopes.is_empty() {
+            scopes.insert(Vec::new());
+        }
+        let mut names = BTreeSet::new();
+        for leg in &self.leg {
+            validate_name("rust.leg", &leg.name)?;
+            let named = leg.scope.as_deref().map(path_components);
+            let twice = (1..leg.checks.len()).any(|i| leg.checks[..i].contains(&leg.checks[i]));
+            let why = if named.is_none() && scopes.len() > 1 {
+                "needs a `scope`, the rust.scope path its packages are in, because there is \
+                 more than one"
+            } else if named.as_ref().is_some_and(|s| !scopes.contains(s)) {
+                "has a `scope` that is not a rust.scope path"
+            } else if leg.packages.is_empty() {
+                "has an empty `packages`"
+            } else if leg.features.is_empty() {
+                "has an empty `features`"
+            } else if leg.checks.is_empty() {
+                "has an empty `checks`"
+            } else if twice {
+                "lists a check twice"
+            } else if leg.checks.contains(&LegCheck::Test) && self.test == RustTest::None {
+                "runs tests, but `rust.test = \"none\"` names no runner for them"
+            } else if !names.insert((named.or_else(|| scopes.first().cloned()), &leg.name)) {
+                "is there twice in one scope"
+            } else {
+                continue;
+            };
+            return Err(ConfigError::Invalid(format!(
+                "rust.leg `{}` {why}",
+                leg.name
+            )));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if let Some(percent) = self.coverage
             && percent > 100
@@ -567,7 +658,7 @@ impl RustConfig {
                 )));
             }
         }
-        Ok(())
+        self.validate_legs()
     }
 }
 
@@ -1276,6 +1367,21 @@ impl Config {
     }
 }
 
+/// Validate the name of a `[[KEY]]` entry, which becomes part of a check id.
+fn validate_name(key: &str, name: &str) -> Result<(), ConfigError> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{key} name `{name}` must be non-empty and use only \
+             letters, digits, `-` and `_`"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate the `[[KEY]]` entries that name a repository's own command: a
 /// non-empty command, and a name that is unique among them and fits in a
 /// check id.
@@ -1283,23 +1389,14 @@ fn validate_named_commands<'a>(
     key: &str,
     entries: impl Iterator<Item = (&'a str, &'a [String])>,
 ) -> Result<(), ConfigError> {
-    let mut names = std::collections::BTreeSet::new();
+    let mut names = BTreeSet::new();
     for (name, command) in entries {
         if command.is_empty() {
             return Err(ConfigError::Invalid(format!(
                 "{key} `{name}` has an empty command"
             )));
         }
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(ConfigError::Invalid(format!(
-                "{key} name `{name}` must be non-empty and use only \
-                 letters, digits, `-` and `_`"
-            )));
-        }
+        validate_name(key, name)?;
         if !names.insert(name) {
             return Err(ConfigError::Invalid(format!(
                 "{key} name `{name}` is used twice"
@@ -1411,6 +1508,57 @@ until = 2027-01-15
         for bad in ["-D warnings", "", "-D\\twarnings", "a\\u001fb"] {
             let err = parse(&format!("rustflags = [\"{bad}\"]")).unwrap_err();
             assert!(err.to_string().contains("is not one argument"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_leg_is_complete_and_named_once_in_a_scope_that_exists() {
+        let leg = |name: &str, rest: &str| {
+            format!(
+                "[[rust.leg]]\nname = \"{name}\"\npackages = [\"p\"]\nfeatures = [\"f\"]\n\
+                 checks = [\"test\", \"clippy\"]\n{rest}"
+            )
+        };
+        let parse = |keys: &str| Config::parse(&format!("version = 1\n[rust]\n{keys}"));
+        let one = "[[rust.scope]]\npath = \"a\"\n";
+        let two = "[[rust.scope]]\npath = \"a\"\n[[rust.scope]]\npath = \"b\"\n";
+        let (root, a, b) = (
+            "scope = \".\"\n",
+            leg("x", "scope = \"./a\"\n"),
+            leg("x", "scope = \"b\"\n"),
+        );
+        for good in [
+            leg("x", "") + &leg("y", ""),
+            leg("x", root),
+            format!("{one}{}", leg("x", "")),
+            format!("{two}{a}{b}"),
+        ] {
+            parse(&good).unwrap_or_else(|e| panic!("{e}\n{good}"));
+        }
+        for (bad, why) in [
+            (leg("x#y", ""), "letters, digits"),
+            (leg("", ""), "non-empty"),
+            (leg("x", "") + &leg("x", ""), "twice in one scope"),
+            (leg("x", "") + &leg("x", root), "twice in one scope"),
+            (format!("{two}{a}{a}"), "twice in one scope"),
+            (format!("{two}{}", leg("x", "")), "needs a `scope`"),
+            (format!("{one}{b}"), "not a rust.scope path"),
+            (leg("x", "").replace("\"p\"", ""), "empty `packages`"),
+            (leg("x", "").replace("\"f\"", ""), "empty `features`"),
+            (
+                leg("x", "").replace("\"test\", \"clippy\"", ""),
+                "empty `checks`",
+            ),
+            (leg("x", "").replace("clippy", "test"), "a check twice"),
+            (leg("x", "").replace("clippy", "docs"), "docs"),
+            (leg("x", "args = []\n"), "args"),
+            (
+                format!("test = \"none\"\n{}", leg("x", "")),
+                "names no runner",
+            ),
+        ] {
+            let err = parse(&bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{err}\n{bad}");
         }
     }
 

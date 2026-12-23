@@ -607,6 +607,54 @@ mod tests {
     }
 
     #[test]
+    fn a_legs_id_works_wherever_a_check_is_named_and_the_whole_checks_does_not_cover_it() {
+        let config = |rest: &str| {
+            Config::parse(&format!(
+                "version = 1\n[rust]\n[[rust.scope]]\npath = \"svc\"\n[[rust.leg]]\n\
+                 name = \"fault\"\npackages = [\"p\"]\nfeatures = [\"f\"]\nchecks = [\"test\"]\n\
+                 {rest}"
+            ))
+            .unwrap()
+        };
+        let planned = |rest: &str, select: &[&str]| {
+            plan(PlanRequest {
+                config: &config(rest),
+                detected: &detected(&["svc/Cargo.toml"]),
+                changed: None,
+                select: &select.iter().map(|&s| s.to_owned()).collect::<Vec<_>>(),
+            })
+        };
+        for id in ["rust.test#fault", "rust.test#fault@svc"] {
+            assert_eq!(
+                ids(&planned("", &[id]).unwrap()),
+                ["rust.test#fault@svc"],
+                "{id}"
+            );
+            // `--skip` is checked the same way.
+            assert!(check_target(&catalogue::build(&config("")), "--skip", id, true).is_ok());
+            let rest = format!(
+                "[[waive]]\ncheck = \"{id}\"\nreason = \"r\"\nuntil = 2027-01-01\n\
+                 [baseline]\n\"{id}\" = true\n"
+            );
+            for p in planned(&rest, &[]).unwrap() {
+                assert_eq!(
+                    p.baseline,
+                    p.def.check == "rust.test#fault" || p.def.baseline_default
+                );
+            }
+        }
+        assert_eq!(
+            ids(&planned("", &["rust.test"]).unwrap()),
+            ["rust.test@svc"]
+        );
+        let covers = "[baseline]\n\"rust.test\" = true\n";
+        let leg = &planned(covers, &["rust.test#fault"]).unwrap()[0];
+        assert!(!leg.baseline);
+        assert!(planned("", &["rust.test#other"]).is_err());
+        assert!(planned("", &["rust.clippy#fault"]).is_err());
+    }
+
+    #[test]
     fn baseline_defaults_and_overrides() {
         let config = Config::parse(
             "version = 1\n[baseline]\n\"repo.typos\" = true\n\"repo.dependable\" = false\n",

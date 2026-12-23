@@ -127,6 +127,10 @@ root also has an instance id, `<id>@<path>`, such as `js.test@web`. Waivers,
 `baseline`, `--check` and `--skip` accept either. `--check` also accepts an
 ecosystem name (`rust`).
 
+A [feature leg](#feature-legs) has an id of its own, `<id>#<name>`, such as
+`rust.test#fault` (`rust.test#fault@svc` in the scope `svc`). `rust.test` does
+not include it.
+
 ## Top level
 
 | Key | Type | Default | Meaning |
@@ -163,15 +167,17 @@ Every key is optional once the section exists.
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
 | `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
 | `rust.test-leaks` | list of strings | `[]` | Name patterns, such as `["myapp-*"]`, for what tests must not leave in their temporary directory; see [Temporary files](#temporary-files). |
+| `rust.leg` | array of tables | `[]` | Extra feature sets for chosen packages, tested and linted on top of `rust.features`; see [Feature legs](#feature-legs). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
 
-Every Rust check covers every member of the workspace (`--workspace`, which
-cargo-deny also takes, so a root package does not narrow its graph), so
-`[workspace] default-members` does not narrow it. `default-members` chooses
-what a bare `cargo build` builds on a developer's machine. It does not say which
-members are allowed to break, and a gate that followed it would stop checking
-the other members without saying so. To leave a directory out, list it in the
-workspace's `exclude`, or give each workspace its own `rust.scope`.
+Every Rust check except a [feature leg](#feature-legs) covers every member of
+the workspace (`--workspace`, which cargo-deny also takes, so a root package
+does not narrow its graph), so `[workspace] default-members` does not narrow it.
+`default-members` chooses what a bare `cargo build` builds on a developer's
+machine. It does not say which members are allowed to break, and a gate that
+followed it would stop checking the other members without saying so. To leave a
+directory out, list it in the workspace's `exclude`, or give each workspace its
+own `rust.scope`.
 
 Every Rust check except `rust.fmt` runs cargo with `--locked` (`rust.semver`
 runs `cargo fetch --locked` first, as cargo-semver-checks takes no such flag),
@@ -179,6 +185,61 @@ so a check never rewrites `Cargo.lock`. A lockfile that does not match the
 manifests fails the check, and so does a missing one: run
 `cargo update --workspace` (`cargo generate-lockfile` where there is none) and
 commit `Cargo.lock`, for a library too. The failing check's summary says so.
+
+### Feature legs
+
+Some features must be tested but never be on by default, such as one that
+injects faults. `rust.features = "all"` would turn it on for every crate that
+depends on it. A leg turns it on for chosen packages, in checks of its own:
+
+```toml
+[rust]
+features = "default"
+
+[[rust.leg]]
+name = "fault"
+packages = ["store"]
+features = ["fault-injection"]
+checks = ["test", "clippy"]
+```
+
+This adds `rust.test#fault`, which runs the tests of `store` with
+`--features fault-injection`, and `rust.clippy#fault`, which lints it the same
+way. `rust.test` and `rust.clippy` run as before.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `rust.leg.name` | string | required | Ends the ids of the leg's checks. Letters, digits, `-` and `_`, unique in its scope. |
+| `rust.leg.packages` | list of strings | required | The workspace members it covers, by package name (`-p`). |
+| `rust.leg.features` | list of strings | required | Features turned on besides the default ones (`--features`). A package that does not declare one is built without it. |
+| `rust.leg.checks` | list of `"test"`, `"clippy"` | required | What it runs. `"test"` uses the runner `rust.test` names, so it is an error with `rust.test = "none"`. `"clippy"` runs even with `rust.clippy = false`. |
+| `rust.leg.scope` | string | the only scope | The `rust.scope` path the packages are in. Required when there is more than one. |
+
+- vibe-check exits 2 when a leg names a package that is neither the root package
+  nor one `workspace.members` lists, or a feature none of its packages declares.
+  Names are exact: `store/fault-injection`, a version or a glob is refused. If a
+  member's manifest cannot be read, the run fails instead (exit 1). A path
+  dependency cargo adds to the workspace by itself has to be listed in
+  `workspace.members` first.
+- It also exits 2 when a leg names a member other than the root package in a
+  workspace that has a root package and uses cargo's feature resolver 1 (an
+  edition before 2021 and no `resolver`, or `resolver = "1"`). Cargo then turns
+  `--features` on for the root package alone, so the leg would pass with its
+  features off. Set `resolver = "2"`. A workspace without a root package is not
+  affected.
+- `rust.rustflags` and `rust.test-leaks` apply to a leg too, and it takes its
+  turn with the other cargo checks.
+- A waiver, baseline or `--check` that names `rust.test` does not cover
+  `rust.test#fault`; name the leg.
+- A leg's packages and features are part of its result-cache key. Its inputs are
+  the whole repository, as for every check that compiles: a test can read any
+  file, so a narrower set could reuse a pass that no longer holds.
+- With nextest, doctests run in a second step, and cargo refuses that step where
+  none of the packages has a library. Use `rust.test = "cargo"` for a leg over
+  binaries alone.
+
+Removing a leg, or a package, feature or check from one, relative to the merge
+base is reported as [weakening](#rules).
 
 ### Temporary files
 
