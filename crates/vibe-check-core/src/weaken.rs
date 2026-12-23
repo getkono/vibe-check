@@ -3,8 +3,9 @@
 //! The configuration is read from the pull request's own head, so a pull
 //! request can turn its own checks off. That is allowed — it is how a
 //! repository changes its mind — but it is never silent: every check disabled,
-//! waiver added, baseline widened, ecosystem ignored or host variable passed
-//! through (`[env]`) is listed in the report.
+//! waiver added, baseline widened, ecosystem ignored, compiler flag dropped
+//! (`rust.rustflags`) or host variable passed through (`[env]`) is listed in
+//! the report.
 
 use std::collections::BTreeSet;
 
@@ -17,6 +18,45 @@ fn weakening(kind: &str, detail: String) -> Weakening {
         kind: kind.to_owned(),
         detail,
     }
+}
+
+/// Compiler flags as units: a deny or forbid flag with its lint, whichever
+/// way it is spelled (`-D x`, `-Dx`, `--deny=x`), and any other argument alone.
+fn flag_units(flags: &[String]) -> Vec<(Option<char>, &str)> {
+    let mut units = Vec::new();
+    let mut rest = flags.iter().map(String::as_str);
+    while let Some(flag) = rest.next() {
+        let denied = [("--deny", 'D'), ("--forbid", 'F'), ("-D", 'D'), ("-F", 'F')]
+            .into_iter()
+            .find_map(|(spelling, level)| Some((level, flag.strip_prefix(spelling)?)));
+        units.push(match denied {
+            Some((level, "")) => (Some(level), rest.next().unwrap_or_default()),
+            Some((level, lint)) => (Some(level), lint.strip_prefix('=').unwrap_or(lint)),
+            None => (None, flag),
+        });
+    }
+    units
+}
+
+/// Whether `head`'s compiler flags may let through what `base`'s did not:
+/// they are anything but `base`'s own, in order, with deny or forbid flags
+/// added. An added flag of any other kind can (`-A`, `--cap-lints`, a `--cfg`
+/// that compiles code out), so it counts.
+fn loosens(base: Option<&[String]>, head: Option<&[String]>) -> bool {
+    let Some(head) = head else {
+        return base.is_some();
+    };
+    // Setting no flags drops whatever the caller's `RUSTFLAGS` held.
+    if base.is_none() && head.is_empty() {
+        return true;
+    }
+    let mut kept = flag_units(base.unwrap_or_default()).into_iter().peekable();
+    for unit in flag_units(head) {
+        if kept.next_if_eq(&unit).is_none() && unit.0.is_none() {
+            return true;
+        }
+    }
+    kept.peek().is_some()
 }
 
 /// Compare the merge base's configuration with the head's.
@@ -37,8 +77,33 @@ pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
         ));
     }
 
-    let base_defs = catalogue::build(base);
-    let head_defs = catalogue::build(head);
+    if loosens(base.rustflags(), head.rustflags()) {
+        let shown = |config: &Config| {
+            config
+                .rustflags()
+                .map_or_else(|| "unset".to_owned(), |flags| format!("`{flags:?}`"))
+        };
+        out.push(weakening(
+            "rustflags-changed",
+            format!(
+                "`rust.rustflags` is {} on the merge base and {} here",
+                shown(base),
+                shown(head)
+            ),
+        ));
+    }
+
+    // Built without the compiler flags, compared above: they are in every
+    // Rust check's steps, and would list each check as changed.
+    let unflagged = |config: &Config| {
+        let mut config = config.clone();
+        if let Some(rust) = &mut config.rust {
+            rust.rustflags = None;
+        }
+        catalogue::build(&config)
+    };
+    let base_defs = unflagged(base);
+    let head_defs = unflagged(head);
     for def in &head_defs {
         if let Some(old) = base_defs
             .iter()
@@ -263,6 +328,50 @@ mod tests {
             ),
             ["env-secret-passed"],
             "a name moved to the secrets list is surfaced"
+        );
+    }
+
+    #[test]
+    fn loosening_the_compiler_flags_is_surfaced_once() {
+        let with = |flags: &str| {
+            format!(
+                "version = 1\n[rust]\n{flags}\n[repo]\n[[repo.command]]\nname = \"lean\"\n\
+                 command = [\"cargo\", \"build\"]\ngroup = \"cargo\"\n"
+            )
+        };
+        let list = |flags: &[&str]| with(&format!("rustflags = {flags:?}"));
+        let unset = with("");
+        let none = list(&[]);
+        let deny = list(&["-D", "warnings"]);
+        let cfg = list(&["-Dwarnings", "--cfg", "x"]);
+        for (base, head) in [
+            (&deny, &unset),
+            (&none, &unset),
+            (&unset, &none),
+            (&deny, &none),
+            (&cfg, &deny),
+            (&deny, &cfg),
+            (&cfg, &list(&["--cfg", "x", "-Dwarnings"])),
+            (&deny, &list(&["-D", "warnings", "-A", "unused"])),
+            (&deny, &list(&["-D", "unused"])),
+            (&unset, &list(&["-A", "unused"])),
+        ] {
+            assert_eq!(kinds(base, head), ["rustflags-changed"], "{base}\n{head}");
+        }
+        for (base, head) in [
+            (&unset, &deny),
+            (&none, &deny),
+            (&deny, &list(&["--deny=warnings"])),
+            (
+                &cfg,
+                &list(&["-Funsafe_code", "-D", "warnings", "--cfg", "x", "-Dunused"]),
+            ),
+        ] {
+            assert!(kinds(base, head).is_empty(), "{base}\n{head}");
+        }
+        assert_eq!(
+            details(&deny, &unset)[0].1,
+            "`rust.rustflags` is `[\"-D\", \"warnings\"]` on the merge base and unset here"
         );
     }
 
