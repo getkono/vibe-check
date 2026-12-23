@@ -98,10 +98,25 @@ until = 2027-01-15
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
-  since a check runs pull-request code, and git commit and tag signing is turned off through `GIT_CONFIG_*`,
-  so tests that run `git commit` pass locally under a global
-  `commit.gpgsign = true`. A build that needs more of the job's environment
-  names it in [`[env]`](#env).
+  since a check runs pull-request code. Commit and tag signing that your global
+  or system git config turns on is therefore off in a check, so tests that run
+  `git commit` pass locally under a global `commit.gpgsign = true`. Signing that
+  a repository's own config turns on stays on. A build that needs more of the
+  job's environment names it in [`[env]`](#env).
+- **`git config --global` differs while your config signs.** To turn that
+  signing off, a check sees `GIT_CONFIG_GLOBAL` set to a temporary file that
+  includes your global config. Git commands read your settings through it, but
+  three things change for a test that uses `git config --global`:
+  - Reading a key you set finds nothing and exits 1, because `--global` does
+    not follow includes. `git config <key>` and
+    `git config --global --includes <key>` do find it.
+  - What it writes is discarded when the check ends.
+  - Moving `HOME` no longer isolates it: every test in the check writes to that
+    one file, not to its own `$HOME/.gitconfig`, so a value one test sets is
+    seen by the others. A test that sets its own `GIT_CONFIG_GLOBAL` is
+    isolated.
+
+  None of this applies where git does not sign by default, as in most CI jobs.
 
 ## Check ids
 
