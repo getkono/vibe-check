@@ -1717,6 +1717,136 @@ fn a_missing_lockfile_fails_the_cargo_check_and_none_is_written() {
     assert!(!f.repo.root().join("Cargo.lock").exists());
 }
 
+/// The key under test, as its line in `[rust]`.
+const DENY_WARNINGS: &str = "rustflags = [\"-D\", \"warnings\"]\n";
+
+/// For a crate holding an unused variable:
+/// `rust.test` and `rust.msrv`, and a cargo command that logs the
+/// `RUSTFLAGS` it saw to `flags.log` beside the stubs.
+fn warning_config(rustflags: &str) -> String {
+    format!(
+        "{TYPOS_ONLY}[[repo.command]]\nname = \"lean\"\ncommand = [\"lean\"]\n\
+         group = \"cargo\"\n[rust]\nfmt = false\nclippy = false\ntest = \"cargo\"\n\
+         docs = false\ndeny = false\nadvisories = false\nmsrv = true\n{rustflags}"
+    )
+}
+
+fn warning_fixture(rustflags: &str) -> Fixture {
+    let mut f = Fixture::new(&warning_config(rustflags));
+    f.repo.write(".gitignore", "target\n");
+    f.repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         rust-version = \"1.70\"\n\n[workspace]\n",
+    );
+    f.repo
+        .write("Cargo.lock", STALE_LOCK.replace("0.0.9", "0.1.0"));
+    f.repo
+        .write("src/lib.rs", "pub fn f() { let unused = 1; }\n");
+    f.repo.commit("feat: a crate that warns");
+    // As cargo-hack does, but on the toolchain at hand.
+    f.stubs.add(
+        "cargo-hack",
+        "shift\n[ \"$1\" = \"--version\" ] && echo 'cargo-hack 0.0.0-stub' && exit 0\n\
+         [ \"$2\" = \"--rust-version\" ] || exit 64\nshift 2\nexec cargo check \"$@\"",
+    );
+    f.stubs.add(
+        "lean",
+        "echo \"[$RUSTFLAGS]\" >> \"$(dirname \"$0\")/flags.log\"",
+    );
+    f
+}
+
+/// Runs the fixture with the real cargo, and the result cache on.
+fn run_cached_with_cargo(f: &Fixture, args: &[&str], rustflags: Option<&str>) -> Output {
+    let toolchain = Utf8Path::new(env!("CARGO")).parent().unwrap();
+    let path = format!("{toolchain}:{}", f.stubs.path());
+    let mut env = vec![("PATH", path.as_str()), ("CARGO_NET_OFFLINE", "true")];
+    env.extend(rustflags.map(|flags| ("RUSTFLAGS", flags)));
+    f.run_with(&[args, &["--format", "json"]].concat(), &env)
+}
+
+/// The notices about `rust.rustflags` in the JSON report.
+fn rustflags_notices(output: &Output) -> usize {
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let notices = report["notices"].as_array().unwrap();
+    notices
+        .iter()
+        .filter(|n| n.as_str().unwrap().contains("`rust.rustflags`"))
+        .count()
+}
+
+#[test]
+fn configured_rustflags_fail_a_warning_that_passes_without_them() {
+    let without = warning_fixture("");
+    let out = run_cached_with_cargo(&without, &[], None);
+    for id in ["rust.test", "rust.msrv", "repo.command.lean"] {
+        assert_eq!(outcome_of(&out, id), "pass", "{}", stdout(&out));
+    }
+
+    let with = warning_fixture(DENY_WARNINGS);
+    let out = run_cached_with_cargo(&with, &[], None);
+    for id in ["rust.test", "rust.msrv"] {
+        let result = result_of(&out, id);
+        assert_eq!(result["outcome"], "fail", "{result}");
+        let log = result["log"].as_str().unwrap();
+        assert!(log.contains("unused variable"), "{log}");
+    }
+    assert_eq!(rustflags_notices(&out), 0);
+    let seen = |f: &Fixture| std::fs::read_to_string(f.stubs.dir().join("flags.log")).unwrap();
+    assert_eq!(seen(&without), "[]\n");
+    assert_eq!(seen(&with), "[-D warnings]\n");
+
+    // The caller's flags do not rescue it.
+    let out = run_cached_with_cargo(&with, &[], Some("-A unused"));
+    assert_eq!(outcome_of(&out, "rust.test"), "fail", "{}", stdout(&out));
+    assert_eq!(outcome_of(&out, "rust.msrv"), "fail", "{}", stdout(&out));
+    assert_eq!(rustflags_notices(&out), 1);
+}
+
+#[test]
+fn a_callers_rustflags_change_neither_the_verdict_nor_the_cache_key_beside_the_key() {
+    let ids = ["rust.test", "rust.msrv", "repo.command.lean"];
+    for (rustflags, second) in [(DENY_WARNINGS, "cached"), ("", "pass")] {
+        let mut f = warning_fixture(rustflags);
+        f.repo.write("src/lib.rs", "pub fn f() {}\n");
+        f.repo.commit("fix: the warning");
+        let out = run_cached_with_cargo(&f, &[], None);
+        for id in ids {
+            assert_eq!(outcome_of(&out, id), "pass", "{}", stdout(&out));
+        }
+        for (flags, notices) in [("-D warnings", 0), ("--cfg other", 1)] {
+            let out = run_cached_with_cargo(&f, &[], Some(flags));
+            for id in ids {
+                assert_eq!(outcome_of(&out, id), second, "{flags}: {}", stdout(&out));
+            }
+            let expected = if rustflags.is_empty() { 0 } else { notices };
+            assert_eq!(rustflags_notices(&out), expected, "{flags}");
+        }
+    }
+}
+
+#[test]
+fn a_baseline_run_uses_the_heads_rustflags() {
+    let baseline = "[baseline]\n\"rust.msrv\" = true\n";
+    let mut f = warning_fixture("");
+    f.repo.branch("feature");
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{}{baseline}", warning_config(DENY_WARNINGS)),
+    );
+    f.repo.commit("ci: deny warnings");
+    let args = ["--base", "master", "--check", "rust.msrv"];
+    let out = run_cached_with_cargo(&f, &args, None);
+    // Without the flags the merge base would pass, and the finding be new.
+    assert_eq!(
+        outcome_of(&out, "rust.msrv"),
+        "pre-existing",
+        "{}",
+        stdout(&out)
+    );
+}
+
 /// A `package.json` with a `test` script, so `init` proposes `js.test`.
 const WITH_TEST_SCRIPT: &str = r#"{"scripts": {"test": "vitest run"}}"#;
 

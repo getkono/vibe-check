@@ -93,8 +93,8 @@ until = 2027-01-15
   `ignore` to opt out on purpose.
 - **Weakening is reported.** The file is read from the pull request's head, so
   a pull request can change its own checks. Every check disabled, waiver added,
-  baseline widened, ecosystem ignored or host variable passed through relative
-  to the merge base is listed in the report.
+  baseline widened, ecosystem ignored, compiler flag dropped or host variable
+  passed through relative to the merge base is listed in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
@@ -195,8 +195,14 @@ rustflags = ["-D", "warnings"]
   `group = "cargo"`, so cargo builds the dependencies once for all of them.
   Other commands, and `[[repo.freshness]]` commands, do not get them.
 - The list replaces the `RUSTFLAGS` of the environment vibe-check runs in; the
-  two are never combined. `rustflags = []` means no flags. Without the key, an
-  inherited `RUSTFLAGS` reaches the checks.
+  two are never combined. When they differ, the report says so under Notices.
+  The inherited value cannot change these checks' results, so it is not in
+  their result-cache key; the list is.
+- `rustflags = []` means no flags. Without the key, an inherited `RUSTFLAGS`
+  reaches the checks and is in the result-cache key.
+- mise's `[env]` could replace the list. If it sets `RUSTFLAGS` or
+  `CARGO_ENCODED_RUSTFLAGS` to other flags, these checks are an error, so
+  remove one of the two.
 - Cargo ignores `build.rustflags` and `target.*.rustflags` in
   `.cargo/config.toml` whenever `RUSTFLAGS` is set. Repeat any you need in the
   list.
@@ -205,6 +211,9 @@ rustflags = ["-D", "warnings"]
 - A command that sets its own `RUSTFLAGS` keeps its own. Listing
   `CARGO_ENCODED_RUSTFLAGS`, which cargo prefers to `RUSTFLAGS`, in
   [`[env]`](#env) beside the key is an error.
+
+Removing the key or a flag relative to the merge base is reported as
+[weakening](#rules). So is adding a flag, unless it denies or forbids a lint.
 
 ## `[js]`
 

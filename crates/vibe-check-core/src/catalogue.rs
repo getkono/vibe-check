@@ -2112,6 +2112,12 @@ group = "cargo"
                 .all(|s| !s.env.contains_key(RUSTFLAGS))
         );
         assert_ne!(unset, build("rustflags = []\n"), "an empty list means none");
+        let key = |flags: &str| {
+            let defs = build(flags);
+            let def = defs.iter().find(|d| d.check == "rust.test").unwrap();
+            crate::cache::key(def, &crate::cache::KeyInputs::default()).unwrap()
+        };
+        assert_ne!(key(""), key("rustflags = [\"-D\", \"warnings\"]\n"));
     }
 
     fn msrv(features: Features) -> String {

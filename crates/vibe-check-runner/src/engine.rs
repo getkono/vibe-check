@@ -35,7 +35,8 @@
 //!    repository does not pin, a repository's own command), gets the
 //!    environment the repository's mise configuration declares, as
 //!    `mise env` prints it (`MiseEnvs`); one that cannot be read is an
-//!    error, never a run without it.
+//!    error, never a run without it. So is one that would replace the
+//!    configured `rust.rustflags` with other flags.
 //! 7. Inputs unchanged since a cached pass → cached. A check that runs the
 //!    project's install of its tool asks the cache before looking for the
 //!    installed entry (step 6 comes after this one for it): a checkout
@@ -159,9 +160,10 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::OnceCell;
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
-    Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, Step, WORKTREE_WRITER, instance_id,
+    Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, RUSTFLAGS, Step, WORKTREE_WRITER,
+    instance_id,
 };
-use vibe_check_core::config::EnvConfig;
+use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig};
 use vibe_check_core::ecosystem::Ecosystem;
 use vibe_check_core::plan::PlannedCheck;
 use vibe_check_core::result::{CheckResult, Finding, Outcome, Report, fingerprint_counts};
@@ -751,6 +753,31 @@ struct Engine {
     tree_left_changed: AtomicBool,
 }
 
+/// Whether `value`, split at `separator` as cargo splits it, holds the same
+/// arguments as `flags`, a `RUSTFLAGS` value.
+fn same_flags(value: &str, separator: char, flags: &str) -> bool {
+    let arguments = value.split(separator).map(str::trim);
+    arguments
+        .filter(|a| !a.is_empty())
+        .eq(flags.split(' ').filter(|a| !a.is_empty()))
+}
+
+/// The notice that `rust.rustflags` replaced the caller's `RUSTFLAGS` for a
+/// planned check, where the two differ. It never shows the caller's value.
+fn replaced_rustflags(planned: &[PlannedCheck], host: &[(String, String)]) -> Option<String> {
+    let flags = planned
+        .iter()
+        .flat_map(|p| &p.def.steps)
+        .find_map(|step| step.env.get(RUSTFLAGS))?;
+    let (_, inherited) = host.iter().find(|(name, _)| name == RUSTFLAGS)?;
+    (!same_flags(inherited, ' ', flags)).then(|| {
+        format!(
+            "`rust.rustflags` (`{flags}`) replaced the `RUSTFLAGS` this run was given, for \
+             the Rust checks and the repository's cargo commands"
+        )
+    })
+}
+
 /// The first line a version command printed: on stdout, or on stderr where
 /// stdout is empty.
 fn version_line(out: &ProcessOutput) -> String {
@@ -1148,6 +1175,40 @@ impl Engine {
             .await
     }
 
+    /// That a command run in `scope` of `tree` builds with `flags`, the
+    /// configuration's `rust.rustflags`. `mise exec`, a `mise run` and a mise
+    /// shim each set the `[env]` of the repository's mise configuration over
+    /// what they are given, so one that names other flags would replace them.
+    /// Refused for a command mise does not run too, so that which tools mise
+    /// provides does not decide which checks have the flags.
+    ///
+    /// # Errors
+    /// Where it names other flags, or cannot be read.
+    async fn keeps_rustflags(
+        &self,
+        tree: &Utf8Path,
+        scope: &Utf8Path,
+        flags: &str,
+    ) -> Result<(), String> {
+        let run = (&self.provisioner, self.exec.as_ref());
+        let declared = self
+            .mise_envs
+            .get(run, &self.prepared.root, tree, scope)
+            .await?;
+        for (name, separator) in [(RUSTFLAGS, ' '), (ENCODED_RUSTFLAGS, '\u{1f}')] {
+            if declared
+                .get(name)
+                .is_some_and(|value| !same_flags(value, separator, flags))
+            {
+                return Err(format!(
+                    "the `[env]` of the repository's mise configuration sets `{name}` to \
+                     flags other than `rust.rustflags`, and would replace them: remove one"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// What the environment of the repository's mise configuration adds to
     /// the cache key of a check scoped at `scope`: each variable with a hash
     /// of its value, which may be a secret. A value can come from outside
@@ -1392,6 +1453,14 @@ impl Engine {
             plan.env.extend(step.env.clone());
             if let Err(e) = self.apply_mise_env(tree, scope, via_mise, &mut plan).await {
                 return StepsOutcome::error(e, String::new());
+            }
+            if let Some(flags) = step.env.get(RUSTFLAGS)
+                && let Err(e) = self.keeps_rustflags(tree, scope, flags).await
+            {
+                return StepsOutcome::error(
+                    format!("`{}` did not run: {e}", step.display()),
+                    String::new(),
+                );
             }
             // Under everything set above. Validation refused any name the
             // plan or step could set, but not one the mise `[env]` declares:
@@ -1846,6 +1915,14 @@ impl Engine {
             }
             other => other,
         };
+        // An inherited variable every step sets itself (`RUSTFLAGS`, under
+        // `rust.rustflags`) reaches none of them, and the value they set is
+        // in the definition: the caller's would only miss the cache.
+        let inherited = self.key_env.iter().filter(|(name, _)| {
+            let steps = &planned_def.steps;
+            !steps.iter().all(|step| step.env.contains_key(name))
+        });
+        let env: Vec<(String, String)> = inherited.chain(&mise_env).cloned().collect();
         let key_for = |tool_versions: Vec<(String, String)>| {
             let (files, range) = hashed.clone()?;
             cache::key(
@@ -1854,7 +1931,7 @@ impl Engine {
                     tool_versions,
                     files,
                     range,
-                    env: [self.key_env.as_slice(), &mise_env].concat(),
+                    env: env.clone(),
                 },
             )
         };
@@ -2246,6 +2323,7 @@ pub async fn run(
         .unwrap_or_default();
     let host: Vec<(String, String)> = std::env::vars().collect();
     let passed = passed_env(host.iter().cloned(), &pass);
+    notices.extend(replaced_rustflags(&prepared.planned, &host));
     let mise_envs = MiseEnvs {
         passed: passed.clone(),
         ..MiseEnvs::default()
