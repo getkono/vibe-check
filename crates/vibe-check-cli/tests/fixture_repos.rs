@@ -1827,6 +1827,33 @@ fn a_callers_rustflags_change_neither_the_verdict_nor_the_cache_key_beside_the_k
 }
 
 #[test]
+fn an_empty_rustflags_list_drops_the_callers_flags_and_says_so() {
+    let caller = Some("-D warnings");
+    let inherits = warning_fixture("");
+    let out = run_cached_with_cargo(&inherits, &[], caller);
+    for id in ["rust.test", "rust.msrv"] {
+        assert_eq!(outcome_of(&out, id), "fail", "{}", stdout(&out));
+    }
+    assert_eq!(rustflags_notices(&out), 0);
+
+    let empty = warning_fixture("rustflags = []\n");
+    let out = run_cached_with_cargo(&empty, &[], caller);
+    for id in ["rust.test", "rust.msrv", "repo.command.lean"] {
+        assert_eq!(outcome_of(&out, id), "pass", "{}", stdout(&out));
+    }
+    assert_eq!(rustflags_notices(&out), 1);
+    let said = stdout(&out);
+    assert!(
+        said.contains("`rust.rustflags` (no flags) replaced"),
+        "{said}"
+    );
+
+    let seen = |f: &Fixture| std::fs::read_to_string(f.stubs.dir().join("flags.log")).unwrap();
+    assert_eq!(seen(&inherits), "[-D warnings]\n");
+    assert_eq!(seen(&empty), "[]\n");
+}
+
+#[test]
 fn a_baseline_run_uses_the_heads_rustflags() {
     let baseline = "[baseline]\n\"rust.msrv\" = true\n";
     let mut f = warning_fixture("");
