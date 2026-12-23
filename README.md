@@ -51,7 +51,7 @@ In GitHub Actions (`init --workflow` writes this for you):
 
 - [Configuration](docs/configuration.md): every key of `vibe-check.toml`.
 - [Integrations](docs/integrations.md): every check and tool, with versions.
-- [CI](docs/ci.md): the GitHub Action, other CI systems, and a pre-push hook.
+- [CI](docs/ci.md): the GitHub Action, other CI systems, and git hooks.
 - [Releasing](docs/releasing.md): release channels and how they stay current.
 - [Security](SECURITY.md): reporting a vulnerability, and how releases are
   verified.

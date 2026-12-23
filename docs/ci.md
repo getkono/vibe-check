@@ -7,8 +7,9 @@ Whatever runs it needs:
 
 - **Full history.** vibe-check computes the merge base itself, so a shallow
   clone fails. Fetch with depth 0, or at least deep enough to reach the base.
-- **`CI` set.** Most CI systems set it. In CI, `--skip` is rejected and a check
-  that needs a merge base and has none errors instead of being skipped.
+- **`CI` set.** Most CI systems set it. In CI, `--skip` and `--changed` are
+  rejected, and a check that needs a merge base and has none errors instead of
+  being skipped.
 - **A required check.** An exit code cannot block a merge by itself. Make the
   vibe-check job a required status check in your branch protection, or a red
   result merges anyway.
@@ -208,16 +209,144 @@ vibe-check run --base origin/main
 main branch; outside GitHub, pass it. `--format json` prints the report as
 JSON for further processing.
 
-## Before you push
+## Git hooks
 
-vibe-check does not manage git hooks. If you want local feedback before a push,
-call it from the hook manager you already use. Keep the hook light, because it
-runs on every push:
+vibe-check does not install or manage git hooks. Call it from the hook manager
+you already use, and the hooks read the same `vibe-check.toml` as CI:
+
+| Hook | Command | What it checks |
+|---|---|---|
+| `commit-msg` | `vibe-check commit-msg <file>` | One message, as `repo.commits` will check the commit. |
+| `pre-commit` | `vibe-check run --changed` | The checks that the uncommitted changes touch. |
+| `pre-push` | `vibe-check run --changed --range <from>..<to>` | The commits being pushed, and the checks they touch. |
+
+**`commit-msg`** reads the message as git will record it, without comment lines
+and what is below the scissors line, and applies your `.convco`. It exits 0
+without checking when `repo.commits` is off, while a merge is in progress, and
+for git's own revert template. It applies no waiver.
+
+**`--changed`** skips each check whose [trigger](configuration.md#triggers) the
+change does not match, and the report says why. A run that touches nothing
+starts no tool. The rule is approximate, so CI refuses `--changed`, as it
+refuses `--skip`, and runs everything. Without `--range`, the change is
+everything that differs from `HEAD`: staged, unstaged, and untracked files that
+are not ignored.
+
+**`--range`** makes `repo.commits` check exactly the commits that `<to>` has and
+`<from>` does not, instead of all those since the merge base with your main
+branch. `<to>` must be `HEAD`, because every other check reads the working tree;
+to push another branch, check it out first.
+
+**The working tree is what gets checked**, not the index and not the pushed
+commits. If you stage part of your changes, a hook also checks the rest unless
+the hook manager sets it aside: hk does with `stash = "git"`, and pre-commit
+does for changes to tracked files. lefthook sets aside only the unstaged part
+of partly staged files, and a plain git hook nothing.
+
+**`--fix`** rewrites files but stages nothing. hk and lefthook stage what it
+fixed, as below. It fixes every file a check covers, not only the staged ones,
+so any unstaged change left in place is rewritten too.
+
+Name the checks that are quick enough for each hook with `--check`, or drop a
+slow one with `--skip`.
+
+### hk
+
+This needs hk 2.13 or later, which gives a step the range being pushed.
+
+```pkl
+hooks {
+    ["commit-msg"] {
+        steps {
+            ["vibe-check"] { check = "vibe-check commit-msg {{commit_msg_file}}" }
+        }
+    }
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps {
+            ["vibe-check"] {
+                check = "vibe-check run --changed --check rust.fmt --check rust.clippy"
+                fix = "vibe-check run --changed --fix --check rust.fmt --check rust.clippy"
+                stage = List("**/*.rs")
+            }
+        }
+    }
+    ["pre-push"] {
+        steps {
+            ["vibe-check"] {
+                // Not for a push that deletes a branch.
+                condition = "not (to_ref matches '^0+$')"
+                check = "vibe-check run --changed --range \"$HK_FROM_REF..$HK_TO_REF\""
+            }
+        }
+    }
+}
+```
+
+### A pre-push script
+
+git tells a `pre-push` hook what it is pushing on standard input. Save this as
+`.git/hooks/pre-push`, or in the repository for lefthook to run:
 
 ```sh
 #!/bin/sh
-# .git/hooks/pre-push, or the equivalent hk, lefthook or pre-commit entry
-exec vibe-check run --check rust.fmt --check rust.clippy
+status=0
+while read -r _ to ref from; do
+  case $ref in refs/heads/*) ;; *) continue ;; esac # a tag
+  case $to in *[!0]*) ;; *) continue ;; esac        # deletes the branch
+  case $from in *[!0]*) ;; *) from=origin/main ;; esac # a new branch
+  vibe-check run --changed --range "$from..$to" || status=1
+done
+exit "$status"
 ```
 
-`--skip <check>` drops a slow check from a local run. It is refused in CI.
+### lefthook
+
+lefthook skips a `pre-push` job when the push changes no file, so an empty
+commit's message is left to `commit-msg` and CI.
+
+```yaml
+commit-msg:
+  jobs:
+    - run: vibe-check commit-msg {1}
+pre-commit:
+  jobs:
+    - run: vibe-check run --changed --fix --check rust.fmt --check rust.clippy
+      stage_fixed: true
+pre-push:
+  jobs:
+    - run: sh scripts/pre-push.sh
+      use_stdin: true
+```
+
+### pre-commit
+
+pre-commit does not stage fixes, so this only checks. It passes the message
+file to a `commit-msg` hook itself.
+
+```yaml
+default_install_hook_types: [commit-msg, pre-commit, pre-push]
+repos:
+  - repo: local
+    hooks:
+      - id: vibe-check-message
+        name: vibe-check commit message
+        language: system
+        stages: [commit-msg]
+        entry: vibe-check commit-msg
+      - id: vibe-check-changed
+        name: vibe-check changed files
+        language: system
+        stages: [pre-commit]
+        always_run: true
+        pass_filenames: false
+        entry: vibe-check run --changed --check rust.fmt --check rust.clippy
+      - id: vibe-check-push
+        name: vibe-check pushed commits
+        language: system
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false
+        entry: sh -c 'vibe-check run --changed --range "$PRE_COMMIT_FROM_REF..$PRE_COMMIT_TO_REF"'
+```
