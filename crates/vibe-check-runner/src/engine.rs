@@ -1271,8 +1271,9 @@ impl Engine {
             if let Err(e) = self.apply_mise_env(tree, scope, via_mise, &mut plan).await {
                 return StepsOutcome::error(e, String::new());
             }
-            // Under everything the plan and step set: validation refused any
-            // name either could set, so this only adds.
+            // Under everything set above. Validation refused any name the
+            // plan or step could set, but not one the mise `[env]` declares:
+            // there the `[env]` wins, as it does under `mise exec`.
             for (name, value) in &self.passed {
                 plan.env
                     .entry(name.clone())

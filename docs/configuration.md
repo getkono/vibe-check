@@ -444,6 +444,10 @@ never written to the key, the report or the cache-spec output. A name must be
 letters, digits and `_`, not starting with a digit, and appear in one list
 only.
 
+A variable your mise configuration's `[env]` also declares gets the value mise
+gives it, not the passed one. mise itself sees the passed value when it reads
+that configuration, so an `[env]` entry can require it or build on it.
+
 Names vibe-check sets or relies on itself are refused in both lists, and
 vibe-check exits 2: the allowlist above (a check already sees it), `LC_ALL`,
 `NO_COLOR` and `CARGO_TERM_COLOR` (every check is given fixed values), and
