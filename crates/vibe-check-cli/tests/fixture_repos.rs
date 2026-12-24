@@ -1364,6 +1364,30 @@ fn a_repo_command_that_rewrites_a_tracked_file_is_an_error() {
     assert!(summary.contains("`vibe-check.toml`"), "{summary}");
 }
 
+/// The only blocking result of this run belongs to no planned check, so
+/// stderr would show nothing but passes without a line of its own for it.
+#[test]
+fn a_changed_tree_is_the_last_outcome_on_stderr() {
+    let f = repo_command_fixture("echo rewritten > vibe-check.toml");
+    for format in ["human", "github"] {
+        let out = f.run(&["--no-cache", "--format", format]);
+        f.repo.git(&["checkout", "--", "vibe-check.toml"]);
+        assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+        let progress = stderr(&out);
+        let lines: Vec<&str> = progress.lines().collect();
+        assert_eq!(lines.len(), 3, "{progress}");
+        assert!(
+            lines[..2].iter().all(|line| line.starts_with("PASS  ")),
+            "{progress}"
+        );
+        assert!(
+            lines[2].starts_with("ERROR        vibe-check.tree  ")
+                && lines[2].contains("`vibe-check.toml`"),
+            "{progress}"
+        );
+    }
+}
+
 #[test]
 fn a_repo_command_that_leaves_an_untracked_file_is_an_error() {
     let f = repo_command_fixture("echo x > clippy.toml");
