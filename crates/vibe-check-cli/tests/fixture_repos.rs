@@ -579,6 +579,77 @@ fn zizmor_passes_only_on_a_readable_sarif_document_with_no_results() {
     assert_eq!(outcome_of(&out, "repo.zizmor"), "error");
 }
 
+/// Both workflow linters over a repository with no workflow, each a stand-in
+/// that exits 3 with no `.github/workflows/ci.yml` to read, as the real ones
+/// do, and reports one finding when that file contains `BAD`.
+fn workflow_fixture(config: &str) -> Fixture {
+    let config = ZIZMOR_ONLY.replace("[\"zizmor\"]", "[\"actionlint\", \"zizmor\"]") + config;
+    let f = Fixture::new(&config);
+    let read = "ci=.github/workflows/ci.yml\n\
+                [ -f $ci ] || { echo 'no project was found' >&2; exit 3; }\n";
+    f.stubs.add(
+        "actionlint",
+        &format!(
+            "if [ \"$1\" = \"-version\" ]; then echo \"actionlint-stub 1.0\"; exit 0; fi\n{read}\
+             if grep -q BAD $ci; then echo \"$ci:1:1: BAD [syntax-check]\"; exit 1; fi"
+        ),
+    );
+    f.stubs.add(
+        "zizmor",
+        &format!(
+            "if [ \"$1\" = \"--version\" ]; then echo \"zizmor-stub 1.0\"; exit 0; fi\n{read}\
+             echo '{{\"version\":\"2.1.0\",\"runs\":[{{\"results\":[]}}]}}'"
+        ),
+    );
+    f
+}
+
+#[test]
+fn a_repository_with_no_workflow_passes_the_workflow_linters_and_says_so() {
+    let mut f = workflow_fixture("");
+    // Twice: the reason is not lost to a cached pass.
+    for _ in 0..2 {
+        let out = f.run(&["--format", "json"]);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        for id in ["repo.actionlint", "repo.zizmor"] {
+            let result = result_of(&out, id);
+            assert_eq!(result["outcome"], "pass", "{result}");
+            let summary = result["summary"].as_str().unwrap();
+            assert!(summary.contains("no workflow to check"), "{result}");
+        }
+    }
+
+    // `.github/workflows` with nothing in it that is a workflow: exit 3 still
+    // blocks, though the inputs git lists have not changed.
+    std::fs::create_dir_all(f.repo.root().join(".github/workflows")).unwrap();
+    let out = f.run(&["--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    for id in ["repo.actionlint", "repo.zizmor"] {
+        assert_eq!(outcome_of(&out, id), "fail");
+    }
+
+    f.repo.write(".github/workflows/ci.yml", "BAD\n");
+    f.repo.commit("ci: a workflow");
+    let out = f.run(&["--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.actionlint");
+    assert_eq!(result["findings"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(outcome_of(&out, "repo.zizmor"), "pass");
+}
+
+#[test]
+fn findings_in_the_first_workflow_are_new_against_a_merge_base_without_one() {
+    let mut f = workflow_fixture("[baseline]\n\"repo.actionlint\" = true\n");
+    f.repo.branch("feature");
+    f.repo.write(".github/workflows/ci.yml", "BAD\n");
+    f.repo.commit("ci: the first workflow");
+    let out = f.run(&["--base", "master", "--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.actionlint");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    assert_eq!(result["findings"][0]["pre_existing"], false, "{result}");
+}
+
 /// A shellcheck stand-in that takes its files as arguments, as the real one
 /// does: a named file that is missing is exit 2, and a script containing `BAD`
 /// is a finding and exit 1.

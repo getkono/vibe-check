@@ -15,6 +15,9 @@
 //!    project; one that is runs the check's solution steps (`tsc -b`)
 //!    rather than steps that would check no file (the `project` module).
 //!    Checked again in the merge-base checkout before a baseline run.
+//!    A workflow linter with nothing to read (actionlint where there is no
+//!    `.github/workflows`), which would exit 3, passes without running, once
+//!    its tool is known to be available, and the result says why.
 //! 6. A tool is unavailable → error, with how to install it and the failing
 //!    command's own error lines. Each tool is probed through mise scoped to
 //!    that tool alone ([`Provisioner`]), so a pin no check needs cannot fail
@@ -2108,7 +2111,9 @@ impl Engine {
             .into_iter()
             .filter(|f| at_base.contains(f))
             .collect();
-        if files.is_empty() && def.steps.iter().any(|s| s.args.contains(&Arg::Files)) {
+        if files.is_empty() && def.steps.iter().any(|s| s.args.contains(&Arg::Files))
+            || project::no_workflow(def, &tree, &at_base).is_some()
+        {
             // None of the files it reads exist on the merge base, so no finding
             // can already be there: every one is new.
             result.apply_baseline(&BTreeMap::new(), None);
@@ -2238,6 +2243,11 @@ impl Engine {
                 "no matching files".to_owned(),
                 &versions,
             ));
+        }
+        // Before the cache: a directory git does not list can appear and
+        // leave the cache key unchanged.
+        if let Some(why) = project::no_workflow(def, &self.prepared.root, &self.prepared.tracked) {
+            return Some(made(Outcome::Pass, why.to_owned(), &versions));
         }
 
         // `None`: no key, so nothing is served from the cache or stored.
