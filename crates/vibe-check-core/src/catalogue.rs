@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::config::{
     ActionsTool, CommandGroup, CommandOrder, Commits, Config, DepsTool, Features, GoLint, JsCheck,
     JsTest, JsTypecheck, LegCheck, PackageManager, PythonCheck, PythonTest, PythonTypecheck,
-    RepoConfig, RustFmt, RustTest, Scope, ShellTool, TomlTool,
+    RepoConfig, RustFmt, RustLeg, RustTest, Scope, ShellTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
 
@@ -62,6 +62,16 @@ impl fmt::Display for Arg {
     }
 }
 
+/// Packages of the scope's Cargo workspace.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Packages {
+    /// Every member: `--workspace`.
+    Workspace,
+    /// The members of these names: `-p NAME` for each.
+    Named(Vec<String>),
+}
+
 /// One process a check runs. A check passes only if every step does.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct Step {
@@ -81,6 +91,12 @@ pub struct Step {
     /// other check's cache key.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub with: Vec<String>,
+    /// The packages whose doctests this step runs. `cargo test --doc` fails
+    /// where none of them has a library that can have any, so the runner
+    /// leaves the step out where cargo says that is so, and runs it wherever
+    /// cargo does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doctests_of: Option<Packages>,
 }
 
 impl Step {
@@ -91,6 +107,7 @@ impl Step {
             args: args.iter().map(|a| Arg::Lit((*a).to_owned())).collect(),
             env: BTreeMap::new(),
             with: Vec::new(),
+            doctests_of: None,
         }
     }
 
@@ -583,6 +600,7 @@ impl ProjectTool {
             args: lead.into_iter().map(Arg::Lit).chain(args).collect(),
             env: BTreeMap::new(),
             with: Vec::new(),
+            doctests_of: None,
         }
     }
 
@@ -786,11 +804,11 @@ fn add_clippy(b: &mut Builder, leg: Option<&str>, packages: &[&str], features: &
     def.exclusive = Some("cargo".to_owned());
 }
 
-/// `rust.test`, or a leg's, with `runner` over `packages` with `features`.
+/// `rust.test`, or `leg`'s, with `runner` over `packages` with `features`.
 fn add_tests(
     b: &mut Builder,
     runner: RustTest,
-    leg: Option<&str>,
+    leg: Option<&RustLeg>,
     packages: &[&str],
     features: &[&str],
 ) {
@@ -798,19 +816,24 @@ fn add_tests(
         |rest: &[&str]| Step::cargo("cargo", &[&["test"], packages, rest].concat()).lits(features);
     let (summary, steps) = match runner {
         RustTest::Nextest => {
+            let mut doctests = cargo_test(&["--doc"]);
+            doctests.doctests_of = Some(match leg {
+                None => Packages::Workspace,
+                Some(leg) => Packages::Named(leg.packages.clone()),
+            });
             let run = [&["nextest", "run"], packages, &["--no-tests=pass"]];
             (
                 "tests with cargo-nextest, then doctests",
                 vec![
                     Step::cargo("cargo-nextest", &run.concat()).lits(features),
-                    cargo_test(&["--doc"]),
+                    doctests,
                 ],
             )
         }
         RustTest::Cargo => ("tests with cargo test", vec![cargo_test(&[])]),
         RustTest::None => return,
     };
-    let (id, summary) = named_for_leg("rust.test", summary, leg);
+    let (id, summary) = named_for_leg("rust.test", summary, leg.map(|l| l.name.as_str()));
     let def = b.add(&id, &summary, steps, all_files());
     def.output = OutputFormat::RustTests;
     def.exclusive = Some("cargo".to_owned());
@@ -866,7 +889,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             for check in &leg.checks {
                 let name = Some(leg.name.as_str());
                 match check {
-                    LegCheck::Test => add_tests(&mut b, rust.test, name, &packages, &features),
+                    LegCheck::Test => add_tests(&mut b, rust.test, Some(leg), &packages, &features),
                     LegCheck::Clippy => add_clippy(&mut b, name, &packages, &features),
                 }
             }
@@ -1638,6 +1661,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                 args: command.map(|a| Arg::Lit(a.clone())).collect(),
                 env: BTreeMap::new(),
                 with: Vec::new(),
+                doctests_of: None,
             }],
             all_files(),
         );
@@ -1663,6 +1687,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                 args: command.map(|a| Arg::Lit(a.clone())).collect(),
                 env: BTreeMap::new(),
                 with: Vec::new(),
+                doctests_of: None,
             }],
             all_files(),
         );
@@ -2256,6 +2281,26 @@ group = "cargo"
         let ids: Vec<&String> = defs.keys().filter(|id| !id.starts_with("repo")).collect();
         assert!(ids.contains(&&"rust.clippy#fault".to_owned()), "{ids:?}");
         assert!(!ids.iter().any(|id| id.starts_with("rust.test")), "{ids:?}");
+    }
+
+    #[test]
+    fn only_the_doctest_step_names_the_packages_it_needs_a_library_in() {
+        let defs = rust(&format!("test = \"nextest\"\ncoverage = 80\n{LEG}"));
+        let named = Packages::Named(vec!["store".to_owned(), "wal".to_owned()]);
+        for (id, def) in &defs {
+            for step in &def.steps {
+                let expected = match id.as_str() {
+                    "rust.test" => Some(&Packages::Workspace),
+                    "rust.test#fault" => Some(&named),
+                    _ => None,
+                }
+                .filter(|_| step.args.contains(&Arg::Lit("--doc".to_owned())));
+                assert_eq!(step.doctests_of.as_ref(), expected, "{id}: {step:?}");
+            }
+        }
+        for id in ["rust.test", "rust.test#fault"] {
+            assert!(defs[id].steps[1].doctests_of.is_some(), "{id}");
+        }
     }
 
     #[test]

@@ -77,6 +77,10 @@
 //!    directory that cannot be listed is an error; so is a mise `[env]` that
 //!    sets or unsets the variables naming it, or a cargo `[env]` that forces
 //!    them, since the leftovers would then be elsewhere.
+//!    The doctest step of `rust.test` is left out where `cargo metadata`
+//!    shows that none of its packages has a library that can have doctests,
+//!    since cargo refuses to run it there; the result says so. Where
+//!    that cannot be read, the step runs.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -176,8 +180,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::OnceCell;
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
-    Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, RUSTFLAGS, Step, WORKTREE_WRITER,
-    instance_id,
+    Arg, CheckDef, Inputs, OutputFormat, Packages, PassWhen, ProjectTool, RUSTFLAGS, Step,
+    WORKTREE_WRITER, instance_id,
 };
 use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig, leak_matches};
 use vibe_check_core::ecosystem::Ecosystem;
@@ -1684,6 +1688,83 @@ impl Engine {
         ran
     }
 
+    /// The process that runs `step` of `def` with `args` in `tree`, with
+    /// `temp` as its temporary directory where there is one, and whether mise
+    /// runs it.
+    ///
+    /// # Errors
+    /// Where a tool's pin or the repository's mise environment does not let it
+    /// run as configured.
+    async fn step_plan(
+        &self,
+        def: &CheckDef,
+        step: &Step,
+        args: &[String],
+        tree: &Utf8Path,
+        temp: Option<&Utf8Path>,
+    ) -> Result<(ProcessPlan, bool), String> {
+        let tool = step.tool.as_deref();
+        let scope = def.scope.as_path();
+        if let Some(e) = step
+            .tools()
+            .find_map(|t| self.provisioner.pin_error(scope, Some(t)))
+        {
+            return Err(e.to_owned());
+        }
+        let command = self
+            .provisioner
+            .command_with(scope, tool, &step.with, &step.program, args);
+        let via_mise = self.provisioner.via_mise_with(scope, tool, &step.with);
+        let mut plan = self
+            .provisioner
+            .plan_with(tree, scope, tool, &step.with, command, scope)?;
+        plan.env.extend(step.env.clone());
+        if let Some(temp) = temp {
+            let named = TEMP_VARS.map(|name| (name.to_owned(), temp.to_string()));
+            plan.env.extend(named);
+        }
+        self.apply_mise_env(tree, scope, via_mise, &mut plan)
+            .await?;
+        if let Some(flags) = step.env.get(RUSTFLAGS) {
+            self.keeps_rustflags(tree, scope, flags)
+                .await
+                .map_err(|e| format!("`{}` did not run: {e}", step.display()))?;
+        }
+        // Under everything set above. Validation refused any name the plan or
+        // step could set, but not one the mise `[env]` declares: there the
+        // `[env]` wins, as it does under `mise exec`.
+        for (name, value) in &self.passed {
+            plan.env
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+        plan.timeout = self.options.timeout;
+        Ok((plan, via_mise))
+    }
+
+    /// Whether cargo, run as `step` is, says that no package of `packages`
+    /// has a library that can have doctests. `false` wherever it does not
+    /// say, so that the step runs and cargo decides.
+    async fn has_no_doctests(
+        &self,
+        def: &CheckDef,
+        step: &Step,
+        packages: &Packages,
+        tree: &Utf8Path,
+        temp: Option<&Utf8Path>,
+    ) -> bool {
+        let args = cargo_workspace::METADATA.map(ToOwned::to_owned);
+        let Ok((plan, _)) = self.step_plan(def, step, &args, tree, temp).await else {
+            return false;
+        };
+        match self.exec.run(&plan).await {
+            Ok(out) if out.succeeded() && !out.truncated => {
+                cargo_workspace::no_doctests(&out.stdout, packages)
+            }
+            _ => false,
+        }
+    }
+
     /// [`Self::run_steps`], with `temp` as every step's temporary directory,
     /// or the caller's where there is none. The steps are the check's
     /// solution steps where the project file found in `tree` is a
@@ -1709,7 +1790,19 @@ impl Engine {
         };
         let base = self.prepared.merge_base.as_deref();
         let mut last: Option<ProcessOutput> = None;
+        let mut passed = "passed".to_owned();
         for (index, step) in steps.iter().enumerate() {
+            if let Some(packages) = &step.doctests_of
+                && self.has_no_doctests(def, step, packages, tree, temp).await
+            {
+                // The plan still names the step, so the result says why it
+                // did not run.
+                passed += &format!(
+                    "; `{}` left out, as none of its packages has a library that can have doctests",
+                    step.display()
+                );
+                continue;
+            }
             let args = match self.expand(def, step, tree, base, files, project.as_ref()) {
                 Ok(args) => args,
                 Err(e) => {
@@ -1719,50 +1812,10 @@ impl Engine {
                     );
                 }
             };
-            let tool = step.tool.as_deref();
-            let scope = def.scope.as_path();
-            if let Some(e) = step
-                .tools()
-                .find_map(|t| self.provisioner.pin_error(scope, Some(t)))
-            {
-                return StepsOutcome::error(e.to_owned(), String::new());
-            }
-            let command =
-                self.provisioner
-                    .command_with(scope, tool, &step.with, &step.program, &args);
-            let via_mise = self.provisioner.via_mise_with(scope, tool, &step.with);
-            let mut plan = match self
-                .provisioner
-                .plan_with(tree, scope, tool, &step.with, command, scope)
-            {
-                Ok(plan) => plan,
+            let (plan, via_mise) = match self.step_plan(def, step, &args, tree, temp).await {
+                Ok(planned) => planned,
                 Err(e) => return StepsOutcome::error(e, String::new()),
             };
-            plan.env.extend(step.env.clone());
-            if let Some(temp) = temp {
-                let named = TEMP_VARS.map(|name| (name.to_owned(), temp.to_string()));
-                plan.env.extend(named);
-            }
-            if let Err(e) = self.apply_mise_env(tree, scope, via_mise, &mut plan).await {
-                return StepsOutcome::error(e, String::new());
-            }
-            if let Some(flags) = step.env.get(RUSTFLAGS)
-                && let Err(e) = self.keeps_rustflags(tree, scope, flags).await
-            {
-                return StepsOutcome::error(
-                    format!("`{}` did not run: {e}", step.display()),
-                    String::new(),
-                );
-            }
-            // Under everything set above. Validation refused any name the
-            // plan or step could set, but not one the mise `[env]` declares:
-            // there the `[env]` wins, as it does under `mise exec`.
-            for (name, value) in &self.passed {
-                plan.env
-                    .entry(name.clone())
-                    .or_insert_with(|| value.clone());
-            }
-            plan.timeout = self.options.timeout;
             let output = match self.exec.run(&plan).await {
                 Ok(output) => output,
                 Err(e) => {
@@ -1879,7 +1932,7 @@ impl Engine {
         }
         StepsOutcome {
             outcome: Outcome::Pass,
-            summary: "passed".to_owned(),
+            summary: passed,
             findings: Vec::new(),
             log: String::new(),
             failed_at: None,

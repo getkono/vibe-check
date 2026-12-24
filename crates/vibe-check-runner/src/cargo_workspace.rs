@@ -22,11 +22,18 @@
 //! subtracts. A member this reading misses (one cargo adds implicitly as a
 //! path dependency, say) is still built, and if it declares no
 //! `rust-version` cargo-hack fails on it, which blocks rather than passes.
+//!
+//! Whether any member can have doctests ([`no_doctests`]) is not read from
+//! the manifests. There a member this reading misses would be a library whose
+//! doctests are dropped without a word, so cargo is asked for its own list of
+//! members and targets.
 
 use std::collections::BTreeSet;
 use std::io::Read;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::Deserialize;
+use vibe_check_core::catalogue::Packages;
 use vibe_check_core::config::RustLeg;
 
 /// The largest manifest read; a larger one is an error.
@@ -37,6 +44,67 @@ pub const VISIT_CAP: usize = 10_000;
 
 /// How deep a `**` member glob descends.
 const DEPTH_CAP: usize = 16;
+
+/// The cargo arguments that print what [`no_doctests`] reads: every workspace
+/// member with its targets. `--no-deps` resolves nothing, so it needs no
+/// network and never writes `Cargo.lock`.
+pub const METADATA: [&str; 4] = ["metadata", "--no-deps", "--format-version", "1"];
+
+/// The target kinds cargo runs no doctests for. A library is listed under its
+/// crate types, and rustdoc can link only against a `lib`, `rlib` or
+/// `proc-macro`. `cargo test --doc` counts the other three as no library.
+const NO_DOCTESTS: [&str; 8] = [
+    "bin",
+    "example",
+    "test",
+    "bench",
+    "custom-build",
+    "cdylib",
+    "dylib",
+    "staticlib",
+];
+
+/// The part of `cargo metadata`'s output [`no_doctests`] reads.
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<MetadataPackage>,
+}
+
+#[derive(Deserialize)]
+struct MetadataPackage {
+    name: String,
+    targets: Vec<MetadataTarget>,
+}
+
+#[derive(Deserialize)]
+struct MetadataTarget {
+    kind: Vec<String>,
+}
+
+/// Whether `metadata`, what cargo prints for [`METADATA`], shows that none of
+/// `packages` has a target that can have doctests, which is where
+/// `cargo test --doc` fails with "no library targets found".
+///
+/// `false` where it does not show that: output that cannot be read, a package
+/// it does not list, no package at all, or a kind of target not known here.
+#[must_use]
+pub fn no_doctests(metadata: &[u8], packages: &Packages) -> bool {
+    let Ok(metadata) = serde_json::from_slice::<Metadata>(metadata) else {
+        return false;
+    };
+    let mut listed = metadata.packages;
+    if let Packages::Named(names) = packages {
+        if !names.iter().all(|n| listed.iter().any(|p| p.name == *n)) {
+            return false;
+        }
+        listed.retain(|p| names.contains(&p.name));
+    }
+    !listed.is_empty()
+        && listed
+            .iter()
+            .flat_map(|p| &p.targets)
+            .all(|t| !t.kind.is_empty() && t.kind.iter().all(|k| NO_DOCTESTS.contains(&k.as_str())))
+}
 
 /// One workspace member, as its manifest declares it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1008,6 +1076,62 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("real/b"), dir.path().join("alias")).unwrap();
         let got = exclude_without_rust_version(Utf8Path::from_path(dir.path()).unwrap());
         assert_eq!(got.unwrap(), ["--exclude", "b"]);
+    }
+
+    #[test]
+    fn doctests_are_ruled_out_only_where_every_target_is_known_to_have_none() {
+        // `cargo metadata` for packages `a`, `b`, ... with these target kinds.
+        let metadata = |packages: &[&[&[&str]]]| {
+            let packages: Vec<_> = ["a", "b"]
+                .iter()
+                .zip(packages)
+                .map(|(name, targets)| {
+                    let targets: Vec<_> = targets
+                        .iter()
+                        .map(|kind| serde_json::json!({ "kind": kind }))
+                        .collect();
+                    serde_json::json!({ "name": name, "targets": targets })
+                })
+                .collect();
+            serde_json::to_vec(&serde_json::json!({ "packages": packages })).unwrap()
+        };
+        let all = Packages::Workspace;
+        let named = |names: &[&str]| Packages::Named(names.iter().map(|&n| n.into()).collect());
+
+        let bins: &[&[&str]] = &[
+            &["bin"],
+            &["test"],
+            &["example"],
+            &["bench"],
+            &["custom-build"],
+        ];
+        assert!(no_doctests(&metadata(&[bins, bins]), &all));
+        for kind in ["cdylib", "dylib", "staticlib"] {
+            assert!(no_doctests(&metadata(&[&[&[kind]]]), &all), "{kind}");
+        }
+        for kinds in [
+            &["lib"][..],
+            &["rlib"],
+            &["proc-macro"],
+            &["cdylib", "rlib"],
+            &["new"],
+            &[],
+        ] {
+            let one = metadata(&[bins, &[&["bin"], kinds]]);
+            assert!(!no_doctests(&one, &all), "{kinds:?}");
+            // Only the named packages count.
+            assert!(no_doctests(&one, &named(&["a"])), "{kinds:?}");
+            assert!(!no_doctests(&one, &named(&["b"])), "{kinds:?}");
+            assert!(!no_doctests(&one, &named(&["a", "b"])), "{kinds:?}");
+        }
+
+        // What does not say rules nothing out.
+        assert!(!no_doctests(&metadata(&[bins]), &named(&["a", "c"])));
+        assert!(!no_doctests(&metadata(&[]), &all));
+        assert!(!no_doctests(&metadata(&[bins]), &named(&[])));
+        for text in ["", "{}", "error: no", "{\"packages\":[{\"name\":\"a\"}]}"] {
+            assert!(!no_doctests(text.as_bytes(), &all), "{text}");
+        }
     }
 
     #[test]
