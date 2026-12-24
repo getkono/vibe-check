@@ -79,7 +79,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::clock::Stopwatch;
 
@@ -548,6 +548,56 @@ async fn drain(task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool
     }
 }
 
+/// A child's standard input. The read end is kept open here as well, so that
+/// what the child leaves in the pipe can be counted once it has exited: a
+/// write alone succeeds for any input the pipe's buffer holds, read or not.
+struct Input {
+    read: std::io::PipeReader,
+    write: std::io::PipeWriter,
+    bytes: Vec<u8>,
+}
+
+/// An [`Input`] being written.
+struct Writing {
+    read: std::io::PipeReader,
+    writer: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Input {
+    /// A pipe for `bytes`, whose read end `command` gives its child.
+    fn pipe(bytes: Vec<u8>, command: &mut tokio::process::Command) -> std::io::Result<Self> {
+        let (read, write) = std::io::pipe()?;
+        command.stdin(read.try_clone()?);
+        Ok(Self { read, write, bytes })
+    }
+
+    /// Start writing, on its own thread so a long input cannot deadlock
+    /// against full output pipes. It closes the only write end when done, which
+    /// is what ends the input.
+    fn write(self) -> Writing {
+        let Self {
+            read,
+            mut write,
+            bytes,
+        } = self;
+        let writer = tokio::task::spawn_blocking(move || write.write_all(&bytes));
+        Writing { read, writer }
+    }
+}
+
+impl Writing {
+    /// How many bytes the child, which has exited, did not read. Reading them
+    /// lets a blocked writer finish, so this ends.
+    async fn unread(self) -> std::io::Result<u64> {
+        let Self { mut read, writer } = self;
+        let left =
+            tokio::task::spawn_blocking(move || std::io::copy(&mut read, &mut std::io::sink()));
+        let left = left.await.map_err(std::io::Error::other)??;
+        writer.await.map_err(std::io::Error::other)??;
+        Ok(left)
+    }
+}
+
 /// The environment a child sees: the allowlist from `parent`, then `set`.
 #[must_use]
 pub fn child_env(
@@ -684,11 +734,7 @@ impl SystemExec {
             .current_dir(plan.cwd.as_std_path())
             .env_clear()
             .envs(&env)
-            .stdin(if plan.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -697,6 +743,16 @@ impl SystemExec {
         }
         #[cfg(unix)]
         command.process_group(0);
+        let input =
+            match &plan.stdin {
+                Some(bytes) => Some(Input::pipe(bytes.clone(), &mut command).map_err(|e| {
+                    ExecError::Spawn {
+                        program: plan.program.clone(),
+                        detail: format!("cannot make a pipe for its input: {e}"),
+                    }
+                })?),
+                None => None,
+            };
         let mut child = command.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ExecError::NotFound {
@@ -713,15 +769,7 @@ impl SystemExec {
         // `process_group(0)` made the child the leader of a new group, so its
         // pid is the group id.
         let group = child.id();
-        let input = child.stdin.take().zip(plan.stdin.clone());
-        // Its own task, so a long input cannot deadlock against full output
-        // pipes. Dropping the pipe at the end is what ends the input.
-        let in_task = tokio::spawn(async move {
-            match input {
-                Some((mut pipe, bytes)) => pipe.write_all(&bytes).await,
-                None => Ok(()),
-            }
-        });
+        let input = input.map(Input::write);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let out_task = tokio::spawn(async move {
@@ -757,23 +805,21 @@ impl SystemExec {
         kill_group(group);
         let (stdout, out_cut) = drain(out_task).await;
         let (stderr, err_cut) = drain(err_task).await;
-        // Bounded like the readers: a process that left the group can hold the
-        // pipe open and never read it. A program that succeeded without
-        // reading what it was given judged something else; one that failed has
-        // already said so.
-        let in_abort = in_task.abort_handle();
-        let written = match tokio::time::timeout(DRAIN_GRACE, in_task).await {
-            Ok(joined) => joined.map_err(std::io::Error::other).flatten(),
-            Err(_) => {
-                in_abort.abort();
-                Err(std::io::ErrorKind::TimedOut.into())
+        // A program that succeeded without reading all it was given judged
+        // something else; one that failed has already said so.
+        if let Some(input) = input {
+            let unread = input.unread().await;
+            let ignored = match unread {
+                Ok(0) => None,
+                Ok(n) => Some(format!("{n} bytes were left")),
+                Err(e) => Some(e.to_string()),
+            };
+            if let (Some(why), Some(0)) = (ignored, exit_code) {
+                return Err(ExecError::Spawn {
+                    program: plan.program.clone(),
+                    detail: format!("it exited 0 without reading all of its input: {why}"),
+                });
             }
-        };
-        if let (Err(e), Some(0)) = (written, exit_code) {
-            return Err(ExecError::Spawn {
-                program: plan.program.clone(),
-                detail: format!("it exited 0 without reading its input: {e}"),
-            });
         }
         Ok(ProcessOutput {
             exit_code,
@@ -1039,10 +1085,18 @@ mod tests {
         };
         assert_eq!(run("cat", None).await.unwrap().stdout, b"");
         assert_eq!(run("cat", Some(long.clone())).await.unwrap().stdout, long);
-        let err = run("exit 0", Some(long.clone())).await.unwrap_err();
-        assert!(err.to_string().contains("without reading"), "{err}");
-        let failed = run("exit 3", Some(long)).await.unwrap();
-        assert_eq!(failed.exit_code, Some(3));
+        // A short input fits in the pipe's buffer, so writing it succeeds
+        // whether or not it is read, and however long the child lives.
+        let short = b"bad message\n".to_vec();
+        for input in [&short, &long] {
+            for script in ["exit 0", "sleep 0.1; exit 0", "head -c 3 >/dev/null"] {
+                let err = run(script, Some(input.clone())).await.unwrap_err();
+                assert!(err.to_string().contains("without reading"), "{err}");
+            }
+            let failed = run("exit 3", Some(input.clone())).await.unwrap();
+            assert_eq!(failed.exit_code, Some(3));
+        }
+        assert_eq!(run("exit 0", Some(Vec::new())).await.unwrap().stdout, b"");
     }
 
     #[cfg(unix)]
