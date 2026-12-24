@@ -225,7 +225,7 @@ fn takes_all_features(root: &Utf8Path) -> Result<Option<String>, String> {
         .canonicalize_utf8()
         .map_err(|e| format!("cannot resolve the workspace root {root}: {e}"))?;
     let manifest = read_manifest(root, &base, Utf8Path::new(path))?;
-    let Some(package) = table(&manifest, "package", path)? else {
+    let Some(package) = package_table(&manifest, path)? else {
         return Ok(None);
     };
     let workspace = table(&manifest, "workspace", path)?;
@@ -302,7 +302,7 @@ fn members(root: &Utf8Path) -> Result<Vec<Member>, String> {
         None => false,
     };
     let mut out = Vec::new();
-    if root_manifest.contains_key("package") {
+    if package_table(&root_manifest, "Cargo.toml")?.is_some() {
         out.push(member(&root_manifest, "Cargo.toml", inherited)?);
     }
     let Some(workspace) = workspace else {
@@ -348,7 +348,7 @@ fn members(root: &Utf8Path) -> Result<Vec<Member>, String> {
 /// A member's name, and whether it declares a `rust-version` of its own or
 /// inherits one the workspace declares.
 fn member(manifest: &toml::Table, path: &str, inherited: bool) -> Result<Member, String> {
-    let Some(package) = table(manifest, "package", path)? else {
+    let Some(package) = package_table(manifest, path)? else {
         return Err(format!("workspace member {path} has no [package]"));
     };
     let name = package
@@ -397,6 +397,18 @@ fn read_manifest(root: &Utf8Path, base: &Utf8Path, path: &Utf8Path) -> Result<to
     }
     text.parse::<toml::Table>()
         .map_err(|e| format!("cannot parse {path}: {}", e.message()))
+}
+
+/// A manifest's `[package]`, or else its `[project]`: cargo still takes that
+/// deprecated spelling, and ignores it beside a `[package]`.
+fn package_table<'a>(
+    manifest: &'a toml::Table,
+    path: &str,
+) -> Result<Option<&'a toml::Table>, String> {
+    match table(manifest, "package", path)? {
+        None => table(manifest, "project", path),
+        package => Ok(package),
+    }
 }
 
 /// `key` in `parent`, which must be a table if present.
@@ -709,23 +721,32 @@ mod tests {
                 false,
             ),
         ] {
-            let manifest = format!(
-                "[package]\nname = \"root\"\n{package}\n[features]\nf = []\n\
+            let rest = format!(
+                "name = \"root\"\n{package}\n[features]\nf = []\n\
                  [workspace]\nmembers = [\"a\"]\n{workspace}\n"
             );
-            let dir = tree(&[("Cargo.toml", &manifest), ("a/Cargo.toml", member)]);
-            let root = Utf8Path::from_path(dir.path()).unwrap();
-            let check =
-                |packages: &[&str]| check_legs(root, std::iter::once(&leg(packages, &["f"])));
-            assert_eq!(check(&["root"]), Ok(()), "{manifest}");
-            for packages in [&["a"][..], &["root", "a"]] {
-                match check(packages) {
-                    Ok(()) => assert!(applies, "{manifest}"),
-                    Err(LegError::Unapplied(why)) => {
-                        assert!(!applies, "{manifest}");
-                        assert!(why.contains("the package `a`"), "{why}");
+            // The deprecated `[project]` is the same table, and a `[package]`
+            // beside it wins.
+            for manifest in [
+                format!("[package]\n{rest}"),
+                format!("[project]\n{rest}"),
+                format!("[project]\nname = \"old\"\nresolver = \"2\"\n[package]\n{rest}"),
+                format!("[project]\nname = \"old\"\nresolver = \"1\"\n[package]\n{rest}"),
+            ] {
+                let dir = tree(&[("Cargo.toml", &manifest), ("a/Cargo.toml", member)]);
+                let root = Utf8Path::from_path(dir.path()).unwrap();
+                let check =
+                    |packages: &[&str]| check_legs(root, std::iter::once(&leg(packages, &["f"])));
+                assert_eq!(check(&["root"]), Ok(()), "{manifest}");
+                for packages in [&["a"][..], &["root", "a"]] {
+                    match check(packages) {
+                        Ok(()) => assert!(applies, "{manifest}"),
+                        Err(LegError::Unapplied(why)) => {
+                            assert!(!applies, "{manifest}");
+                            assert!(why.contains("the package `a`"), "{why}");
+                        }
+                        other => panic!("{manifest}: {other:?}"),
                     }
-                    other => panic!("{manifest}: {other:?}"),
                 }
             }
         }
@@ -799,6 +820,22 @@ mod tests {
 
         let single = excludes(&[("Cargo.toml", &versioned("solo"))]);
         assert_eq!(single.unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_member_spelled_project_is_read_like_a_package() {
+        let project = |manifest: String| manifest.replace("[package]", "[project]");
+        let root = format!(
+            "{}[workspace]\nmembers = [\"a\", \"b\"]\n",
+            project(unversioned("root"))
+        );
+        let (a, b) = (project(versioned("a")), project(unversioned("b")));
+        let got = excludes(&[
+            ("Cargo.toml", &root),
+            ("a/Cargo.toml", &a),
+            ("b/Cargo.toml", &b),
+        ]);
+        assert_eq!(got.unwrap(), ["--exclude", "b", "--exclude", "root"]);
     }
 
     #[test]
