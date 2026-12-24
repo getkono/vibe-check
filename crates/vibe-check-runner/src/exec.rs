@@ -1179,6 +1179,27 @@ mod tests {
         assert_eq!(SystemExec.run(&plan).await.unwrap().stdout, b"");
     }
 
+    /// Git takes a relative `XDG_CONFIG_HOME` from the directory it runs in, an
+    /// include from the directory of the file that names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relative_xdg_config_home_is_read_from_the_checks_directory() {
+        let script = format!("{} && git config test.from", GitHost::COMMIT);
+        let xdg_file = "xdg \"q\"/git/config";
+        for signing_file in ["home/.gitconfig", xdg_file, "system"] {
+            let host = GitHost::new().await;
+            host.write(xdg_file, "[test]\n\tfrom = xdg\n");
+            host.append(signing_file, GitHost::SIGNS);
+            let mut plan = host.plan(&script);
+            plan.env
+                .insert("XDG_CONFIG_HOME".into(), "../xdg \"q\"".into());
+            let out = SystemExec.run(&plan).await.unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.succeeded(), "{signing_file}: {stderr}");
+            assert_eq!(out.stdout, b"xdg\n", "{signing_file}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn an_unreadable_git_config_counts_as_signing() {
