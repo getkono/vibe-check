@@ -18,6 +18,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_core::catalogue::{self, CheckDef};
 use vibe_check_core::config::{self, Config};
 use vibe_check_core::ecosystem::{detect, fixture_paths};
+use vibe_check_core::result::CheckResult;
 use vibe_check_core::{init, report};
 use vibe_check_runner::cache_spec::{self, SpecRequest};
 use vibe_check_runner::engine::{self, RunOptions};
@@ -114,6 +115,14 @@ fn print(text: &str) {
     let _ = out.flush();
 }
 
+/// Say on stderr how a check ended, while others may still be running. A
+/// write that fails is ignored: the report and the exit code carry the result.
+fn print_progress(result: &CheckResult) {
+    use std::io::Write;
+    let line = format!("{}\n", report::progress(result));
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+}
+
 fn which_mise(env: &BTreeMap<String, String>) -> bool {
     let path = env.get("PATH").map(std::ffi::OsString::from);
     tools::which("mise", path.as_deref()).is_some()
@@ -195,12 +204,17 @@ async fn run_checks(
         path_var: env.get("PATH").map(std::ffi::OsString::from),
         ..RunOptions::default()
     };
-    let report = engine::run(
+    let finished: &(dyn Fn(&CheckResult) + Sync) = match args.format {
+        RunFormat::Human | RunFormat::Github => &print_progress,
+        RunFormat::Json => &|_| (),
+    };
+    let report = engine::run_observed(
         prepared,
         provisioner,
         Arc::new(SystemExec),
         ResultCache::new(cache_dir),
         options,
+        finished,
     )
     .await;
     match args.format {

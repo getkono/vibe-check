@@ -13,6 +13,9 @@ use crate::result::{CheckResult, Outcome, Report};
 /// How many findings per check a human or GitHub rendering shows.
 const FINDINGS_SHOWN: usize = 20;
 
+/// How many characters of a check's headline its [`progress`] line shows.
+const PROGRESS_SHOWN: usize = 200;
+
 /// Untrusted text, such as a commit subject, made safe to quote inside a
 /// backtick code span in a notice, which every format prints: at most `max`
 /// characters, then `…`, with backticks, control characters and bidi
@@ -20,13 +23,19 @@ const FINDINGS_SHOWN: usize = 20;
 /// or reorder what a reader sees.
 #[must_use]
 pub fn inline_untrusted(text: &str, max: usize) -> String {
+    one_line(text, max, |c| c == '`')
+}
+
+/// At most `max` characters of `text`, then `…`, with control characters,
+/// bidi controls and whatever `escaped` names written as `\u{..}`.
+fn one_line(text: &str, max: usize, escaped: impl Fn(char) -> bool) -> String {
     let mut out = String::new();
     for (n, c) in text.chars().enumerate() {
         if n == max {
             out.push('…');
             break;
         }
-        if c == '`'
+        if escaped(c)
             || c.is_control()
             || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         {
@@ -161,6 +170,26 @@ pub fn human(report: &Report) -> String {
     }
     let _ = writeln!(out, "\n{}", tally_line(report));
     out
+}
+
+/// The line that says how one check ended, written while others still run:
+/// its outcome, id and headline, as [`human`] shows them, on one line and cut
+/// short, since the report that follows has the whole of it.
+///
+/// The headline can carry text from pull-request code, such as the name of a
+/// file a command wrote, and these lines are not inside [`github`]'s
+/// `::stop-commands::`. The runner reads two forms of workflow command: `::`
+/// at the start of a line, which the label and the escaped line breaks rule
+/// out, and the older `##[` anywhere in one, which is escaped.
+#[must_use]
+pub fn progress(result: &CheckResult) -> String {
+    format!(
+        "{:<12} {}  {}",
+        label(result.outcome),
+        one_line(&result.id, usize::MAX, |_| false),
+        one_line(&headline(result), PROGRESS_SHOWN, |_| false)
+    )
+    .replace("##[", "##\\u{5b}")
 }
 
 /// The report as pretty JSON.
@@ -479,6 +508,29 @@ mod tests {
                 .any(|c| c
                     .ends_with("::`t` failed%0A::warning file=src/x.rs::detail spoof%0A::guess::")),
             "the detail rides in its finding's annotation as escaped data: {run:?}"
+        );
+    }
+
+    #[test]
+    fn a_progress_line_is_one_line_that_cannot_run_a_workflow_command() {
+        let id = "repo.command.arch@a\n::error::id";
+        let mut result = CheckResult::new(
+            id,
+            "repo.command.arch",
+            Outcome::Fail,
+            "`arch` wrote x\r\n::add-mask::a\u{202e} ##[error]b ###[warning]c",
+        );
+        result.description = Some("::error::D-59".into());
+        assert_eq!(
+            progress(&result),
+            "FAIL         repo.command.arch@a\\u{a}::error::id  ::error::D-59: `arch` wrote \
+             x\\u{d}\\u{a}::add-mask::a\\u{202e} ##\\u{5b}error]b ###\\u{5b}warning]c"
+        );
+
+        let long = CheckResult::new("a", "a", Outcome::Pass, "é".repeat(PROGRESS_SHOWN + 1));
+        assert_eq!(
+            progress(&long),
+            format!("PASS         a  {}…", "é".repeat(PROGRESS_SHOWN))
         );
     }
 
