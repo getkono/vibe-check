@@ -1684,6 +1684,60 @@ impl Engine {
         ran
     }
 
+    /// The process that runs `step` of `def` with `args` in `tree`, with
+    /// `temp` as its temporary directory where there is one, and whether mise
+    /// runs it.
+    ///
+    /// # Errors
+    /// Where a tool's pin or the repository's mise environment does not let it
+    /// run as configured.
+    async fn step_plan(
+        &self,
+        def: &CheckDef,
+        step: &Step,
+        args: &[String],
+        tree: &Utf8Path,
+        temp: Option<&Utf8Path>,
+    ) -> Result<(ProcessPlan, bool), String> {
+        let tool = step.tool.as_deref();
+        let scope = def.scope.as_path();
+        if let Some(e) = step
+            .tools()
+            .find_map(|t| self.provisioner.pin_error(scope, Some(t)))
+        {
+            return Err(e.to_owned());
+        }
+        let command = self
+            .provisioner
+            .command_with(scope, tool, &step.with, &step.program, args);
+        let via_mise = self.provisioner.via_mise_with(scope, tool, &step.with);
+        let mut plan = self
+            .provisioner
+            .plan_with(tree, scope, tool, &step.with, command, scope)?;
+        plan.env.extend(step.env.clone());
+        if let Some(temp) = temp {
+            let named = TEMP_VARS.map(|name| (name.to_owned(), temp.to_string()));
+            plan.env.extend(named);
+        }
+        self.apply_mise_env(tree, scope, via_mise, &mut plan)
+            .await?;
+        if let Some(flags) = step.env.get(RUSTFLAGS) {
+            self.keeps_rustflags(tree, scope, flags)
+                .await
+                .map_err(|e| format!("`{}` did not run: {e}", step.display()))?;
+        }
+        // Under everything set above. Validation refused any name the plan or
+        // step could set, but not one the mise `[env]` declares: there the
+        // `[env]` wins, as it does under `mise exec`.
+        for (name, value) in &self.passed {
+            plan.env
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+        plan.timeout = self.options.timeout;
+        Ok((plan, via_mise))
+    }
+
     /// [`Self::run_steps`], with `temp` as every step's temporary directory,
     /// or the caller's where there is none. The steps are the check's
     /// solution steps where the project file found in `tree` is a
@@ -1719,50 +1773,10 @@ impl Engine {
                     );
                 }
             };
-            let tool = step.tool.as_deref();
-            let scope = def.scope.as_path();
-            if let Some(e) = step
-                .tools()
-                .find_map(|t| self.provisioner.pin_error(scope, Some(t)))
-            {
-                return StepsOutcome::error(e.to_owned(), String::new());
-            }
-            let command =
-                self.provisioner
-                    .command_with(scope, tool, &step.with, &step.program, &args);
-            let via_mise = self.provisioner.via_mise_with(scope, tool, &step.with);
-            let mut plan = match self
-                .provisioner
-                .plan_with(tree, scope, tool, &step.with, command, scope)
-            {
-                Ok(plan) => plan,
+            let (plan, via_mise) = match self.step_plan(def, step, &args, tree, temp).await {
+                Ok(planned) => planned,
                 Err(e) => return StepsOutcome::error(e, String::new()),
             };
-            plan.env.extend(step.env.clone());
-            if let Some(temp) = temp {
-                let named = TEMP_VARS.map(|name| (name.to_owned(), temp.to_string()));
-                plan.env.extend(named);
-            }
-            if let Err(e) = self.apply_mise_env(tree, scope, via_mise, &mut plan).await {
-                return StepsOutcome::error(e, String::new());
-            }
-            if let Some(flags) = step.env.get(RUSTFLAGS)
-                && let Err(e) = self.keeps_rustflags(tree, scope, flags).await
-            {
-                return StepsOutcome::error(
-                    format!("`{}` did not run: {e}", step.display()),
-                    String::new(),
-                );
-            }
-            // Under everything set above. Validation refused any name the
-            // plan or step could set, but not one the mise `[env]` declares:
-            // there the `[env]` wins, as it does under `mise exec`.
-            for (name, value) in &self.passed {
-                plan.env
-                    .entry(name.clone())
-                    .or_insert_with(|| value.clone());
-            }
-            plan.timeout = self.options.timeout;
             let output = match self.exec.run(&plan).await {
                 Ok(output) => output,
                 Err(e) => {
