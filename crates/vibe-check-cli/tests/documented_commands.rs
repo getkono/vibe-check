@@ -115,10 +115,12 @@ fn every_documented_command_parses() {
         }
     }
     // One recipe per hook type for each of hk, lefthook and pre-commit, so the
-    // test cannot pass by finding nothing.
+    // test cannot pass by finding nothing. hk and lefthook share the pre-push
+    // script.
     let count = |what: &str| hooks.iter().filter(|h| h.contains(what)).count();
     assert_eq!(count("commit-msg "), 3, "{hooks:?}");
-    assert_eq!(count("--changed --range "), 3, "{hooks:?}");
+    assert_eq!(count("--changed --range "), 2, "{hooks:?}");
+    assert_eq!(CI.matches("sh scripts/pre-push.sh").count(), 2);
     assert!(count("--changed --fix ") >= 2, "{hooks:?}");
 }
 

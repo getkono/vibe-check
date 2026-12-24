@@ -252,7 +252,9 @@ slow one with `--skip`.
 
 ### hk
 
-This needs hk 2.13 or later, which gives a step the range being pushed.
+This needs hk 1.43 or later, which can hand a step what git tells the hook.
+`pre-push` runs the script [below](#a-pre-push-script), saved as
+`scripts/pre-push.sh`.
 
 ```pkl
 hooks {
@@ -275,9 +277,8 @@ hooks {
     ["pre-push"] {
         steps {
             ["vibe-check"] {
-                // Not for a push that deletes a branch.
-                condition = "not (to_ref matches '^0+$')"
-                check = "vibe-check run --changed --range \"$HK_FROM_REF..$HK_TO_REF\""
+                check = "sh scripts/pre-push.sh"
+                stdin = "{{hook_stdin}}"
             }
         }
     }
@@ -287,7 +288,7 @@ hooks {
 ### A pre-push script
 
 git tells a `pre-push` hook what it is pushing on standard input. Save this as
-`.git/hooks/pre-push`, or in the repository for lefthook to run:
+`.git/hooks/pre-push`, or in the repository for hk and lefthook to run:
 
 ```sh
 #!/bin/sh
@@ -324,6 +325,11 @@ pre-push:
 
 pre-commit does not stage fixes, so this only checks. It passes the message
 file to a `commit-msg` hook itself.
+
+It gives a `pre-push` hook only one of the refs being pushed, and does not
+leave out tags. Pushing a tag on a commit other than `HEAD` can therefore be
+refused as a range that does not end at `HEAD`; push such a tag on its own with
+`SKIP=vibe-check-push`.
 
 ```yaml
 default_install_hook_types: [commit-msg, pre-commit, pre-push]
