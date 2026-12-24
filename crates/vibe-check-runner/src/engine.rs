@@ -79,8 +79,8 @@
 //!    them, since the leftovers would then be elsewhere.
 //!    The doctest step of `rust.test` is left out where `cargo metadata`
 //!    shows that none of its packages has a library that can have doctests,
-//!    since cargo refuses to run it there. Where that cannot be read, the
-//!    step runs.
+//!    since cargo refuses to run it there; the result says so. Where
+//!    that cannot be read, the step runs.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -1790,10 +1790,17 @@ impl Engine {
         };
         let base = self.prepared.merge_base.as_deref();
         let mut last: Option<ProcessOutput> = None;
+        let mut passed = "passed".to_owned();
         for (index, step) in steps.iter().enumerate() {
             if let Some(packages) = &step.doctests_of
                 && self.has_no_doctests(def, step, packages, tree, temp).await
             {
+                // The plan still names the step, so the result says why it
+                // did not run.
+                passed += &format!(
+                    "; `{}` left out, as none of its packages has a library that can have doctests",
+                    step.display()
+                );
                 continue;
             }
             let args = match self.expand(def, step, tree, base, files, project.as_ref()) {
@@ -1925,7 +1932,7 @@ impl Engine {
         }
         StepsOutcome {
             outcome: Outcome::Pass,
-            summary: "passed".to_owned(),
+            summary: passed,
             findings: Vec::new(),
             log: String::new(),
             failed_at: None,

@@ -2493,7 +2493,15 @@ fn nextest_passes_without_a_library_and_a_doctest_still_blocks_with_one() {
     let out = run(&nextest_fixture(&[bin, ("b", "main.rs", "fn main() {}\n")]));
     for id in ["rust.test", "rust.test#x"] {
         assert_eq!(outcome_of(&out, id), "pass", "{id}: {}", stdout(&out));
+        // The plan names the doctest step, so the result says it did not run.
+        let summary = result_of(&out, id)["summary"].to_string();
+        assert!(summary.contains("--doc"), "{id}: {summary}");
+        assert!(summary.contains("left out"), "{id}: {summary}");
     }
+
+    // A library without a failing doctest passes with the step run.
+    let out = run(&nextest_fixture(&[("a", "lib.rs", "pub fn f() {}\n")]));
+    assert_eq!(result_of(&out, "rust.test")["summary"], "passed");
 
     // One library among the members: its doctests run for the workspace, and
     // not for the leg, which does not name it.
