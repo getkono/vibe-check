@@ -30,6 +30,7 @@ use std::time::Duration;
 use camino::Utf8Path;
 use vibe_check_core::result::{Outcome, Report};
 use vibe_check_runner::engine::{self, RunOptions};
+use vibe_check_runner::exec::OUTPUT_CAP;
 use vibe_check_runner::prepare::{self, Request};
 use vibe_check_runner::store::ResultCache;
 use vibe_check_runner::tools::{self, NO_MISE_CONFIG, Provision, Provisioner, RepoFiles, ToolMap};
@@ -779,6 +780,39 @@ fn a_temporary_directory_the_mise_env_names_is_the_one_tests_use() {
 }
 
 #[test]
+fn a_cargo_home_the_mise_env_names_that_forces_the_temporary_directory_is_an_error() {
+    let mut f = with_selected_env();
+    f.select = vec!["rust.test".to_owned()];
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{CONFIG}test-leaks = [\"a-*\"]\n"),
+    );
+    f.repo.commit("chore: leaks");
+    let home = f.state().join("cargo-home");
+    let file = home.join("config.toml");
+    std::fs::create_dir(&home).unwrap();
+    f.declare_env(&format!(r#"{{"CARGO_HOME": "{home}"}}"#));
+    let tested = || f.seen().iter().any(|l| l.starts_with("cargo test"));
+
+    let forced = "[env]\nTMPDIR = { value = \"/forced\", force = true }\n";
+    std::fs::write(&file, forced).unwrap();
+    let report = f.run();
+    assert_eq!(outcome(&report, "rust.test"), Outcome::Error);
+    let summary = &report.results[0].summary;
+    assert!(
+        summary.contains(&format!("the `[env]` of {file} forces `TMPDIR`")),
+        "{summary}"
+    );
+    assert!(!tested(), "the tests ran: {:#?}", f.seen());
+
+    // Without `force`, cargo keeps the directory the check gave it.
+    std::fs::write(&file, "[env]\nTMPDIR = \"/default\"\n").unwrap();
+    let report = f.run();
+    assert_eq!(outcome(&report, "rust.test"), Outcome::Pass, "{report:#?}");
+    assert!(tested(), "the tests never ran: {:#?}", f.seen());
+}
+
+#[test]
 fn a_mise_env_that_cannot_be_read_is_an_error_and_nothing_runs_without_it() {
     let f = with_selected_env();
     std::fs::write(f.state().join("env-fail"), "").unwrap();
@@ -801,6 +835,30 @@ fn a_mise_env_that_cannot_be_read_is_an_error_and_nothing_runs_without_it() {
         "{:#?}",
         f.seen()
     );
+}
+
+#[test]
+fn a_mise_env_that_was_cut_off_is_an_error_and_nothing_runs_without_it() {
+    let f = with_selected_env();
+    // Whitespace past the cap, so what is kept still reads as the whole
+    // environment: only the cut itself says it may not be.
+    let declared = r#"{"PKG_CONFIG_PATH": "/opt/ffmpeg/lib/pkgconfig"}"#;
+    f.declare_env(&format!("{declared}{}", " ".repeat(OUTPUT_CAP)));
+    let report = f.run();
+    assert!(!report.results.is_empty());
+    for result in &report.results {
+        assert_eq!(result.outcome, Outcome::Error, "{}: {report:#?}", result.id);
+        assert!(
+            result
+                .summary
+                .contains("the output of `mise env --json` was cut off"),
+            "{}: {}",
+            result.id,
+            result.summary
+        );
+    }
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(f.seen(), Vec::<String>::new());
 }
 
 #[test]
