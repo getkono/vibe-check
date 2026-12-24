@@ -146,6 +146,7 @@ not include it.
 | `baseline` | table of check id to bool | `{}` | Per-check baseline override; see [Baselines](#baselines). |
 | `waive` | array of tables | `[]` | Time-limited waivers; see [Waivers](#waivers). |
 | `env` | table | absent | Host environment variables passed through to checks; see [`[env]`](#env). |
+| `trigger` | table of check id to list of strings | `{}` | The files `run --changed` runs a check for, replacing its built-in ones; see [Triggers](#triggers). |
 
 ## `[rust]`
 
@@ -510,6 +511,7 @@ passed or failed, vibe-check puts back the files it changed:
 |---|---|---|---|
 | `repo.freshness.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.freshness.<name>`. Unique. |
 | `repo.freshness.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
+| `repo.freshness.trigger` | list of strings | any file | Globs of the files `run --changed` runs it for; see [Triggers](#triggers). |
 
 ```toml
 [[repo.freshness]]
@@ -542,6 +544,7 @@ result cache keys it on every file in the repository.
 | `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
 | `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. It also gets [`rust.rustflags`](#compiler-flags). |
 | `repo.command.order` | `"first"` | none | `"first"` starts it before every check of its group that is not marked first; see below. |
+| `repo.command.trigger` | list of strings | any file | Globs of the files `run --changed` runs it for; see [Triggers](#triggers). |
 
 ```toml
 [[repo.command]]
@@ -670,6 +673,51 @@ runs that code as the same user, so it can read its parent's environment
 anyway (through `/proc` on Linux, for example). Keep secrets out of the
 environment of the job that runs vibe-check altogether; `env.pass-secrets` is
 for a credential the checks are meant to use, not a way to hide one.
+
+## Triggers
+
+`vibe-check run --changed` runs only the checks a local change touches, for a
+[git hook](ci.md#git-hooks). A check it leaves out is reported as skipped, with
+the reason. What touches a check is its trigger:
+
+- a check of a language: that language's sources, manifests, lockfiles and tool
+  configuration. For Rust: `*.rs`, `Cargo.toml`, `Cargo.lock`, anything in a
+  `.cargo` directory, `.config/nextest.toml`, the toolchain file, and the
+  `rustfmt`, `clippy` and `deny` configuration;
+- `repo.actionlint`, `repo.zizmor`, `repo.shellcheck`, `repo.shfmt` and
+  `repo.taplo`: the files they check and their configuration;
+- `repo.dependable`: dependency manifests and lockfiles;
+- `repo.typos`, `[[repo.command]]` and `[[repo.freshness]]`: any file;
+- `repo.commits`: any commit, so it runs only when `--range` names some.
+
+A change to `vibe-check.toml` touches every check but `repo.commits`. A check
+that a touched one needs, such as `js.install`, runs too.
+
+This is a shortcut, not a proof. A Rust test can read `README.md`, and an edit
+to that file does not run it. CI refuses `--changed` and runs everything. Where
+a check depends on more, or on less, say so:
+
+```toml
+[trigger]
+"rust.test" = ["*.rs", "Cargo.toml", "Cargo.lock", "tests/data/**"]
+
+[[repo.command]]
+name = "requirements"
+command = ["cargo", "xtask", "requirements"]
+trigger = ["*.rs", "docs/requirements.md"]
+```
+
+- A list replaces the built-in trigger; it does not add to it.
+- A key of `[trigger]` is a check id or an instance id, and the instance id
+  wins. A `[[repo.command]]` or `[[repo.freshness]]` takes the key on its own
+  entry, not in the table.
+- A glob without `/` matches a file name in any directory. One with `/` matches
+  the path from the repository root. `*` is any text and `?` one character
+  within a name, and `**` between slashes is any number of directories.
+- An empty list, a leading or trailing `/`, `..`, and `[`, `]`, `{`, `}`, `\` or
+  a leading `!` are errors, and vibe-check exits 2.
+- A change inside a submodule shows as a change to the submodule's path.
+- Triggers are not part of a cache key.
 
 ## Baselines
 

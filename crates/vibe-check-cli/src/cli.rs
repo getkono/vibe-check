@@ -79,10 +79,19 @@ pub struct RunArgs {
     /// Skip these checks. Local only: rejected when `CI` is set.
     #[arg(long = "skip", value_name = "ID")]
     pub skip: Vec<String>,
+    /// Run only the checks touched by the change: by each check's trigger, the
+    /// uncommitted changes, staged or not, or those of `--range`. Approximate,
+    /// so local only: rejected when `CI` is set.
+    #[arg(long, conflicts_with = "base")]
+    pub changed: bool,
     /// Compare against this revision (default: `origin/$GITHUB_BASE_REF`,
     /// else the repository's main branch).
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
+    /// Check the commits in this range, such as those a push sends, instead of
+    /// those since the base. It must end at `HEAD`.
+    #[arg(long, value_name = "FROM..TO", conflicts_with = "base")]
+    pub range: Option<String>,
     /// Output format.
     #[arg(long, value_enum, default_value_t)]
     pub format: RunFormat,
@@ -116,6 +125,16 @@ pub enum CiCommand {
 pub enum Command {
     /// Run the planned checks (the default).
     Run(RunArgs),
+    /// Check one commit message as `repo.commits` will check the commit: for a
+    /// `commit-msg` hook.
+    CommitMsg {
+        /// The file holding the message, as git passes it to the hook.
+        #[arg(value_name = "FILE")]
+        file: Utf8PathBuf,
+        /// Where tools come from.
+        #[arg(long, value_enum, default_value_t, env = "VIBE_CHECK_TOOLS")]
+        tools: ToolsMode,
+    },
     /// Detect ecosystems and write an explicit `vibe-check.toml`.
     Init {
         /// Also write `.github/workflows/vibe-check.yml`.
@@ -166,6 +185,7 @@ pub struct Cli {
 /// Subcommand names, and the arguments that are answered without one.
 const SUBCOMMANDS: &[&str] = &[
     "run",
+    "commit-msg",
     "init",
     "plan",
     "tools",
@@ -246,6 +266,8 @@ mod tests {
                 "--base",
                 "main",
             ],
+            vec!["vibe-check", "run", "--changed", "--range", "a..HEAD"],
+            vec!["vibe-check", "commit-msg", ".git/COMMIT_EDITMSG"],
             vec!["vibe-check", "init", "--workflow"],
             vec!["vibe-check", "plan", "--format", "github-matrix"],
             vec!["vibe-check", "tools", "--format", "md"],
@@ -259,6 +281,15 @@ mod tests {
                 Cli::try_parse_from(with_default_command(owned)).is_ok(),
                 "{args:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_base_is_refused_beside_an_option_that_would_ignore_it() {
+        for option in ["--changed", "--range=a..b"] {
+            let args = ["vibe-check", "--base", "main", option];
+            let args = with_default_command(args.iter().map(OsString::from).collect());
+            assert!(Cli::try_parse_from(args).is_err(), "{option}");
         }
     }
 

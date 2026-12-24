@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use vibe_check_core::catalogue;
+use vibe_check_core::catalogue::{self, CheckDef};
 use vibe_check_core::config::{self, Config};
 use vibe_check_core::ecosystem::{Detected, Ecosystem, detect};
 use vibe_check_core::plan::{self, PlanRequest, PlannedCheck};
 use vibe_check_core::report;
 use vibe_check_core::result::Weakening;
+use vibe_check_core::trigger::{self, Change};
 use vibe_check_core::waiver::{DecisionTime, Waivers, parse_trailers};
 use vibe_check_core::weaken;
 
@@ -25,10 +26,15 @@ pub struct Request {
     pub root: Utf8PathBuf,
     /// `--base`: the revision the change is compared against.
     pub base: Option<String>,
+    /// `--range`: the commits under check, as `FROM..TO`, instead of those
+    /// since the merge base with a base revision.
+    pub range: Option<String>,
     /// `--check` selectors.
     pub select: Vec<String>,
     /// `--skip` selectors.
     pub skip: Vec<String>,
+    /// `--changed`: run only the checks the change touches. Local only.
+    pub changed: bool,
     /// The process environment, as a snapshot.
     pub env: BTreeMap<String, String>,
 }
@@ -72,12 +78,19 @@ pub struct Prepared {
     pub head: Option<HeadCommit>,
     /// The merge base, when one was resolved.
     pub merge_base: Option<String>,
+    /// Where the commits `repo.commits` checks start, exclusive: `FROM` of
+    /// `--range`, and otherwise the merge base. The two differ when both ends
+    /// of a range share history that no single merge base covers.
+    pub commits_from: Option<String>,
     /// Paths the change touched, when the merge base is known.
     pub changed: Option<BTreeSet<Utf8PathBuf>>,
     /// The plan.
     pub planned: Vec<PlannedCheck>,
     /// `--skip` selectors, validated.
     pub skip: Vec<String>,
+    /// Under `--changed`, each planned check the change does not touch, by
+    /// instance id, with the reason.
+    pub untouched: BTreeMap<String, String>,
     /// Waivers in force.
     pub waivers: Waivers,
     /// Configuration weakening relative to the merge base.
@@ -88,7 +101,24 @@ pub struct Prepared {
     pub check_errors: BTreeMap<String, String>,
 }
 
-fn read_config(root: &Utf8Path) -> Result<Config, PrepareError> {
+impl Prepared {
+    /// Why the run leaves `def` out, if it does: nothing is run for it, its
+    /// toolchain included.
+    #[must_use]
+    pub fn skipped(&self, def: &CheckDef) -> Option<String> {
+        if self.skip.iter().any(|s| def.selected_by(s)) {
+            return Some("skipped with --skip".to_owned());
+        }
+        self.untouched.get(&def.instance_id()).cloned()
+    }
+}
+
+/// Read and validate the configuration at `root`.
+///
+/// # Errors
+/// [`PrepareError::Usage`] when there is none or it is invalid,
+/// [`PrepareError::Failure`] when it cannot be read.
+pub fn read_config(root: &Utf8Path) -> Result<Config, PrepareError> {
     let path = root.join(config::FILE_NAME);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -118,6 +148,30 @@ fn base_revision(request: &Request, root: &Utf8Path) -> Option<String> {
     karet_vcs::Repository::discover(root.as_std_path())
         .ok()?
         .default_base_branch()
+}
+
+/// The commit a `--range` starts from, exclusive, once it is known to end at
+/// `head`: every check reads the working tree, so a range that ends anywhere
+/// else would report on commits it did not check.
+fn range_start(
+    root: &Utf8Path,
+    range: &str,
+    head: Option<&HeadCommit>,
+) -> Result<String, PrepareError> {
+    let usage = |why: String| PrepareError::Usage(format!("--range `{range}` {why}"));
+    let (from, to) = range
+        .split_once("..")
+        .filter(|(from, to)| !from.is_empty() && !to.is_empty() && !to.starts_with('.'))
+        .ok_or_else(|| usage("is not FROM..TO, such as `origin/main..HEAD`".to_owned()))?;
+    let resolve = |rev| git::resolve(root, rev).map_err(|e| usage(format!("is unusable: {e}")));
+    let (from, to) = (resolve(from)?, resolve(to)?);
+    match head {
+        Some(head) if head.sha == to => Ok(from),
+        _ => Err(usage(format!(
+            "ends at {to}, which is not `HEAD`: the checks read the working tree, so check \
+             that commit out first"
+        ))),
+    }
 }
 
 /// Refuse a `[[rust.leg]]` that names a package or feature its scope does not
@@ -155,11 +209,19 @@ fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
 /// [`PrepareError::Usage`] for a missing or invalid configuration, an
 /// unconfigured ecosystem, an unknown selector, a `[[rust.leg]]` naming an
 /// unknown package or feature, or one cargo would run without its features, or
-/// `--skip` in CI;
+/// `--skip` or `--changed` in CI, or a `--range` that does not resolve, does
+/// not end at `HEAD`, or whose ends share no history;
 /// [`PrepareError::Failure`] when the repository cannot be read.
 pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     let root = request.root.clone();
     let ci = request.is_ci();
+    if request.changed && ci {
+        return Err(PrepareError::Usage(
+            "--changed is for local runs and is rejected when CI is set: it leaves out checks \
+             by a rule that is only approximate"
+                .to_owned(),
+        ));
+    }
     let config = read_config(&root)?;
     let tracked = git::tracked_files(&root).map_err(|e| PrepareError::Failure(e.to_string()))?;
     let detected = detect(
@@ -171,9 +233,16 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
 
     let head = git::commit(&root, "HEAD").map_err(|e| PrepareError::Failure(e.to_string()))?;
 
+    let from = match &request.range {
+        Some(range) => Some(range_start(&root, range, head.as_ref())?),
+        None => None,
+    };
     let mut merge_base = None;
     let mut changed = None;
-    match (base_revision(request, &root), &head) {
+    match (
+        from.clone().or_else(|| base_revision(request, &root)),
+        &head,
+    ) {
         (Some(base), Some(head)) => match git::merge_base(&root, &base, &head.sha) {
             Ok(mb) => {
                 match git::changed_paths(&root, &mb, &head.sha) {
@@ -181,6 +250,10 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
                     Err(e) => notices.push(format!("could not list the changed files: {e}")),
                 }
                 merge_base = Some(mb);
+            }
+            // A default base may be missing; one the caller named may not.
+            Err(e) if from.is_some() => {
+                return Err(PrepareError::Usage(format!("--range is unusable: {e}")));
             }
             Err(e) => notices.push(format!("no merge base with `{base}`: {e}")),
         },
@@ -191,6 +264,8 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
         ),
         (_, None) => notices.push("the repository has no commits yet".to_owned()),
     }
+
+    let commits_from = from.or_else(|| merge_base.clone());
 
     let weakenings = match &merge_base {
         Some(mb) => match git::blob_at_rev(&root, mb, config::FILE_NAME.as_ref()) {
@@ -238,7 +313,26 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
                 .to_owned(),
         ));
     }
-    let all_defs = vibe_check_core::catalogue::build(&config);
+    // Not known is not "nothing": without the change, no check may be left out.
+    let untouched = if request.changed {
+        let range = request.range.is_some();
+        let paths = if range {
+            changed.clone().ok_or_else(|| notices.join("; "))
+        } else {
+            git::uncommitted_paths(&root).map_err(|e| e.to_string())
+        };
+        let paths = paths.map_err(|e| {
+            PrepareError::Failure(format!("--changed cannot tell what changed: {e}"))
+        })?;
+        let change = Change {
+            paths: &paths,
+            commits: range && commits_from != head.as_ref().map(|h| h.sha.clone()),
+        };
+        trigger::untouched(&config, &planned, change)
+    } else {
+        BTreeMap::new()
+    };
+    let all_defs = catalogue::build(&config);
     for skip in &request.skip {
         plan::check_target(&all_defs, "--skip", skip, true)
             .map_err(|e| PrepareError::Usage(e.to_string()))?;
@@ -271,10 +365,12 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     // convco skips these without a word, so each is listed like a waiver,
     // and a range that cannot be listed blocks the check.
     let mut check_errors = BTreeMap::new();
-    if let (Some(mb), Some(h)) = (&merge_base, &head)
-        && defs.iter().any(|d| d.check == "repo.commits")
+    if let (Some(from), Some(h)) = (&commits_from, &head)
+        && defs
+            .iter()
+            .any(|d| d.check == "repo.commits" && !untouched.contains_key(&d.instance_id()))
     {
-        match exempt_commits(&root, mb, &h.sha) {
+        match exempt_commits(&root, from, &h.sha) {
             Ok(lines) => notices.extend(lines),
             Err(why) => {
                 check_errors.insert("repo.commits".to_owned(), why);
@@ -290,9 +386,11 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
         tracked,
         head,
         merge_base,
+        commits_from,
         changed,
         planned,
         skip: request.skip.clone(),
+        untouched,
         waivers,
         weakenings,
         notices,
@@ -380,6 +478,122 @@ mod tests {
         assert!(err.to_string().contains("--skip"), "{err}");
         req.env.insert("CI".into(), "false".into());
         assert!(prepare(&req).is_ok());
+    }
+
+    #[test]
+    fn changed_is_rejected_in_ci_and_reads_the_index_and_the_working_tree() {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        repo.write("moved.toml", "a = 1\n");
+        repo.commit("chore: init");
+        let mut req = request(&repo);
+        req.changed = true;
+        let left_out = |req: &Request| -> Vec<String> {
+            let untouched = prepare(req).unwrap().untouched;
+            untouched.into_keys().collect()
+        };
+        let all = left_out(&req);
+        assert!(all.contains(&"repo.typos".to_owned()), "{all:?}");
+        assert!(all.contains(&"repo.commits".to_owned()), "{all:?}");
+
+        // Untracked, unstaged and staged changes, and a rename's old side.
+        for (change, id) in [
+            (&["add", "--intent-to-add", "run.sh"][..], "repo.shellcheck"),
+            (&["mv", "moved.toml", "moved.txt"][..], "repo.taplo"),
+        ] {
+            repo.write("run.sh", "true\n");
+            assert!(!left_out(&req).contains(&"repo.shellcheck".to_owned()));
+            repo.git(change);
+            assert!(!left_out(&req).contains(&id.to_owned()), "{id}");
+        }
+
+        req.env.insert("CI".into(), "true".into());
+        let err = prepare(&req).unwrap_err();
+        assert!(matches!(err, PrepareError::Usage(_)));
+        assert!(err.to_string().contains("--changed"), "{err}");
+    }
+
+    #[test]
+    fn a_range_must_name_two_commits_and_end_at_head() {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        let first = repo.commit("chore: init");
+        repo.write("a.sh", "true\n");
+        let second = repo.commit("feat: a");
+        repo.write("b.txt", "x");
+        let head = repo.commit("feat: b");
+        repo.git(&["checkout", "--quiet", "--orphan", "other"]);
+        let unrelated = repo.commit("chore: unrelated");
+        repo.checkout("master");
+        let with = |range: &str, changed| {
+            prepare(&Request {
+                root: repo.root().to_owned(),
+                range: Some(range.to_owned()),
+                changed,
+                ..Request::default()
+            })
+        };
+        let prepared = with(&format!("{second}..HEAD"), true).unwrap();
+        assert_eq!(prepared.commits_from.as_ref(), Some(&second));
+        assert_eq!(
+            prepared.changed.unwrap(),
+            BTreeSet::from([Utf8PathBuf::from("b.txt")])
+        );
+        assert!(prepared.untouched.contains_key("repo.shellcheck"));
+        assert!(!prepared.untouched.contains_key("repo.commits"));
+        let wider = with(&format!("{first}..{head}"), true).unwrap();
+        assert!(!wider.untouched.contains_key("repo.shellcheck"));
+        let empty = with("HEAD..HEAD", true).unwrap();
+        assert!(empty.untouched.contains_key("repo.commits"));
+
+        for (range, why) in [
+            (format!("{first}..{second}"), "not `HEAD`"),
+            (format!("{first}...{head}"), "FROM..TO"),
+            (format!("{first}.."), "FROM..TO"),
+            (format!("..{head}"), "FROM..TO"),
+            (head.clone(), "FROM..TO"),
+            (format!("{}..{head}", "0".repeat(40)), "unusable"),
+            (format!("{unrelated}..{head}"), "no merge base"),
+        ] {
+            let err = with(&range, false).unwrap_err();
+            assert!(matches!(err, PrepareError::Usage(_)), "{range}: {err}");
+            assert!(err.to_string().contains(why), "{range}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_range_excludes_all_its_start_reaches_where_one_merge_base_would_not() {
+        // Criss-cross: `a` and `b` each merge the other's first commit, so
+        // either first commit is a merge base, and starting from one of them
+        // would check the other again.
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        repo.commit("chore: init");
+        repo.branch("a");
+        repo.write("a", "x");
+        let a = repo.commit("feat: a");
+        repo.checkout("master");
+        repo.branch("b");
+        repo.write("b", "x");
+        let b = repo.commit("feat: b");
+        repo.git(&["merge", "--quiet", "--no-edit", "--no-gpg-sign", &a]);
+        repo.checkout("a");
+        repo.git(&["merge", "--quiet", "--no-edit", "--no-gpg-sign", &b]);
+        repo.write("c", "x");
+        let own = repo.commit("feat: c");
+        let prepared = prepare(&Request {
+            root: repo.root().to_owned(),
+            range: Some("b..HEAD".into()),
+            ..Request::default()
+        })
+        .unwrap();
+        let from = prepared.commits_from.unwrap();
+        let listed = |from: &str| {
+            let range = format!("{from}..HEAD");
+            repo.git(&["rev-list", "--no-merges", &range])
+        };
+        assert_eq!(listed(&from).trim(), own);
+        assert_ne!(listed(&prepared.merge_base.unwrap()).trim(), own);
     }
 
     #[test]

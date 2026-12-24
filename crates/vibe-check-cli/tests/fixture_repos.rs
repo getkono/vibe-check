@@ -83,6 +83,11 @@ impl Fixture {
     }
 
     fn sub(&self, args: &[&str]) -> Output {
+        self.sub_with(args, &[])
+    }
+
+    /// [`Self::sub`], plus `extra` in the environment.
+    fn sub_with(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
         let home = Utf8Path::from_path(self.home.path()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_vibe-check"))
             .env_clear()
@@ -90,6 +95,7 @@ impl Fixture {
             .env("HOME", home.as_str())
             .current_dir(self.repo.root())
             .args(args)
+            .envs(extra.iter().copied())
             .output()
             .unwrap()
     }
@@ -1462,6 +1468,118 @@ fn weakening_the_config_against_the_merge_base_is_surfaced() {
     assert!(stdout(&out).contains("::warning title=vibe-check configuration weakened::"));
 }
 
+/// Rust, one command with a `trigger` and one without, and a stub for every
+/// program a run could start, each appending its name to a file.
+fn changed_fixture() -> Fixture {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"")
+        + "[[repo.command]]\nname = \"any\"\ncommand = [\"gate\"]\n\
+           [[repo.command]]\nname = \"spec\"\ncommand = [\"gate\"]\n\
+           trigger = [\"docs/requirements.md\"]\n\
+           [rust]\ntest = \"cargo\"\ndeny = false\nadvisories = false\n";
+    let mut f = Fixture::new(&config);
+    let log = f.repo.root().join(".git/spawned");
+    for name in ["cargo", "rustup", "typos", "convco", "gate", "mise"] {
+        f.stubs.add(
+            name,
+            &format!("echo {name} >> '{log}'\necho \"{name}-stub 1.0\""),
+        );
+    }
+    f.repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    );
+    f.repo
+        .write("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n");
+    f.repo.write("src/lib.rs", "pub fn f() {}\n");
+    f.repo.write("README.md", "a\n");
+    f.repo.write("docs/requirements.md", "a\n");
+    f.repo.commit("feat: a crate");
+    f
+}
+
+/// Every check of [`changed_fixture`], as `run --changed` left it: whether it
+/// ran, asserting that each it did not run says why.
+fn ran_changed(f: &Fixture, args: &[&str]) -> std::collections::BTreeMap<String, bool> {
+    let mut all = vec!["--changed", "--no-cache", "--format", "json"];
+    all.extend_from_slice(args);
+    let out = f.run(&all);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let results = report["results"].as_array().unwrap();
+    results
+        .iter()
+        .map(|r| {
+            let skipped = r["outcome"] == "skipped";
+            let summary = r["summary"].as_str().unwrap();
+            assert_eq!(summary.contains("untouched by this change"), skipped, "{r}");
+            (r["id"].as_str().unwrap().to_owned(), !skipped)
+        })
+        .collect()
+}
+
+#[test]
+fn changed_runs_only_the_checks_a_staged_edit_touches() {
+    let f = changed_fixture();
+    let ran = |path: &str| -> Vec<String> {
+        f.repo.write(path, "b\n");
+        f.repo.git(&["add", path]);
+        let ran = ran_changed(&f, &[]);
+        f.repo.git(&["reset", "--quiet", "--hard"]);
+        ran.into_iter()
+            .filter_map(|(id, ran)| ran.then_some(id))
+            .collect()
+    };
+    assert_eq!(ran("README.md"), ["repo.command.any", "repo.typos"]);
+    assert_eq!(
+        ran("docs/requirements.md"),
+        ["repo.command.any", "repo.command.spec", "repo.typos"]
+    );
+    assert_eq!(
+        ran("src/lib.rs"),
+        [
+            "repo.command.any",
+            "repo.typos",
+            "rust.clippy",
+            "rust.docs",
+            "rust.fmt",
+            "rust.test"
+        ]
+    );
+}
+
+#[test]
+fn changed_with_nothing_touched_starts_no_tool() {
+    let f = changed_fixture();
+    let log = f.repo.root().join(".git/spawned");
+    let ran = ran_changed(&f, &[]);
+    assert!(ran.len() > 6 && ran.values().all(|ran| !ran), "{ran:?}");
+    assert!(!log.exists(), "{}", std::fs::read_to_string(&log).unwrap());
+    // Through mise too, which `mise env` or an install would start.
+    f.repo.write("README.md", "b\n");
+    let args = [
+        "--changed",
+        "--no-cache",
+        "--check",
+        "rust",
+        "--tools",
+        "mise",
+    ];
+    let out = f.sub(&[&["run"][..], &args].concat());
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(!log.exists(), "{}", std::fs::read_to_string(&log).unwrap());
+    // The stubs do record what a full run starts.
+    f.run(&["--no-cache"]);
+    assert!(std::fs::read_to_string(&log).unwrap().contains("cargo"));
+}
+
+#[test]
+fn changed_is_refused_in_ci() {
+    let f = Fixture::new(TYPOS_ONLY);
+    let out = f.run_ci(&["--changed"]);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("--changed"), "{}", stderr(&out));
+}
+
 #[test]
 fn a_check_needing_a_base_errors_in_ci_and_skips_locally_without_one() {
     let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
@@ -1497,6 +1615,167 @@ fn the_commit_range_reaches_the_tool() {
         "{}",
         stdout(&out)
     );
+}
+
+/// A convco stand-in for one message on stdin: the scope must match the
+/// `scopeRegex` of the `.convco` in the directory it runs in, as convco reads
+/// it, and otherwise be plain letters.
+const CONVCO_STDIN: &str = r#"for last; do :; done
+[ "$1 $last" = "check --from-stdin" ] || { echo "unexpected: $*" >&2; exit 2; }
+IFS= read -r subject
+scope=$(sed -n 's/^scopeRegex: //p' .convco 2>/dev/null)
+if echo "$subject" | grep -Eq "^[a-z]+(\((${scope:-[a-z]+})\))?: ."; then exit 0; fi
+echo "FAIL  -  not conventional  $subject"; exit 1"#;
+
+/// `vibe-check commit-msg` on a file holding `message`.
+fn commit_msg(f: &Fixture, message: &str) -> (i32, String) {
+    let file = f.repo.root().join(".git/COMMIT_EDITMSG");
+    std::fs::write(&file, message).unwrap();
+    let out = f.sub(&["commit-msg", file.as_str(), "--tools", "path"]);
+    (code(&out), format!("{}{}", stdout(&out), stderr(&out)))
+}
+
+#[test]
+fn commit_msg_applies_the_repositorys_convention_to_one_message() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", CONVCO_STDIN);
+    assert_eq!(commit_msg(&f, "feat(a,b): x\n").0, 1);
+    f.repo.write(".convco", "scopeRegex: [a-z,]+\n");
+    assert_eq!(commit_msg(&f, "feat(a,b): x\n"), (0, String::new()));
+    assert_eq!(
+        commit_msg(&f, "# a comment\n\nfeat(a,b): x\n# another\n").0,
+        0
+    );
+    let (bad, text) = commit_msg(&f, "bad message\n# a comment\n");
+    assert_eq!(bad, 1, "{text}");
+    assert!(text.contains("`bad message`: not conventional"), "{text}");
+    let (empty, text) = commit_msg(&f, "# feat: only a comment\n");
+    assert_eq!(empty, 1, "{text}");
+    assert!(text.contains("empty"), "{text}");
+
+    // Exempt from `repo.commits`, so exempt here, and said so.
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let revert = format!("Revert \"feat: x\"\n\nThis reverts commit {hash}.\n\n# c\n");
+    let (exempt, text) = commit_msg(&f, &revert);
+    assert_eq!(exempt, 0, "{text}");
+    assert!(text.contains("revert template"), "{text}");
+    std::fs::write(f.repo.root().join(".git/MERGE_HEAD"), hash).unwrap();
+    let (merging, text) = commit_msg(&f, "Merge branch 'x'\n");
+    assert_eq!(merging, 0, "{text}");
+    assert!(text.contains("a merge is in progress"), "{text}");
+}
+
+/// The `mise` stub models `mise exec` for vibe-check's own convco pin: it runs
+/// the command with a variable of its own, as mise does for the repository's
+/// `[env]`, and refuses anything else.
+#[test]
+fn commit_msg_runs_the_pinned_convco_through_mise_with_the_passed_variables() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&format!("{config}[env]\npass = [\"FFMPEG_DIR\"]\n"));
+    f.repo.write("mise.toml", "[env]\nFROM_MISE = \"yes\"\n");
+    f.stubs.add(
+        "mise",
+        "case \"$1 $2 $3\" in\n\
+         'exec github:convco/convco@'*' --') shift 3; FROM_MISE=yes exec \"$@\" ;;\n\
+         esac\necho \"unexpected: $*\" >&2; exit 2",
+    );
+    f.stubs.add(
+        "convco",
+        &format!(
+            "[ \"$FROM_MISE $FFMPEG_DIR $NOT_PASSED\" = 'yes /opt/ffmpeg ' ] || \
+             {{ echo \"env: $FROM_MISE $FFMPEG_DIR $NOT_PASSED\" >&2; exit 2; }}\n{CONVCO_STDIN}"
+        ),
+    );
+    let file = f.repo.root().join(".git/COMMIT_EDITMSG");
+    for (message, expected, says) in [
+        ("feat: x\n", 0, ""),
+        ("bad message\n", 1, "FAIL repo.commits\n"),
+    ] {
+        std::fs::write(&file, message).unwrap();
+        let out = f.sub_with(
+            &["commit-msg", file.as_str(), "--tools", "mise"],
+            &[("FFMPEG_DIR", "/opt/ffmpeg"), ("NOT_PASSED", "x")],
+        );
+        assert_eq!(code(&out), expected, "{}{}", stdout(&out), stderr(&out));
+        assert!(stdout(&out).starts_with(says), "{}", stdout(&out));
+    }
+}
+
+#[test]
+fn commit_msg_that_cannot_judge_the_message_never_passes_it() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    let (missing, text) = commit_msg(&f, "feat: x\n");
+    assert_eq!(missing, 1, "{text}");
+    assert!(text.contains("ERROR") && text.contains("convco"), "{text}");
+    f.stubs
+        .add("convco", "echo 'cannot read .convco' >&2; exit 1");
+    let (broken, text) = commit_msg(&f, "feat: x\n");
+    assert_eq!(broken, 1, "{text}");
+    assert!(
+        text.contains("ERROR") && text.contains("cannot read .convco"),
+        "{text}"
+    );
+    let out = f.sub(&["commit-msg", "no-such-file"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    f.stubs.add("convco", "exit 0");
+    let (unread, text) = commit_msg(&f, "bad message\n");
+    assert_eq!(unread, 1, "{text}");
+    assert!(
+        text.contains("ERROR") && text.contains("without reading"),
+        "{text}"
+    );
+    f.stubs.add("convco", "cat >/dev/null");
+    let file = f.repo.root().join(".git/COMMIT_EDITMSG");
+    std::fs::write(&file, b"feat: caf\xe9\n").unwrap();
+    let out = f.sub(&["commit-msg", file.as_str(), "--tools", "path"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stdout(&out).contains("not UTF-8"), "{}", stdout(&out));
+
+    let off = Fixture::new(TYPOS_ONLY);
+    let (off, text) = commit_msg(&off, "anything\n");
+    assert_eq!(off, 0, "{text}");
+    assert!(text.contains("`repo.commits` is off"), "{text}");
+}
+
+#[test]
+fn a_range_checks_exactly_its_own_commits() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let mut f = Fixture::new(&config);
+    // Reads the range it is given, as convco does, and lists its commits.
+    f.stubs.add(
+        "convco",
+        "if [ \"$1\" = \"--version\" ]; then echo convco-stub; exit 0; fi\n\
+         for range; do :; done\n\
+         git log --format='FAIL  %h  bad  %s' \"$range\"; exit 1",
+    );
+    f.repo.branch("feature");
+    f.repo.write("c.txt", "x\n");
+    let pushed = f.repo.commit("already pushed");
+    f.repo.write("c.txt", "y\n");
+    f.repo.commit("first new");
+    f.repo.write("c.txt", "z\n");
+    let head = f.repo.commit("second new");
+    let args = ["--no-cache", "--format", "json", "--check", "repo.commits"];
+    let messages = |more: &[&str]| -> Vec<String> {
+        let out = f.run(&[&args[..], more].concat());
+        assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+        let result = result_of(&out, "repo.commits");
+        let findings = result["findings"].as_array().unwrap();
+        let text = |f: &serde_json::Value| f["message"].as_str().unwrap().to_owned();
+        findings.iter().map(text).collect()
+    };
+    let range = format!("{pushed}..{head}");
+    let new = ["`second new`: bad", "`first new`: bad"];
+    assert_eq!(messages(&["--range", &range]), new);
+    assert_eq!(messages(&["--range", &range, "--changed"]), new);
+    assert_eq!(messages(&["--base", "master"]).len(), 3);
+
+    // The checks would run on `HEAD`, not on what the range ends at.
+    let out = f.run(&["--range", &format!("master..{pushed}")]);
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("not `HEAD`"), "{}", stderr(&out));
 }
 
 #[test]
