@@ -272,7 +272,9 @@ fn input_state(path: &Utf8Path) -> Option<String> {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Some("absent".to_owned());
+            // Never `absent`: keys stored before submodules were read hold that
+            // for every one, whatever it held, and must not match one deleted.
+            return Some("missing".to_owned());
         }
         Err(_) => return None,
     };
@@ -3075,6 +3077,18 @@ mod tests {
         assert_eq!(input_state(&sub), None, "git lists none of its files");
         repo.remove("sub/lib");
         assert_eq!(input_state(&sub).as_deref(), Some("empty directory"));
+    }
+
+    #[test]
+    fn a_deleted_submodule_is_not_keyed_as_older_versions_keyed_every_one() {
+        let lib = committed(&["lib"]);
+        let repo = committed(&["a"]);
+        repo.add_submodule("sub", &lib);
+        let sub = repo.root().join("sub");
+        std::fs::remove_dir_all(&sub).unwrap();
+        // They recorded `absent`, so that state would be served their pass.
+        assert_eq!(input_state(&sub).as_deref(), Some("missing"));
+        assert_eq!(input_state(&sub.join("lib")).as_deref(), Some("missing"));
     }
 
     #[cfg(unix)]
