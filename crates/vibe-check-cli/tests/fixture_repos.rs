@@ -83,6 +83,11 @@ impl Fixture {
     }
 
     fn sub(&self, args: &[&str]) -> Output {
+        self.sub_with(args, &[])
+    }
+
+    /// [`Self::sub`], plus `extra` in the environment.
+    fn sub_with(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
         let home = Utf8Path::from_path(self.home.path()).unwrap();
         Command::new(env!("CARGO_BIN_EXE_vibe-check"))
             .env_clear()
@@ -90,6 +95,7 @@ impl Fixture {
             .env("HOME", home.as_str())
             .current_dir(self.repo.root())
             .args(args)
+            .envs(extra.iter().copied())
             .output()
             .unwrap()
     }
@@ -1660,6 +1666,42 @@ fn commit_msg_applies_the_repositorys_convention_to_one_message() {
     assert!(text.contains("a merge is in progress"), "{text}");
 }
 
+/// The `mise` stub models `mise exec` for vibe-check's own convco pin: it runs
+/// the command with a variable of its own, as mise does for the repository's
+/// `[env]`, and refuses anything else.
+#[test]
+fn commit_msg_runs_the_pinned_convco_through_mise_with_the_passed_variables() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&format!("{config}[env]\npass = [\"FFMPEG_DIR\"]\n"));
+    f.repo.write("mise.toml", "[env]\nFROM_MISE = \"yes\"\n");
+    f.stubs.add(
+        "mise",
+        "case \"$1 $2 $3\" in\n\
+         'exec github:convco/convco@'*' --') shift 3; FROM_MISE=yes exec \"$@\" ;;\n\
+         esac\necho \"unexpected: $*\" >&2; exit 2",
+    );
+    f.stubs.add(
+        "convco",
+        &format!(
+            "[ \"$FROM_MISE $FFMPEG_DIR $NOT_PASSED\" = 'yes /opt/ffmpeg ' ] || \
+             {{ echo \"env: $FROM_MISE $FFMPEG_DIR $NOT_PASSED\" >&2; exit 2; }}\n{CONVCO_STDIN}"
+        ),
+    );
+    let file = f.repo.root().join(".git/COMMIT_EDITMSG");
+    for (message, expected, says) in [
+        ("feat: x\n", 0, ""),
+        ("bad message\n", 1, "FAIL repo.commits\n"),
+    ] {
+        std::fs::write(&file, message).unwrap();
+        let out = f.sub_with(
+            &["commit-msg", file.as_str(), "--tools", "mise"],
+            &[("FFMPEG_DIR", "/opt/ffmpeg"), ("NOT_PASSED", "x")],
+        );
+        assert_eq!(code(&out), expected, "{}{}", stdout(&out), stderr(&out));
+        assert!(stdout(&out).starts_with(says), "{}", stdout(&out));
+    }
+}
+
 #[test]
 fn commit_msg_that_cannot_judge_the_message_never_passes_it() {
     let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
@@ -1677,6 +1719,19 @@ fn commit_msg_that_cannot_judge_the_message_never_passes_it() {
     );
     let out = f.sub(&["commit-msg", "no-such-file"]);
     assert_eq!(code(&out), 2, "{}", stderr(&out));
+    f.stubs.add("convco", "exit 0");
+    let (unread, text) = commit_msg(&f, "bad message\n");
+    assert_eq!(unread, 1, "{text}");
+    assert!(
+        text.contains("ERROR") && text.contains("without reading"),
+        "{text}"
+    );
+    f.stubs.add("convco", "cat >/dev/null");
+    let file = f.repo.root().join(".git/COMMIT_EDITMSG");
+    std::fs::write(&file, b"feat: caf\xe9\n").unwrap();
+    let out = f.sub(&["commit-msg", file.as_str(), "--tools", "path"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stdout(&out).contains("not UTF-8"), "{}", stdout(&out));
 
     let off = Fixture::new(TYPOS_ONLY);
     let (off, text) = commit_msg(&off, "anything\n");

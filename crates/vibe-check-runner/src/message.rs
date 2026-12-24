@@ -21,7 +21,7 @@ use camino::Utf8Path;
 use vibe_check_core::catalogue::{self, Arg};
 use vibe_check_core::config::{Config, EnvConfig};
 
-use crate::engine::{MiseEnvs, tail};
+use crate::engine::tail;
 use crate::exec::{Exec, ExecError, passed_env};
 use crate::git;
 use crate::parse;
@@ -92,16 +92,9 @@ pub async fn check(
     let mut plan = provisioner.plan(root, scope, tool, command, scope)?;
     let via_mise = provisioner.via_mise(scope, tool);
     let pass = config.env.as_ref().map(EnvConfig::names);
-    let passed = passed_env(std::env::vars(), &pass.unwrap_or_default());
-    MiseEnvs::new(passed.clone())
-        .apply(
-            (provisioner, exec),
-            (root, root, scope),
-            via_mise,
-            &mut plan,
-        )
-        .await?;
-    for (name, value) in passed {
+    // Nothing else to set: under mise, convco always runs through `mise exec`,
+    // since the tool map pins it, and that applies the repository's own `[env]`.
+    for (name, value) in passed_env(std::env::vars(), &pass.unwrap_or_default()) {
         plan.env.entry(name).or_insert(value);
     }
     // Long enough for mise to install convco the first time.

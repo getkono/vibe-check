@@ -652,7 +652,7 @@ impl Default for RunOptions {
 /// configuration cannot change what a check is; over the inherited
 /// variables and `[env] pass`, as `mise exec` has it.
 #[derive(Default)]
-pub(crate) struct MiseEnvs {
+struct MiseEnvs {
     /// Set on `mise env` itself: a configuration can require or interpolate
     /// a variable `[env]` passes through.
     passed: BTreeMap<String, String>,
@@ -664,14 +664,6 @@ pub(crate) struct MiseEnvs {
 }
 
 impl MiseEnvs {
-    /// None read yet, with `passed` set on `mise env`.
-    pub(crate) fn new(passed: BTreeMap<String, String>) -> Self {
-        Self {
-            passed,
-            ..Self::default()
-        }
-    }
-
     /// The environment for commands run in `dir` of the checkout `tree`,
     /// where `root` is the repository's own.
     ///
@@ -773,7 +765,7 @@ impl MiseEnvs {
     /// leaving every variable it already sets. `via_mise` is whether
     /// vibe-check routed it through mise, which then applies it. A
     /// repository's command that is itself `mise` does too.
-    pub(crate) async fn apply(
+    async fn apply(
         &self,
         run: (&Provisioner, &dyn Exec),
         (root, tree, dir): (&Utf8Path, &Utf8Path, &Utf8Path),
@@ -2550,7 +2542,10 @@ pub async fn run(
     let host: Vec<(String, String)> = std::env::vars().collect();
     let passed = passed_env(host.iter().cloned(), &pass);
     notices.extend(replaced_rustflags(&prepared.planned, &host));
-    let mise_envs = MiseEnvs::new(passed.clone());
+    let mise_envs = MiseEnvs {
+        passed: passed.clone(),
+        ..MiseEnvs::default()
+    };
     let (toolchain_errors, provisioning) = provision_rust_toolchains(
         &prepared,
         &provisioner,
