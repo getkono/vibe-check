@@ -163,7 +163,7 @@ Every key is optional once the section exists.
 |---|---|---|---|
 | `rust.fmt` | bool or `"nightly"` | `true` | `rust.fmt`: `cargo fmt --check` on the scope's toolchain; `false` turns it off. `"nightly"` runs `cargo +nightly fmt --check` instead, for a `rustfmt.toml` that sets nightly-only options: rustup's current nightly is installed with rustfmt once before checks start (a failed install is an error), and its rustfmt version is part of the cache key. On any toolchain, a rustfmt warning that it ignored a configured option (nightly-only on another toolchain, or unknown) makes the check an error, never a pass. |
 | `rust.clippy` | bool | `true` | `rust.clippy`: clippy with warnings denied. |
-| `rust.test` | `"nextest"`, `"cargo"`, `"none"` | `"nextest"` | `rust.test`: `cargo nextest run` plus doctests, or `cargo test`, or no tests. |
+| `rust.test` | `"nextest"`, `"cargo"`, `"none"` | `"nextest"` | `rust.test`: `cargo nextest run` plus doctests, or `cargo test`, or no tests. With nextest, doctests are a second step, `cargo test --doc`. It is left out when `cargo metadata` shows that none of the packages has a library that can have doctests, such as a workspace of binaries, because cargo refuses to run it there. |
 | `rust.features` | `"all"`, `"default"` | `"all"` | Feature set for clippy, tests, docs, MSRV and coverage: `--all-features`, or the default set. |
 | `rust.docs` | bool | `true` | `rust.docs`: rustdoc with warnings denied. |
 | `rust.deny` | bool | `true` | `rust.deny`: `cargo deny --workspace check bans licenses sources`. |
@@ -242,9 +242,8 @@ way. `rust.test` and `rust.clippy` run as before.
 - A leg's packages and features are part of its result-cache key. Its inputs are
   the whole repository, as for every check that compiles: a test can read any
   file, so a narrower set could reuse a pass that no longer holds.
-- With nextest, doctests run in a second step, and cargo refuses that step where
-  none of the packages has a library. Use `rust.test = "cargo"` for a leg over
-  binaries alone.
+- With nextest, a leg runs the doctests of its own packages, and has no doctest
+  step when none of them has a library that can have doctests.
 
 Removing a leg, or a package, feature or check from one, relative to the merge
 base is reported as [weakening](#rules).

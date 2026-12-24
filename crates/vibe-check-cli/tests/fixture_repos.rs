@@ -2448,6 +2448,119 @@ fn a_leg_whose_features_cargo_would_not_turn_on_is_a_usage_error() {
     assert_eq!(messages(&out, "rust.test#x"), ["`survives` failed"]);
 }
 
+/// `rust.test` with nextest over a workspace of `members`, each a name and
+/// its source file, and a leg `x` over the first. The tests run on the real
+/// cargo, but `cargo nextest` is a stub that passes.
+fn nextest_fixture(members: &[(&str, &str, &str)]) -> Fixture {
+    let first = members[0].0;
+    let mut f = Fixture::new(&format!(
+        "{TYPOS_ONLY}[rust]\nfmt = false\nclippy = false\ntest = \"nextest\"\ndocs = false\n\
+         features = \"default\"\ndeny = false\nadvisories = false\n[[rust.leg]]\n\
+         name = \"x\"\npackages = [\"{first}\"]\nfeatures = [\"f\"]\nchecks = [\"test\"]\n"
+    ));
+    f.repo.write(".gitignore", "target\n");
+    let names: Vec<&str> = members.iter().map(|(name, ..)| *name).collect();
+    f.repo.write(
+        "Cargo.toml",
+        format!("[workspace]\nresolver = \"2\"\nmembers = {names:?}\n"),
+    );
+    let mut lock = "version = 3\n".to_owned();
+    for (name, file, source) in members {
+        f.repo.write(
+            format!("{name}/Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [features]\nf = []\n"
+            ),
+        );
+        f.repo.write(format!("{name}/src/{file}"), *source);
+        lock += &format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    }
+    f.repo.write("Cargo.lock", lock);
+    f.repo.commit("feat: a workspace");
+    f.stubs.add("cargo-nextest", "echo 'cargo-nextest 1.0'");
+    f
+}
+
+/// A library whose one doctest fails.
+const BAD_DOCTEST: &str = "/// ```\n/// panic!(\"stale example\");\n/// ```\npub fn f() {}\n";
+
+#[test]
+fn nextest_passes_without_a_library_and_a_doctest_still_blocks_with_one() {
+    let bin = ("a", "main.rs", "fn main() {}\n");
+    let run = |f: &Fixture| run_cached_with_cargo(f, &["--no-cache"], None);
+
+    let out = run(&nextest_fixture(&[bin, ("b", "main.rs", "fn main() {}\n")]));
+    for id in ["rust.test", "rust.test#x"] {
+        assert_eq!(outcome_of(&out, id), "pass", "{id}: {}", stdout(&out));
+    }
+
+    // One library among the members: its doctests run for the workspace, and
+    // not for the leg, which does not name it.
+    let mixed = nextest_fixture(&[bin, ("b", "lib.rs", BAD_DOCTEST)]);
+    let out = run(&mixed);
+    assert_eq!(outcome_of(&out, "rust.test"), "fail", "{}", stdout(&out));
+    assert!(
+        messages(&out, "rust.test")[0].contains("doctest"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(outcome_of(&out, "rust.test#x"), "pass", "{}", stdout(&out));
+
+    // A leg over a library runs its doctests.
+    let out = run(&nextest_fixture(&[("a", "lib.rs", BAD_DOCTEST)]));
+    assert_eq!(outcome_of(&out, "rust.test#x"), "fail", "{}", stdout(&out));
+
+    // The tests of a workspace without a library still decide.
+    let failing = nextest_fixture(&[bin]);
+    failing.stubs.add(
+        "cargo-nextest",
+        "[ \"$2\" = run ] && exit 100\necho 'cargo-nextest 1.0'",
+    );
+    let out = run(&failing);
+    assert_eq!(outcome_of(&out, "rust.test"), "fail", "{}", stdout(&out));
+}
+
+#[test]
+fn a_library_no_manifest_lists_as_a_member_keeps_its_doctests() {
+    // Cargo adds a path dependency under the root to the workspace by itself.
+    let mut f = nextest_fixture(&[("a", "main.rs", "fn main() {}\n")]);
+    let manifest = std::fs::read_to_string(f.repo.root().join("a/Cargo.toml")).unwrap();
+    f.repo.write(
+        "a/Cargo.toml",
+        format!("{manifest}\n[dependencies]\nb = {{ path = \"../b\" }}\n"),
+    );
+    f.repo.write(
+        "b/Cargo.toml",
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    f.repo.write("b/src/lib.rs", BAD_DOCTEST);
+    f.repo.write(
+        "Cargo.lock",
+        "version = 3\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\ndependencies = [\n \
+         \"b\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n",
+    );
+    f.repo.commit("feat: a library");
+    let out = run_cached_with_cargo(&f, &["--no-cache"], None);
+    assert_eq!(outcome_of(&out, "rust.test"), "fail", "{}", stdout(&out));
+    assert!(
+        messages(&out, "rust.test")[0].contains("doctest"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn doctests_run_where_cargo_does_not_say_whether_there_is_a_library() {
+    let f = stub_suite_fixture("test = \"nextest\"\n");
+    // The stub's `cargo metadata` fails, and so does its `cargo test`.
+    suite(&f, "[ \"$1\" = test ] && exit 101; exit 0");
+    let out = run_in_temp(&f, &["--no-cache"]);
+    assert_eq!(outcome_of(&out, "rust.test"), "fail", "{}", stdout(&out));
+    let summary = result_of(&out, "rust.test")["summary"].to_string();
+    assert!(summary.contains("--doc"), "{summary}");
+}
+
 /// A Rust crate whose `cargo` is a stub: every step logs its `$TMPDIR`,
 /// `$TMP` and `$TEMP` to `temps` beside the stubs, then runs [`suite`]'s
 /// script. `keys` are lines of `[rust]`; only the checks they turn on run.
@@ -2467,12 +2580,14 @@ fn stub_suite_fixture(keys: &str) -> Fixture {
     f
 }
 
-/// Make `script` what each cargo step of [`stub_suite_fixture`] does.
+/// Make `script` what each cargo step of [`stub_suite_fixture`] does. The
+/// stub has no `cargo metadata`, which is not a step.
 fn suite(f: &Fixture, script: &str) {
     f.stubs.add(
         "cargo",
         &format!(
             "[ \"$1\" = \"--version\" ] && echo 'cargo 0.0.0-stub' && exit 0\n\
+             [ \"$1\" = metadata ] && exit 1\n\
              echo \"$TMPDIR $TMP $TEMP\" >> \"$(dirname \"$0\")/temps\"\n{script}"
         ),
     );

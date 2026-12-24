@@ -77,6 +77,10 @@
 //!    directory that cannot be listed is an error; so is a mise `[env]` that
 //!    sets or unsets the variables naming it, or a cargo `[env]` that forces
 //!    them, since the leftovers would then be elsewhere.
+//!    The doctest step of `rust.test` is left out where `cargo metadata`
+//!    shows that none of its packages has a library that can have doctests,
+//!    since cargo refuses to run it there. Where that cannot be read, the
+//!    step runs.
 //! 9. A failure with baseline on → re-run on the merge base, over only the
 //!    input files the merge base has; findings that exist there (as many
 //!    copies as there) are pre-existing, and if all are, the result is too —
@@ -176,8 +180,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::OnceCell;
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
-    Arg, CheckDef, Inputs, OutputFormat, PassWhen, ProjectTool, RUSTFLAGS, Step, WORKTREE_WRITER,
-    instance_id,
+    Arg, CheckDef, Inputs, OutputFormat, Packages, PassWhen, ProjectTool, RUSTFLAGS, Step,
+    WORKTREE_WRITER, instance_id,
 };
 use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig, leak_matches};
 use vibe_check_core::ecosystem::Ecosystem;
@@ -1738,6 +1742,29 @@ impl Engine {
         Ok((plan, via_mise))
     }
 
+    /// Whether cargo, run as `step` is, says that no package of `packages`
+    /// has a library that can have doctests. `false` wherever it does not
+    /// say, so that the step runs and cargo decides.
+    async fn has_no_doctests(
+        &self,
+        def: &CheckDef,
+        step: &Step,
+        packages: &Packages,
+        tree: &Utf8Path,
+        temp: Option<&Utf8Path>,
+    ) -> bool {
+        let args = cargo_workspace::METADATA.map(ToOwned::to_owned);
+        let Ok((plan, _)) = self.step_plan(def, step, &args, tree, temp).await else {
+            return false;
+        };
+        match self.exec.run(&plan).await {
+            Ok(out) if out.succeeded() && !out.truncated => {
+                cargo_workspace::no_doctests(&out.stdout, packages)
+            }
+            _ => false,
+        }
+    }
+
     /// [`Self::run_steps`], with `temp` as every step's temporary directory,
     /// or the caller's where there is none. The steps are the check's
     /// solution steps where the project file found in `tree` is a
@@ -1764,6 +1791,11 @@ impl Engine {
         let base = self.prepared.merge_base.as_deref();
         let mut last: Option<ProcessOutput> = None;
         for (index, step) in steps.iter().enumerate() {
+            if let Some(packages) = &step.doctests_of
+                && self.has_no_doctests(def, step, packages, tree, temp).await
+            {
+                continue;
+            }
             let args = match self.expand(def, step, tree, base, files, project.as_ref()) {
                 Ok(args) => args,
                 Err(e) => {
