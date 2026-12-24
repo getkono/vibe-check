@@ -98,7 +98,9 @@
 //! job is free it goes to the first waiting check whose resource is free, the
 //! repository's commands marked `order = "first"` ahead of the rest
 //! (`queue`), so a cheap gate is never behind a long `cargo test`. Results
-//! are sorted by id, so completion order never reaches the report.
+//! are sorted by id, so completion order never reaches the report. It reaches
+//! only the caller of [`run_observed`], which is handed each result as its
+//! check ends, so a failure can be shown before the slowest check is over.
 //!
 //! A check runner must leave the tree it checks as it found it: a file a
 //! check rewrote (a `mise.lock` provisioning extended, say) is no longer
@@ -2583,11 +2585,26 @@ async fn install_rust_toolchain(
 
 /// Run every planned check and build the report.
 pub async fn run(
+    prepared: Prepared,
+    provisioner: Provisioner,
+    exec: Arc<dyn Exec>,
+    cache: ResultCache,
+    options: RunOptions,
+) -> Report {
+    run_observed(prepared, provisioner, exec, cache, options, &|_| ()).await
+}
+
+/// [`run`], calling `finished` once with each result the report will hold, as
+/// soon as it is known: a check's when the check ends, and [`TREE_CHECK`]'s
+/// after the last check. It is called between scheduling decisions, so it
+/// should return promptly.
+pub async fn run_observed(
     mut prepared: Prepared,
     provisioner: Provisioner,
     exec: Arc<dyn Exec>,
     cache: ResultCache,
     options: RunOptions,
+    finished: &(dyn Fn(&CheckResult) + Sync),
 ) -> Report {
     let stopwatch = Stopwatch::start();
     // Tools report the real path of the directory they run in, and a
@@ -2713,13 +2730,14 @@ pub async fn run(
                 let Some(joined) = set.join_next_with_id().await else {
                     break;
                 };
-                let finished = match &joined {
+                let ended = match &joined {
                     Ok((task, _)) => *task,
                     Err(e) => e.id(),
                 };
-                running.retain(|(task, _)| *task != finished);
+                running.retain(|(task, _)| *task != ended);
                 match joined {
                     Ok((_, result)) => {
+                        finished(&result);
                         outcomes.insert(result.id.clone(), result.outcome);
                         results.push(result);
                     }
@@ -2777,7 +2795,10 @@ pub async fn run(
             engine.cache.put(&key, &result);
         }
     }
-    results.extend(guard.and_then(TreeGuard::result));
+    if let Some(tree) = guard.and_then(TreeGuard::result) {
+        finished(&tree);
+        results.push(tree);
+    }
 
     // A check whose task was lost entirely still appears, as an error.
     for p in &engine.prepared.planned {
@@ -2790,6 +2811,7 @@ pub async fn run(
                 "the check did not report a result",
             );
             lost.description.clone_from(&p.def.description);
+            finished(&lost);
             results.push(lost);
         }
     }

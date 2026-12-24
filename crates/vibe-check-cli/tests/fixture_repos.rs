@@ -11,7 +11,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Output, Stdio};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_testkit::{TestRepo, ToolStubs};
@@ -59,6 +60,11 @@ impl Fixture {
     /// `vibe-check run ARGS --tools path` with the hermetic environment,
     /// plus `extra`.
     fn run_with(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        self.run_command(args, extra).output().unwrap()
+    }
+
+    /// The command [`Self::run_with`] runs, not yet started.
+    fn run_command(&self, args: &[&str], extra: &[(&str, &str)]) -> Command {
         let home = Utf8Path::from_path(self.home.path()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_vibe-check"));
         command
@@ -71,7 +77,7 @@ impl Fixture {
             .args(args)
             .args(["--tools", "path"])
             .envs(extra.iter().copied());
-        command.output().unwrap()
+        command
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -1226,6 +1232,80 @@ fn a_repo_command_description_reaches_every_format_and_a_cached_pass() {
     for format in ["human", "github"] {
         let text = stdout(&f.run(&["--no-cache", "--format", format]));
         assert!(text.contains("NFR-24 — no long files: "), "{text}");
+    }
+}
+
+/// The second check ends only once the test has read the first one's line, so
+/// a line held back to the end of the run would fail it.
+#[test]
+fn each_outcome_is_on_stderr_before_a_later_check_ends() {
+    for format in ["human", "github"] {
+        let f = repo_command_fixture("exit 1");
+        let seen = Utf8Path::from_path(f.home.path()).unwrap().join("seen");
+        // Gives up after about 20 seconds, and then passes.
+        f.stubs.add(
+            "lines",
+            &format!(
+                "n=0\nwhile [ $n -lt 400 ]; do\n  [ -e {seen} ] && exit 1\n  \
+                 sleep 0.05\n  n=$((n + 1))\ndone"
+            ),
+        );
+        let mut child = f
+            .run_command(&["--no-cache", "--jobs", "2", "--format", format], &[])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut progress = BufReader::new(child.stderr.take().unwrap());
+        let mut first = String::new();
+        progress.read_line(&mut first).unwrap();
+        std::fs::write(&seen, "").unwrap();
+        let mut rest = String::new();
+        progress.read_to_string(&mut rest).unwrap();
+        let out = child.wait_with_output().unwrap();
+
+        assert!(first.starts_with("PASS         repo.typos  "), "{first}");
+        assert!(
+            rest.starts_with("FAIL         repo.command.lines  "),
+            "{rest}"
+        );
+        assert_eq!(rest.lines().count(), 1, "{rest}");
+        assert_eq!(code(&out), 1, "{}", stdout(&out));
+        // The report is sorted by id, not by which check ended first.
+        let report = stdout(&out);
+        let at = |line: &str| report.find(line).unwrap_or_else(|| panic!("{report}"));
+        assert!(
+            at("FAIL         repo.command.lines") < at("PASS         repo.typos"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn the_json_format_writes_no_progress_and_one_document() {
+    let f = repo_command_fixture("exit 1");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(outcome_of(&out, "repo.command.lines"), "fail");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn a_file_name_a_command_chose_cannot_run_a_workflow_command_from_stderr() {
+    let f = freshness_fixture();
+    f.stubs.add(
+        "gen",
+        "cat source.in > generated.txt\n: > \"$(printf 'a\\n::error::b ##[error]c')\"",
+    );
+    let out = f.run(&["--no-cache", "--format", "github"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let progress = stderr(&out);
+    assert!(
+        progress.contains("a\\u{a}::error::b ##\\u{5b}error]c"),
+        "{progress}"
+    );
+    for line in progress.lines() {
+        assert!(!line.trim_start().starts_with("::"), "{progress}");
+        assert!(!line.contains("##["), "{progress}");
     }
 }
 

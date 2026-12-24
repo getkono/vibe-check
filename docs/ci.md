@@ -209,6 +209,11 @@ vibe-check run --base origin/main
 main branch; outside GitHub, pass it. `--format json` prints the report as
 JSON for further processing.
 
+With `--format human` (the default) and `--format github`, one line on stderr
+gives each check's outcome as soon as that check ends, in the order they end.
+The report on stdout still comes once, after the last check, sorted by check
+id. `--format json` writes no such lines.
+
 ## Git hooks
 
 vibe-check does not install or manage git hooks. Call it from the hook manager
