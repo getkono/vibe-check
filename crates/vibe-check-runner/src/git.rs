@@ -477,6 +477,25 @@ pub fn untracked_files_and_in_submodules(root: &Utf8Path) -> Result<Vec<Utf8Path
     Ok(files)
 }
 
+/// The commit checked out at `dir`, which must be the root of a checkout of
+/// its own. Git looks for a repository in the directories above when `dir`
+/// holds none it can use, and would answer for the one around a broken
+/// submodule.
+///
+/// # Errors
+/// [`GitError`] when `dir` is not such a root, or has no commit to name.
+pub fn checked_out_commit(dir: &Utf8Path) -> Result<String, GitError> {
+    // `--show-cdup` prints an empty line at the root of a checkout, and the
+    // way up to it anywhere below.
+    let out = offline_git(dir, &["rev-parse", "--show-cdup", "HEAD^{commit}"])?;
+    std::str::from_utf8(&out)
+        .ok()
+        .and_then(|out| out.strip_prefix('\n')?.strip_suffix('\n'))
+        .filter(|sha| !sha.is_empty() && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| GitError::Git(format!("{dir} is not the root of a git checkout")))
+}
+
 fn ls_files(root: &Utf8Path, which: &[&str]) -> Result<Vec<Utf8PathBuf>, GitError> {
     let mut args = vec!["--no-optional-locks", "ls-files", "-z"];
     args.extend_from_slice(which);
@@ -1174,6 +1193,22 @@ mod tests {
         std::fs::remove_dir_all(repo.root().join("vendor/lib")).unwrap();
         std::fs::create_dir(repo.root().join("vendor/lib")).unwrap();
         assert_eq!(list(), ["new"]);
+    }
+
+    #[test]
+    fn the_checked_out_commit_is_never_the_one_of_the_repository_around() {
+        let (repo, lib, _) = with_submodule();
+        let sub = repo.root().join("vendor/lib");
+        assert_eq!(checked_out_commit(&sub).unwrap(), lib.rev_parse("HEAD"));
+
+        // Git ignores a `.git` that is no repository and looks further up.
+        std::fs::remove_file(sub.join(".git")).unwrap();
+        std::fs::create_dir(sub.join(".git")).unwrap();
+        let why = checked_out_commit(&sub).unwrap_err().to_string();
+        assert!(why.contains("not the root"), "{why}");
+
+        let unborn = TestRepo::init();
+        assert!(checked_out_commit(unborn.root()).is_err());
     }
 
     #[test]

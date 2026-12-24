@@ -669,6 +669,73 @@ fn an_unchanged_tree_is_served_from_the_cache_and_a_change_misses_it() {
     assert_eq!(outcome_of(&seventh, "repo.typos"), "cached");
 }
 
+/// A repository with a submodule, `sub`, that passes `repo.typos`.
+fn clean_submodule_fixture() -> Fixture {
+    let mut lib = TestRepo::init();
+    lib.write("lib.txt", "the\n");
+    lib.commit("chore: base");
+    let mut f = Fixture::new(TYPOS_ONLY);
+    f.repo.add_submodule("sub", &lib);
+    f.repo.commit("chore: a submodule");
+    f
+}
+
+fn typos_outcome(f: &Fixture) -> String {
+    outcome_of(&f.run(&["--format", "json"]), "repo.typos")
+}
+
+#[test]
+fn a_cached_pass_misses_when_a_submodule_moves_to_another_commit() {
+    let mut f = clean_submodule_fixture();
+    assert_eq!(typos_outcome(&f), "pass");
+    assert_eq!(typos_outcome(&f), "cached");
+    let old = f.repo.git(&["-C", "sub", "rev-parse", "HEAD"]);
+
+    f.repo.write("sub/lib.txt", "teh\n");
+    f.repo.git(&[
+        "-C",
+        "sub",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--quiet",
+        "--no-gpg-sign",
+        "-am",
+        "docs: a typo",
+    ]);
+    f.repo.commit("chore: move the submodule");
+    assert_eq!(typos_outcome(&f), "fail");
+
+    f.repo
+        .git(&["-C", "sub", "checkout", "--quiet", old.trim()]);
+    assert_eq!(typos_outcome(&f), "cached", "the state that passed is back");
+}
+
+#[test]
+fn a_cached_pass_misses_on_an_uncommitted_change_in_a_submodule() {
+    let f = clean_submodule_fixture();
+    assert_eq!(typos_outcome(&f), "pass");
+    f.repo.write("sub/lib.txt", "teh\n");
+    assert_eq!(typos_outcome(&f), "fail");
+    f.repo.write("sub/lib.txt", "the\n");
+    assert_eq!(typos_outcome(&f), "cached");
+    f.repo.write("sub/new.txt", "teh\n");
+    assert_eq!(typos_outcome(&f), "fail", "an untracked file");
+}
+
+#[test]
+fn no_pass_is_cached_while_a_submodule_cannot_be_read() {
+    let f = clean_submodule_fixture();
+    // Files where git expects a submodule nobody checked out: it lists none.
+    f.repo.remove("sub/.git");
+    assert_eq!(typos_outcome(&f), "pass");
+    assert_eq!(typos_outcome(&f), "pass");
+    f.repo.write("sub/lib.txt", "teh\n");
+    assert_eq!(typos_outcome(&f), "fail");
+}
+
 /// Only `js.biome` (and the install it requires) runs.
 const BIOME_ONLY: &str = "version = 1
 [js]

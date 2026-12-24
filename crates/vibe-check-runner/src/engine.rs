@@ -39,7 +39,10 @@
 //!    `mise env` prints it (`MiseEnvs`); one that cannot be read is an
 //!    error, never a run without it. So is one that would replace the
 //!    configured `rust.rustflags` with other flags.
-//! 7. Inputs unchanged since a cached pass → cached. A check that runs the
+//! 7. Inputs unchanged since a cached pass → cached. A submodule is one input,
+//!    keyed on the commit it has checked out and on the files in it
+//!    (`input_state`); while an input cannot be read, the check runs and
+//!    its pass is not stored. A check that runs the
 //!    project's install of its tool asks the cache before looking for the
 //!    installed entry (step 6 comes after this one for it): a checkout
 //!    whose install was itself served from the cache has no
@@ -254,6 +257,65 @@ fn content_state(path: &Utf8Path) -> Result<String, String> {
         blake3::hash(&bytes).to_hex(),
         if executable(&meta) { " executable" } else { "" }
     ))
+}
+
+/// What the cache key records for the input at `path`: a hash of a file's
+/// content, read through a link; the target of a link to anything else; and
+/// for a submodule, or another repository inside this one, its
+/// [`checkout_state`]. `None` when it cannot be read, so that no pass is keyed
+/// on it.
+fn input_state(path: &Utf8Path) -> Option<String> {
+    use std::io::ErrorKind;
+    if let Ok(bytes) = std::fs::read(path) {
+        return Some(blake3::hash(&bytes).to_hex().to_string());
+    }
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            // Never `absent`: keys stored before submodules were read hold that
+            // for every one, whatever it held, and must not match one deleted.
+            return Some("missing".to_owned());
+        }
+        Err(_) => return None,
+    };
+    if meta.is_symlink() {
+        // Git is not run through a link, which can lead out of the repository.
+        if path.join(".git").symlink_metadata().is_ok() {
+            return None;
+        }
+        return Some(format!("link to {}", path.read_link_utf8().ok()?));
+    }
+    if meta.is_dir() {
+        return checkout_state(path);
+    }
+    None
+}
+
+/// The commit checked out in the submodule at `path`, and a hash of what each
+/// file in it that is not ignored holds, in nested submodules too. The files
+/// are read rather than asked of `git status`, which leaves out what
+/// `submodule.<name>.ignore` or `git update-index --assume-unchanged` says to.
+fn checkout_state(path: &Utf8Path) -> Option<String> {
+    if path.join(".git").symlink_metadata().is_err() {
+        // A submodule nobody checked out. Git lists no file under its path,
+        // so one that is there would go unseen.
+        let empty = path.read_dir_utf8().ok()?.next().is_none();
+        return empty.then(|| "empty directory".to_owned());
+    }
+    let head = git::checked_out_commit(path).ok()?;
+    let mut files = Vec::new();
+    for file in git::tracked_files(path).ok()? {
+        let at = path.join(&file);
+        let executable = at.symlink_metadata().is_ok_and(|meta| executable(&meta));
+        files.push((
+            file,
+            executable,
+            at.read_link_utf8().ok(),
+            input_state(&at)?,
+        ));
+    }
+    let files = blake3::hash(format!("{files:?}").as_bytes()).to_hex();
+    Some(format!("checkout of {head} holding {files}"))
 }
 
 #[cfg(unix)]
@@ -795,7 +857,8 @@ struct Engine {
     /// provisioned.
     toolchain_errors: BTreeMap<String, String>,
     probe_lock: tokio::sync::Mutex<()>,
-    hashes: Mutex<BTreeMap<Utf8PathBuf, String>>,
+    /// Each input read so far, to its [`input_state`].
+    hashes: Mutex<BTreeMap<Utf8PathBuf, Option<String>>>,
     base_tree: OnceCell<Result<Utf8PathBuf, String>>,
     base_dir: Mutex<Option<tempfile::TempDir>>,
     /// The inherited environment every check's tools see, as it enters the
@@ -1207,23 +1270,32 @@ impl Engine {
             .collect()
     }
 
-    fn hash_files(&self, files: &[Utf8PathBuf]) -> Vec<(Utf8PathBuf, String)> {
-        let mut out = Vec::with_capacity(files.len());
-        for file in files {
-            let known = self.hashes.lock().ok().and_then(|h| h.get(file).cloned());
-            let hash = known.unwrap_or_else(|| {
-                let hash = match std::fs::read(self.prepared.root.join(file)) {
-                    Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),
-                    Err(_) => "absent".to_owned(),
-                };
-                if let Ok(mut h) = self.hashes.lock() {
-                    h.insert(file.clone(), hash.clone());
-                }
-                hash
-            });
-            out.push((file.clone(), hash));
+    /// `files`, each with its [`input_state`], or `None` when one cannot be
+    /// read. Each is read once in a run, off the async threads: a submodule
+    /// asks git.
+    async fn hash_files(&self, files: &[Utf8PathBuf]) -> Option<Vec<(Utf8PathBuf, String)>> {
+        let unread: Vec<Utf8PathBuf> = {
+            let known = self.hashes.lock().ok()?;
+            let unread = files.iter().filter(|file| !known.contains_key(*file));
+            unread.cloned().collect()
+        };
+        let root = self.prepared.root.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let state = |file: Utf8PathBuf| {
+                let state = input_state(&root.join(&file));
+                (file, state)
+            };
+            unread.into_iter().map(state).collect::<Vec<_>>()
+        });
+        let read = read.await.ok()?;
+        let mut known = self.hashes.lock().ok()?;
+        for (file, state) in read {
+            known.entry(file).or_insert(state);
         }
-        out
+        files
+            .iter()
+            .map(|file| Some((file.clone(), known.get(file)?.clone()?)))
+            .collect()
     }
 
     /// `files`, hashed, with each untracked one marked, for the cache key of
@@ -2113,17 +2185,21 @@ impl Engine {
             ));
         }
 
-        let hashed = (!self.options.fix).then(|| match def.inputs {
-            Inputs::Files { .. } | Inputs::Repository => (self.hash_files(&inputs), None),
-            Inputs::CommitRange => (
+        // `None`: no key, so nothing is served from the cache or stored.
+        let hashed = match def.inputs {
+            _ if self.options.fix => None,
+            Inputs::Files { .. } | Inputs::Repository => {
+                self.hash_files(&inputs).await.map(|files| (files, None))
+            }
+            Inputs::CommitRange => Some((
                 Vec::new(),
                 self.prepared
                     .commits_from
                     .clone()
                     .zip(self.head_sha().map(str::to_owned)),
-            ),
-            Inputs::Uncacheable => (Vec::new(), None),
-        });
+            )),
+            Inputs::Uncacheable => Some((Vec::new(), None)),
+        };
         let hashed = match hashed {
             Some((files, range)) if def.exclusive.as_deref() == Some(WORKTREE_WRITER) => {
                 match self.mark_untracked(files).await {
@@ -2929,6 +3005,99 @@ mod tests {
             edited.settle(repo.root()).unwrap().uncommitted,
             paths(&["sub"])
         );
+    }
+
+    #[test]
+    fn the_state_of_a_submodule_moves_with_every_change_in_it() {
+        let inner = committed(&["deep"]);
+        let mut lib = committed(&["lib", "script"]);
+        lib.add_submodule("inner", &inner);
+        lib.commit("chore: a nested submodule");
+        let mut repo = committed(&["a"]);
+        repo.add_submodule("sub", &lib);
+        let sub = repo.root().join("sub");
+        assert_eq!(
+            input_state(&sub.join("inner")).as_deref(),
+            Some("empty directory")
+        );
+        repo.git(&[
+            "-C",
+            "sub",
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--quiet",
+            "--init",
+        ]);
+        repo.commit("chore: a submodule");
+
+        let mut seen = vec![input_state(&sub).unwrap()];
+        assert_eq!(input_state(&sub).as_ref(), Some(&seen[0]));
+        let mut moved = |what: &str| {
+            let state = input_state(&sub).unwrap();
+            assert!(!seen.contains(&state), "{what}");
+            seen.push(state);
+        };
+        // `git status` reports neither of the first two.
+        repo.git(&["-C", "sub", "update-index", "--assume-unchanged", "lib"]);
+        repo.write("sub/lib", "mine\n");
+        moved("an edit");
+        repo.git(&["-C", "sub", "config", "submodule.inner.ignore", "all"]);
+        repo.write("sub/inner/deep", "mine\n");
+        moved("an edit in a nested submodule");
+        repo.write("sub/new", "mine\n");
+        moved("an untracked file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(sub.join("script"), mode).unwrap();
+            moved("a mode");
+        }
+        repo.git(&["-C", "sub", "update-ref", "HEAD", "HEAD~"]);
+        moved("another commit over the same files");
+    }
+
+    #[test]
+    fn a_submodule_that_cannot_be_read_has_no_state() {
+        let lib = committed(&["lib"]);
+        let repo = committed(&["a"]);
+        repo.add_submodule("sub", &lib);
+        let sub = repo.root().join("sub");
+        assert!(input_state(&sub).is_some());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("sub", repo.root().join("link")).unwrap();
+            assert_eq!(input_state(&repo.root().join("link")), None);
+        }
+        repo.write("sub/.git", "gitdir: gone\n");
+        assert_eq!(input_state(&sub), None, "its repository is gone");
+        repo.remove("sub/.git");
+        assert_eq!(input_state(&sub), None, "git lists none of its files");
+        repo.remove("sub/lib");
+        assert_eq!(input_state(&sub).as_deref(), Some("empty directory"));
+    }
+
+    #[test]
+    fn a_deleted_submodule_is_not_keyed_as_older_versions_keyed_every_one() {
+        let lib = committed(&["lib"]);
+        let repo = committed(&["a"]);
+        repo.add_submodule("sub", &lib);
+        let sub = repo.root().join("sub");
+        std::fs::remove_dir_all(&sub).unwrap();
+        // They recorded `absent`, so that state would be served their pass.
+        assert_eq!(input_state(&sub).as_deref(), Some("missing"));
+        assert_eq!(input_state(&sub.join("lib")).as_deref(), Some("missing"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_is_keyed_on_its_target() {
+        let repo = committed(&["one/a", "two/a"]);
+        let link = repo.root().join("link");
+        std::os::unix::fs::symlink("one", &link).unwrap();
+        assert_eq!(input_state(&link).as_deref(), Some("link to one"));
     }
 
     #[cfg(unix)]
