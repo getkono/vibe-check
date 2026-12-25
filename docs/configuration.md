@@ -705,6 +705,12 @@ the reason. What touches a check is its trigger:
 - `repo.typos`, `[[repo.command]]` and `[[repo.freshness]]`: any file;
 - `repo.commits`: any commit, so it runs only when `--range` names some.
 
+A changed submodule, or one the change adds or removes, touches every check that
+may read files in it, since what changed inside is not known: all of these but
+`repo.shellcheck`, `repo.shfmt`, `repo.taplo` and `repo.commits`. `go.fmt`,
+`repo.actionlint` and `repo.zizmor` leave out a submodule outside their scope.
+So does a changed link to a directory, or another repository inside this one.
+
 A change to `vibe-check.toml` touches every check but `repo.commits`. A check
 that a touched one needs, such as `js.install`, runs too.
 
@@ -731,8 +737,9 @@ trigger = ["*.rs", "docs/requirements.md"]
   within a name, and `**` between slashes is any number of directories.
 - An empty list, a leading or trailing `/`, `..`, and `[`, `]`, `{`, `}`, `\` or
   a leading `!` are errors, and vibe-check exits 2.
-- An uncommitted change inside a submodule shows as a change to the submodule's
-  path, whatever `ignore` setting `.gitmodules` has for it.
+- A change inside a submodule, committed or not, shows as a change to the
+  submodule's path, whatever `ignore` setting `.gitmodules` has for it. A glob
+  must match that path, as `sub` or `sub/**` does and `sub/*.yml` does not.
 - Triggers are not part of a cache key.
 
 ## Baselines

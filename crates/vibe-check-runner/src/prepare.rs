@@ -3,7 +3,7 @@
 //!
 //! All git reads happen here, on one thread, before anything fans out.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_core::catalogue::{self, CheckDef};
@@ -12,7 +12,7 @@ use vibe_check_core::ecosystem::{Detected, Ecosystem, detect};
 use vibe_check_core::plan::{self, PlanRequest, PlannedCheck};
 use vibe_check_core::report;
 use vibe_check_core::result::Weakening;
-use vibe_check_core::trigger::{self, Change};
+use vibe_check_core::trigger::{self, Change, ChangedPaths};
 use vibe_check_core::waiver::{DecisionTime, Waivers, parse_trailers};
 use vibe_check_core::weaken;
 
@@ -83,7 +83,7 @@ pub struct Prepared {
     /// of a range share history that no single merge base covers.
     pub commits_from: Option<String>,
     /// Paths the change touched, when the merge base is known.
-    pub changed: Option<BTreeSet<Utf8PathBuf>>,
+    pub changed: Option<ChangedPaths>,
     /// The plan.
     pub planned: Vec<PlannedCheck>,
     /// `--skip` selectors, validated.
@@ -203,6 +203,27 @@ fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
     Ok(())
 }
 
+/// `changed`, with each path `tracked` lists that is a directory on disk among
+/// its directories: a link to one, or another repository inside this one. Git
+/// lists neither as a submodule, but the cache key reads them as it does one.
+/// So does a path that cannot be looked at to tell.
+fn with_directories(
+    root: &Utf8Path,
+    tracked: &[Utf8PathBuf],
+    mut changed: ChangedPaths,
+) -> ChangedPaths {
+    use std::io::ErrorKind;
+    let found = changed.paths.iter().filter(|path| {
+        tracked.binary_search(path).is_ok()
+            && match root.join(path).metadata() {
+                Ok(meta) => meta.is_dir(),
+                Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+            }
+    });
+    changed.directories.extend(found.cloned());
+    changed
+}
+
 /// Resolve the configuration, the change, waivers and the plan.
 ///
 /// # Errors
@@ -246,7 +267,7 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
         (Some(base), Some(head)) => match git::merge_base(&root, &base, &head.sha) {
             Ok(mb) => {
                 match git::changed_paths(&root, &mb, &head.sha) {
-                    Ok(paths) => changed = Some(paths),
+                    Ok(paths) => changed = Some(with_directories(&root, &tracked, paths)),
                     Err(e) => notices.push(format!("could not list the changed files: {e}")),
                 }
                 merge_base = Some(mb);
@@ -319,13 +340,15 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
         let paths = if range {
             changed.clone().ok_or_else(|| notices.join("; "))
         } else {
-            git::uncommitted_paths(&root).map_err(|e| e.to_string())
+            git::uncommitted_paths(&root)
+                .map(|paths| with_directories(&root, &tracked, paths))
+                .map_err(|e| e.to_string())
         };
         let paths = paths.map_err(|e| {
             PrepareError::Failure(format!("--changed cannot tell what changed: {e}"))
         })?;
         let change = Change {
-            paths: &paths,
+            changed: &paths,
             commits: range && commits_from != head.as_ref().map(|h| h.sha.clone()),
         };
         trigger::untouched(&config, &planned, change)
@@ -445,6 +468,7 @@ fn exempt_commits(root: &Utf8Path, base: &str, head: &str) -> Result<Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use vibe_check_testkit::TestRepo;
 
     fn request(repo: &TestRepo) -> Request {
@@ -513,6 +537,45 @@ mod tests {
         assert!(err.to_string().contains("--changed"), "{err}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_range_commits_is_a_directory_unless_it_is_known_not_to_be() {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        repo.write("dir/a.txt", "a\n");
+        repo.commit("chore: init");
+        for (target, directory) in [
+            ("dir", true),
+            ("dir/a.txt", false),
+            ("missing", false),
+            // It cannot be followed, so what it leads to is not known.
+            ("link", true),
+        ] {
+            std::os::unix::fs::symlink(target, repo.root().join("link")).unwrap();
+            repo.commit("chore: link");
+            let prepared = prepare(&Request {
+                root: repo.root().to_owned(),
+                range: Some("HEAD~1..HEAD".into()),
+                changed: true,
+                ..Request::default()
+            })
+            .unwrap();
+            let link = BTreeSet::from([Utf8PathBuf::from("link")]);
+            let changed = prepared.changed.unwrap();
+            assert_eq!(changed.paths, link, "{target}");
+            assert_eq!(changed.directories == link, directory, "{target}");
+            for id in ["repo.actionlint", "repo.zizmor"] {
+                assert_eq!(
+                    !prepared.untouched.contains_key(id),
+                    directory,
+                    "{id} {target}"
+                );
+            }
+            repo.remove("link");
+            repo.commit("chore: remove the link");
+        }
+    }
+
     #[test]
     fn a_range_must_name_two_commits_and_end_at_head() {
         let mut repo = TestRepo::init();
@@ -536,7 +599,7 @@ mod tests {
         let prepared = with(&format!("{second}..HEAD"), true).unwrap();
         assert_eq!(prepared.commits_from.as_ref(), Some(&second));
         assert_eq!(
-            prepared.changed.unwrap(),
+            prepared.changed.unwrap().paths,
             BTreeSet::from([Utf8PathBuf::from("b.txt")])
         );
         assert!(prepared.untouched.contains_key("repo.shellcheck"));
@@ -607,7 +670,7 @@ mod tests {
         repo.commit("chore: loosen\n\nVibe-Check-Waive: repo.shellcheck (vendored)\nVibe-Check-Waive: nope (x)");
         let prepared = prepare(&request(&repo)).unwrap();
         assert_eq!(
-            prepared.changed.unwrap(),
+            prepared.changed.unwrap().paths,
             BTreeSet::from([Utf8PathBuf::from("notes.txt"), "vibe-check.toml".into()])
         );
         assert_eq!(prepared.weakenings[0].kind, "check-disabled");
@@ -664,7 +727,7 @@ mod tests {
         assert_eq!(prepared.head.unwrap().sha, head);
         assert_eq!(prepared.merge_base.unwrap().len(), 64);
         assert_eq!(
-            prepared.changed.unwrap(),
+            prepared.changed.unwrap().paths,
             BTreeSet::from([Utf8PathBuf::from("notes.txt")])
         );
         assert_eq!(

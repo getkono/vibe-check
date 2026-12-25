@@ -21,6 +21,12 @@
 //!    language where it reads the whole repository, and any file at all for a
 //!    check that belongs to no language.
 //!
+//! Git lists a submodule as one path, so what changed in it is not known
+//! ([`ChangedPaths::directories`]). Without globs of its own, a check that may
+//! read files there is triggered: every one but `repo.commits` and those that
+//! are given their files. Globs are compared with the submodule's path, as
+//! with any other.
+//!
 //! `repo.commits` reads commits rather than files, so a change that holds any
 //! triggers it. What a triggered check requires (`js.install`) runs too.
 
@@ -133,11 +139,35 @@ const DEPENDENCIES: &[&str] = &[
     "go.sum",
 ];
 
+/// The paths a change holds, as git lists them.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct ChangedPaths {
+    /// Every path that changed, both sides of a rename.
+    pub paths: BTreeSet<Utf8PathBuf>,
+    /// Those of `paths` that stand for a directory git lists nothing inside:
+    /// a submodule, on either side of the change, so one it removed too, and
+    /// a link to a directory or a repository of its own that is there now.
+    pub directories: BTreeSet<Utf8PathBuf>,
+}
+
+impl ChangedPaths {
+    /// Whether one of them is an input of a check in `scope` that reads
+    /// `inputs`.
+    #[must_use]
+    pub fn touch(&self, inputs: &Inputs, scope: &Utf8Path) -> bool {
+        self.paths.iter().any(|p| inputs.matches(scope, p))
+            || self
+                .directories
+                .iter()
+                .any(|p| inputs.matches_directory(scope, p))
+    }
+}
+
 /// What a local run was asked to look at.
 #[derive(Clone, Copy, Debug)]
 pub struct Change<'a> {
-    /// The files that changed, both sides of a rename.
-    pub paths: &'a BTreeSet<Utf8PathBuf>,
+    /// The files that changed.
+    pub changed: &'a ChangedPaths,
     /// Whether it holds commits, as a range does and a commit still being
     /// made does not.
     pub commits: bool,
@@ -196,19 +226,25 @@ fn configured<'c>(config: &'c Config, def: &CheckDef) -> Option<&'c [String]> {
     of(&def.instance_id()).or_else(|| of(&def.check))
 }
 
-/// Whether a change to `path` triggers `def` when nothing is configured.
-fn built_in(def: &CheckDef, path: &Utf8Path) -> bool {
+/// Whether `changed` triggers `def` when nothing is configured.
+fn built_in(def: &CheckDef, changed: &ChangedPaths) -> bool {
     let patterns = match (&def.inputs, def.ecosystem) {
-        (Inputs::Files { .. }, _) => return def.inputs.matches(&def.scope, path),
+        (Inputs::Files { .. }, _) | (Inputs::Repository, Ecosystem::Repo) => {
+            return changed.touch(&def.inputs, &def.scope);
+        }
         (Inputs::CommitRange, _) => return false,
-        (Inputs::Repository, Ecosystem::Repo) => return true,
         (Inputs::Uncacheable, Ecosystem::Repo) => DEPENDENCIES,
         (_, Ecosystem::Rust) => RUST,
         (_, Ecosystem::Js) => JS,
         (_, Ecosystem::Python) => PYTHON,
         (_, Ecosystem::Go) => GO,
     };
-    patterns.iter().any(|p| glob_matches(p, path))
+    // A submodule can hold any of these files, such as a path dependency.
+    !changed.directories.is_empty()
+        || changed
+            .paths
+            .iter()
+            .any(|path| patterns.iter().any(|p| glob_matches(p, path)))
 }
 
 /// Why `change` does not trigger `def`; `None` when it does.
@@ -216,18 +252,20 @@ fn why_untouched(config: &Config, def: &CheckDef, change: Change<'_>) -> Option<
     if def.inputs == Inputs::CommitRange {
         return (!change.commits).then_some("it holds no commit");
     }
-    if change.paths.is_empty() {
+    let paths = &change.changed.paths;
+    if paths.is_empty() {
         return Some("no file changed");
     }
-    if change.paths.iter().any(|p| p == FILE_NAME) {
+    if paths.iter().any(|p| p == FILE_NAME) {
         return None;
     }
-    let mut paths = change.paths.iter();
     match configured(config, def) {
-        Some(globs) => (!paths.any(|p| globs.iter().any(|g| glob_matches(g, p))))
-            .then_some("no changed file matches its `trigger`"),
+        Some(globs) => (!paths
+            .iter()
+            .any(|p| globs.iter().any(|g| glob_matches(g, p))))
+        .then_some("no changed file matches its `trigger`"),
         None => {
-            (!paths.any(|p| built_in(def, p))).then_some("no changed file is of a kind it checks")
+            (!built_in(def, change.changed)).then_some("no changed file is of a kind it checks")
         }
     }
 }
@@ -272,6 +310,11 @@ mod tests {
 
     /// The ids `paths` triggers, of every check `config` enables.
     fn touched(config: &str, paths: &[&str]) -> Vec<String> {
+        touched_with(config, paths, &[])
+    }
+
+    /// [`touched`], where `directories` changed too.
+    fn touched_with(config: &str, paths: &[&str], directories: &[&str]) -> Vec<String> {
         let config = Config::parse(config).unwrap();
         let planned: Vec<PlannedCheck> = catalogue::build(&config)
             .into_iter()
@@ -281,9 +324,16 @@ mod tests {
                 touched: None,
             })
             .collect();
-        let paths = paths.iter().map(Utf8PathBuf::from).collect();
+        let changed = ChangedPaths {
+            paths: paths
+                .iter()
+                .chain(directories)
+                .map(Utf8PathBuf::from)
+                .collect(),
+            directories: directories.iter().map(Utf8PathBuf::from).collect(),
+        };
         let change = Change {
-            paths: &paths,
+            changed: &changed,
             commits: false,
         };
         let untouched = untouched(&config, &planned, change);
@@ -367,6 +417,47 @@ mod tests {
         assert!(!ids.contains(&"repo.commits".to_owned()));
         // Only the root one is the configuration.
         assert!(!touched(config, &["a/vibe-check.toml"]).contains(&"rust.test".to_owned()));
+    }
+
+    #[test]
+    fn a_submodule_triggers_every_check_that_may_read_files_in_it() {
+        let config = "version = 1\n[rust]\n[js]\n[python]\n[go]\n[repo]\n\
+                      actions = [\"actionlint\", \"zizmor\"]\n\
+                      shell = [\"shellcheck\", \"shfmt\"]\n";
+        let ids = touched_with(config, &[], &["sub"]);
+        let left_out: Vec<String> = catalogue::build(&Config::parse(config).unwrap())
+            .iter()
+            .map(CheckDef::instance_id)
+            .filter(|id| !ids.contains(id))
+            .collect();
+        assert_eq!(
+            left_out,
+            [
+                "repo.commits",
+                "repo.shellcheck",
+                "repo.shfmt",
+                "repo.taplo"
+            ]
+        );
+        // A file of that name triggers none of them.
+        assert_eq!(touched(config, &["sub"]), ["repo.typos"]);
+    }
+
+    #[test]
+    fn a_submodule_is_held_to_the_scope_and_the_configured_trigger() {
+        let scoped = "version = 1\n[go]\n[[go.scope]]\npath = \"a\"\n\
+                      [[go.scope]]\npath = \"b\"\n";
+        let ids = touched_with(scoped, &[], &["a/sub"]);
+        assert!(ids.contains(&"go.fmt@a".to_owned()), "{ids:?}");
+        assert!(!ids.contains(&"go.fmt@b".to_owned()), "{ids:?}");
+        // What compiles may depend on a path outside its scope.
+        assert!(ids.contains(&"go.test@b".to_owned()), "{ids:?}");
+
+        let with =
+            |glob: &str| format!("version = 1\n[go]\n[trigger]\n\"go.fmt\" = [\"{glob}\"]\n");
+        let fmt = "go.fmt".to_owned();
+        assert!(!touched_with(&with("*.go"), &[], &["sub"]).contains(&fmt));
+        assert!(touched_with(&with("sub/**"), &[], &["sub"]).contains(&fmt));
     }
 
     #[test]

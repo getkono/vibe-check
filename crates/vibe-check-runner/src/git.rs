@@ -18,6 +18,7 @@ use std::process::Command;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use jiff::Timestamp;
+use vibe_check_core::trigger::ChangedPaths;
 
 /// Why a git operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -110,13 +111,12 @@ pub fn merge_base(root: &Utf8Path, base: &str, head: &str) -> Result<String, Git
 /// commit, does not; then git's list is the listing. A git failure is always
 /// an error, and when both fail the error names both.
 ///
+/// The submodules among them come from git's list, which drops none and names
+/// one the change removed.
+///
 /// # Errors
 /// [`GitError`] on an unresolvable revision or a non-UTF-8 path.
-pub fn changed_paths(
-    root: &Utf8Path,
-    base: &str,
-    head: &str,
-) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+pub fn changed_paths(root: &Utf8Path, base: &str, head: &str) -> Result<ChangedPaths, GitError> {
     let changes = match open(root)?.range_changes(base, head, true) {
         Ok(changes) => changes,
         Err(e) => {
@@ -127,14 +127,14 @@ pub fn changed_paths(
             });
         }
     };
-    let mut paths = listed_by_git(root, base, head)?;
+    let mut changed = listed_by_git(root, base, head)?;
     for change in changes {
-        paths.insert(to_utf8(change.path)?);
+        changed.paths.insert(to_utf8(change.path)?);
         if let Some(old) = change.old_path {
-            paths.insert(to_utf8(old)?);
+            changed.paths.insert(to_utf8(old)?);
         }
     }
-    Ok(paths)
+    Ok(changed)
 }
 
 /// [`changed_paths`] as `git diff-tree` lists it, between the merge base and
@@ -142,14 +142,11 @@ pub fn changed_paths(
 /// option.
 ///
 /// `-M` forces rename detection as `range_changes` does, whatever
-/// `diff.renames` says; `--no-ext-diff` and `--no-textconv` keep any diff
-/// driver the repository configures from running, and [`offline_git`] keeps
-/// git offline and hookless.
-fn listed_by_git(
-    root: &Utf8Path,
-    base: &str,
-    head: &str,
-) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+/// `diff.renames` says; `--ignore-submodules=none` lists a submodule whatever
+/// `submodule.<name>.ignore` says; `--no-ext-diff` and `--no-textconv` keep
+/// any diff driver the repository configures from running, and
+/// [`offline_git`] keeps git offline and hookless.
+fn listed_by_git(root: &Utf8Path, base: &str, head: &str) -> Result<ChangedPaths, GitError> {
     let head = resolve(root, head)?;
     let base = merge_base(root, base, &head)?;
     let out = offline_git(
@@ -159,23 +156,26 @@ fn listed_by_git(
             "-r",
             "-z",
             "-M",
-            "--name-status",
+            "--raw",
+            "--ignore-submodules=none",
             "--no-ext-diff",
             "--no-textconv",
             &base,
             &head,
         ],
     )?;
-    parse_name_status(&out)
+    parse_raw_diff(&out)
 }
 
-/// Parse `git diff-tree -z --name-status`: each entry is a status field and
-/// its path, or for a rename or copy (`R`/`C` and a score) its two paths.
+/// Parse git's `--raw -z` diff: each entry is a field
+/// `:<old mode> <new mode> <old object> <new object> <status>` and its path,
+/// or for a rename or copy (`R`/`C` and a score) its two paths, old first. A
+/// path is a submodule where the mode on either side of it is 160000.
 /// An entry git does not document, or a path that is not UTF-8, is an error.
-fn parse_name_status(out: &[u8]) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+fn parse_raw_diff(out: &[u8]) -> Result<ChangedPaths, GitError> {
     let undocumented = |field: &[u8]| {
         GitError::Git(format!(
-            "git diff-tree printed an entry it does not document: {}",
+            "git diff printed an entry it does not document: {}",
             String::from_utf8_lossy(field)
         ))
     };
@@ -189,25 +189,38 @@ fn parse_name_status(out: &[u8]) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
     };
     let Some(body) = out.strip_suffix(b"\0") else {
         return if out.is_empty() {
-            Ok(BTreeSet::new())
+            Ok(ChangedPaths::default())
         } else {
             Err(undocumented(out))
         };
     };
-    let mut paths = BTreeSet::new();
+    let mode = |raw: &[u8]| raw.len() == 6 && raw.iter().all(u8::is_ascii_digit);
+    let mut changed = ChangedPaths::default();
     let mut fields = body.split(|b| *b == 0);
-    while let Some(status) = fields.next() {
-        let count = match status {
-            [b'R' | b'C', score @ ..] if score.iter().all(u8::is_ascii_digit) => 2,
-            [b'A' | b'D' | b'M' | b'T' | b'U' | b'X'] => 1,
-            _ => return Err(undocumented(status)),
+    while let Some(entry) = fields.next() {
+        let parts: Vec<&[u8]> = entry.split(|b| *b == b' ').collect();
+        let [old, new, _, _, status] = parts[..] else {
+            return Err(undocumented(entry));
         };
-        for _ in 0..count {
-            let raw = fields.next().ok_or_else(|| undocumented(status))?;
-            paths.insert(path(raw)?);
+        let old = old.strip_prefix(b":").ok_or_else(|| undocumented(entry))?;
+        if !mode(old) || !mode(new) {
+            return Err(undocumented(entry));
+        }
+        // The modes each path of the entry had.
+        let modes: &[&[&[u8]]] = match status {
+            [b'R' | b'C', score @ ..] if score.iter().all(u8::is_ascii_digit) => &[&[old], &[new]],
+            [b'A' | b'D' | b'M' | b'T' | b'U' | b'X'] => &[&[old, new]],
+            _ => return Err(undocumented(entry)),
+        };
+        for modes in modes {
+            let path = path(fields.next().ok_or_else(|| undocumented(entry))?)?;
+            if modes.contains(&&b"160000"[..]) {
+                changed.directories.insert(path.clone());
+            }
+            changed.paths.insert(path);
         }
     }
-    Ok(paths)
+    Ok(changed)
 }
 
 /// A file's contents at a revision; `Ok(None)` when absent there.
@@ -593,11 +606,13 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
 /// what a commit made now could hold. An uncommitted change git would leave
 /// out of that commit is listed too, since the checks read the working tree.
 /// So any change in a submodule, an untracked file included, lists the
-/// submodule's path, whatever `submodule.<name>.ignore` says.
+/// submodule's path, whatever `submodule.<name>.ignore` says. A path that is
+/// a submodule in `HEAD` or in the index is listed as one, so one the change
+/// removed is too.
 ///
 /// # Errors
 /// [`GitError`] when git fails or a path is not UTF-8.
-pub fn uncommitted_paths(root: &Utf8Path) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
+pub fn uncommitted_paths(root: &Utf8Path) -> Result<ChangedPaths, GitError> {
     let tracked = tracked_changes(root)?.into_iter().map(|(_, path)| path);
     let mut paths: BTreeSet<_> = tracked.chain(untracked_files(root)?).collect();
     for (path, checkout) in checked_out_submodules(root)? {
@@ -605,7 +620,26 @@ pub fn uncommitted_paths(root: &Utf8Path) -> Result<BTreeSet<Utf8PathBuf>, GitEr
             paths.insert(path);
         }
     }
-    Ok(paths)
+    // Before the first commit too, where there is no `HEAD` to list.
+    let staged = offline_git(
+        root,
+        &[
+            "--no-optional-locks",
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-color",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    let mut directories = parse_raw_diff(&staged)?.directories;
+    directories.extend(gitlinks(root)?.into_iter().map(|(path, _)| path));
+    directories.retain(|path| paths.contains(path));
+    Ok(ChangedPaths { paths, directories })
 }
 
 /// Put `paths` back to what `commit` records, in the index and the working
@@ -1023,6 +1057,7 @@ mod tests {
         assert_eq!(merge_base(repo.root(), "master", "feature").unwrap(), base);
         let paths: Vec<String> = changed_paths(repo.root(), "master", "feature")
             .unwrap()
+            .paths
             .into_iter()
             .map(String::from)
             .collect();
@@ -1073,6 +1108,7 @@ mod tests {
         assert_eq!(merge_base(repo.root(), "master", "feature").unwrap(), base);
         let paths: Vec<String> = changed_paths(repo.root(), "master", "feature")
             .unwrap()
+            .paths
             .into_iter()
             .map(String::from)
             .collect();
@@ -1160,7 +1196,7 @@ mod tests {
             let changes = tracked_changes(repo.root()).unwrap();
             changes.into_iter().map(|(_, path)| path).collect()
         };
-        let uncommitted = || Vec::from_iter(uncommitted_paths(repo.root()).unwrap());
+        let uncommitted = || Vec::from_iter(uncommitted_paths(repo.root()).unwrap().paths);
 
         for ignore in ["all", "dirty", "untracked", "none"] {
             repo.git(&["config", "submodule.sub.ignore", ignore]);
@@ -1508,6 +1544,10 @@ mod tests {
         assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
     }
 
+    fn listed(paths: &BTreeSet<Utf8PathBuf>) -> Vec<&str> {
+        paths.iter().map(|p| p.as_str()).collect()
+    }
+
     /// A pull request that turns the submodule `vendor/lib` into `kind` at
     /// the same path, renaming `src/original.rs` alongside it.
     fn submodule_becomes(kind: &str) -> (TestRepo, TestRepo, String) {
@@ -1539,11 +1579,10 @@ mod tests {
         }
         for kind in kinds {
             let (repo, _lib, base) = submodule_becomes(kind);
-            let paths: Vec<String> = changed_paths(repo.root(), &base, "HEAD")
-                .unwrap_or_else(|e| panic!("{kind}: {e}"))
-                .into_iter()
-                .map(String::from)
-                .collect();
+            let changed =
+                changed_paths(repo.root(), &base, "HEAD").unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert_eq!(listed(&changed.directories), ["vendor/lib"], "{kind}");
+            let paths = listed(&changed.paths);
             assert_eq!(
                 paths,
                 ["src/original.rs", "src/renamed.rs", "vendor/lib"],
@@ -1563,23 +1602,77 @@ mod tests {
         repo.git(&["rm", "--quiet", "vendor/lib"]);
         repo.add_submodule("vendor/lib", &lib);
         repo.commit("feat: vendor lib as a submodule");
-        let paths: Vec<String> = changed_paths(repo.root(), &base, "HEAD")
-            .unwrap()
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert_eq!(paths, [".gitmodules", "vendor/lib"]);
+        let changed = changed_paths(repo.root(), &base, "HEAD").unwrap();
+        assert_eq!(listed(&changed.directories), ["vendor/lib"]);
+        assert_eq!(listed(&changed.paths), [".gitmodules", "vendor/lib"]);
     }
 
     #[test]
     fn a_submodule_that_records_another_commit_is_listed() {
         let (repo, _lib, base) = with_submodule();
-        let paths: Vec<String> = changed_paths(repo.root(), &base, "HEAD")
-            .unwrap()
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert_eq!(paths, ["vendor/lib"]);
+        let changed = changed_paths(repo.root(), &base, "HEAD").unwrap();
+        assert_eq!(listed(&changed.directories), ["vendor/lib"]);
+        assert_eq!(listed(&changed.paths), ["vendor/lib"]);
+    }
+
+    #[test]
+    fn no_ignore_setting_hides_a_submodule_a_range_moves_or_removes() {
+        let (mut repo, _lib, base) = with_submodule();
+        let bumped = repo.rev_parse("HEAD");
+        // `.gitmodules` keeps its entry: git reads the setting only for a
+        // path that file names.
+        repo.git(&["rm", "--quiet", "--cached", "vendor/lib"]);
+        repo.commit_staged("chore: remove lib");
+        for ignore in ["all", "dirty", "untracked", "none"] {
+            repo.git(&["config", "submodule.vendor/lib.ignore", ignore]);
+            for (from, to) in [(&base, bumped.as_str()), (&bumped, "HEAD")] {
+                let changed = changed_paths(repo.root(), from, to).unwrap();
+                assert_eq!(listed(&changed.directories), ["vendor/lib"], "{ignore}");
+                assert_eq!(listed(&changed.paths), ["vendor/lib"], "{ignore}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_submodule_a_change_removes_or_moves_is_listed_as_one() {
+        let (mut repo, _lib, _) = with_submodule();
+        let base = repo.rev_parse("HEAD");
+        repo.write("a.txt", "a\n");
+        let committed = |repo: &TestRepo| changed_paths(repo.root(), &base, "HEAD").unwrap();
+        repo.git(&["mv", "vendor/lib", "moved"]);
+        let moved = uncommitted_paths(repo.root()).unwrap();
+        assert_eq!(listed(&moved.directories), ["moved", "vendor/lib"]);
+        assert_eq!(
+            listed(&moved.paths),
+            [".gitmodules", "a.txt", "moved", "vendor/lib"]
+        );
+        repo.commit("chore: move lib");
+        assert_eq!(committed(&repo), moved);
+
+        repo.git(&["rm", "--quiet", "moved"]);
+        // Whatever this says, git's list of the change names the submodule.
+        repo.git(&["config", "diff.ignoreSubmodules", "all"]);
+        let removed = uncommitted_paths(repo.root()).unwrap();
+        assert_eq!(listed(&removed.directories), ["moved"]);
+        assert_eq!(listed(&removed.paths), [".gitmodules", "moved"]);
+        repo.commit("chore: remove lib");
+        assert_eq!(listed(&committed(&repo).directories), ["vendor/lib"]);
+        assert_eq!(
+            uncommitted_paths(repo.root()).unwrap(),
+            ChangedPaths::default()
+        );
+    }
+
+    #[test]
+    fn a_submodule_added_before_the_first_commit_is_listed_as_one() {
+        let mut lib = TestRepo::init();
+        lib.write("lib.txt", "first\n");
+        lib.commit("chore: first");
+        let repo = TestRepo::init();
+        repo.add_submodule("sub", &lib);
+        let changed = uncommitted_paths(repo.root()).unwrap();
+        assert_eq!(listed(&changed.directories), ["sub"]);
+        assert_eq!(listed(&changed.paths), [".gitmodules", "sub"]);
     }
 
     #[test]
@@ -1597,30 +1690,33 @@ mod tests {
     }
 
     #[test]
-    fn the_name_status_listing_rejects_what_git_does_not_document() {
-        let listed: Vec<String> = parse_name_status(b"R087\0a\0b\0T\0c\0M\0d\0")
-            .unwrap()
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert_eq!(listed, ["a", "b", "c", "d"]);
-        assert!(parse_name_status(b"").unwrap().is_empty());
+    fn the_raw_listing_rejects_what_git_does_not_document() {
+        let entries = b":100644 100644 a b R087\0a\0b\0:160000 120000 a b T\0c\0\
+                        :160000 160000 a a R100\0d\0e\0:100644 100755 a b M\0f\0";
+        let changed = parse_raw_diff(entries).unwrap();
+        assert_eq!(listed(&changed.paths), ["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(listed(&changed.directories), ["c", "d", "e"]);
+        assert_eq!(parse_raw_diff(b"").unwrap(), ChangedPaths::default());
         for bad in [
-            &b"M\0a"[..],
-            b"R100\0a\0",
-            b"Q\0a\0",
-            b"MM\0a\0",
-            b"Rx\0a\0b\0",
-            b"M\0\0",
+            &b":100644 100644 a b M\0a"[..],
+            b":100644 100644 a b R100\0a\0",
+            b":100644 100644 a b Q\0a\0",
+            b":100644 100644 a b MM\0a\0",
+            b":100644 100644 a b Rx\0a\0b\0",
+            b":100644 100644 a b M\0\0",
+            b"100644 100644 a b M\0a\0",
+            b"::100644 100644 100644 a b c MM\0a\0",
+            b":100644 1006 a b M\0a\0",
+            b"M\0a\0",
         ] {
             assert!(
-                matches!(parse_name_status(bad), Err(GitError::Git(_))),
+                matches!(parse_raw_diff(bad), Err(GitError::Git(_))),
                 "{}",
                 String::from_utf8_lossy(bad)
             );
         }
         assert!(matches!(
-            parse_name_status(b"M\0\xff\0"),
+            parse_raw_diff(b":100644 100644 a b M\0\xff\0"),
             Err(GitError::NonUtf8Path(_))
         ));
     }

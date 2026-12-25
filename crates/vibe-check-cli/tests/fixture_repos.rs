@@ -1983,6 +1983,66 @@ fn changed_runs_only_the_checks_a_staged_edit_touches() {
 }
 
 #[test]
+fn changed_runs_the_checks_that_find_their_own_files_when_a_submodule_changes() {
+    let mut f = finding_fixture();
+    let found = ["go.fmt", "repo.actionlint", "repo.zizmor"];
+    let ran = |f: &Fixture, args: &[&str]| -> Vec<String> {
+        let ran = ran_changed(f, args).into_iter();
+        ran.filter_map(|(id, ran)| ran.then_some(id)).collect()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(ran(&f, &[]), none);
+    f.repo.write("sub/action.yml", "name: b\n");
+    assert_eq!(ran(&f, &[]), found, "a tracked file");
+    f.repo.git(&["-C", "sub", "reset", "--quiet", "--hard"]);
+    f.repo.write("sub/new.yml", "name: b\n");
+    assert_eq!(ran(&f, &[]), found, "an untracked file");
+    f.repo.remove("sub/new.yml");
+
+    // Neither is a submodule, though the tools read both.
+    f.repo.write("other/action.yml", "name: a\n");
+    f.repo.commit("chore: another action");
+    std::os::unix::fs::symlink("other", f.repo.root().join("link")).unwrap();
+    assert_eq!(ran(&f, &[]), found, "a link to a directory");
+    f.repo.remove("link");
+    std::os::unix::fs::symlink("notes.txt", f.repo.root().join("link")).unwrap();
+    assert_eq!(ran(&f, &[]), none, "a link to a file");
+    f.repo.remove("link");
+    f.repo.git(&["init", "--quiet", "nested"]);
+    f.repo.write("nested/action.yml", "name: a\n");
+    assert_eq!(ran(&f, &[]), found, "a repository of its own");
+    std::fs::remove_dir_all(f.repo.root().join("nested")).unwrap();
+
+    let range = ["--range", "HEAD~1..HEAD"];
+    let ignore = ["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"];
+    f.repo.git(&ignore);
+    f.repo.commit("chore: ignore the submodule");
+    assert_eq!(ran(&f, &range), none, "no change in the submodule");
+    f.repo.git(&[
+        "-C",
+        "sub",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--quiet",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "--message=chore: empty",
+    ]);
+    assert_eq!(ran(&f, &[]), found, "a bump");
+    f.repo.git(&["add", "--force", "sub"]);
+    f.repo.commit_staged("chore: bump the submodule");
+    assert_eq!(ran(&f, &range), found, "a committed bump");
+
+    f.repo.git(&["rm", "--quiet", "sub"]);
+    assert_eq!(ran(&f, &[]), found, "a removed submodule");
+    f.repo.commit("chore: remove the submodule");
+    assert_eq!(ran(&f, &range), found, "a committed removal");
+}
+
+#[test]
 fn changed_with_nothing_touched_starts_no_tool() {
     let f = changed_fixture();
     let log = f.repo.root().join(".git/spawned");
