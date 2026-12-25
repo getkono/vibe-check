@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getkono/vibe-check/compare/v0.2.0...v0.3.0) - 2026-12-25
+
+### Features
+
+- show each check's outcome on stderr as it finishes
+- support local git hooks with commit-msg, run --changed and run --range
+- add rust.leg for feature legs of rust.test and rust.clippy
+- add rust.test-leaks to fail tests that leave scratch paths behind
+- add rust.rustflags to set compiler flags for every Rust check
+- let a repo.command start first in its group and carry a description
+
+### Fixes
+
+- run the checks that read a changed submodule under --changed
+- *(runner)* see a change in a submodule set to ignore = all
+- key checks that find their own files on submodules
+- *(runner)* key the result cache on executable bits
+- pass the workflow linters where there is no workflow
+- leave out rust.test's doctest step where there is no library
+- *(runner)* key the result cache on a submodule's state
+- *(runner)* fail a freshness command that leaves an untracked file
+- *(runner)* restore the tree after each freshness command and serialize js.install
+
 ## [0.2.0](https://github.com/getkono/vibe-check/compare/v0.1.0...v0.2.0) - 2026-12-13
 
 ### Features
