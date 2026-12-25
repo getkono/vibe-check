@@ -22,6 +22,7 @@ use serde::Serialize;
 use crate::catalogue::{self, CheckDef};
 use crate::config::{Config, Scope, path_components};
 use crate::ecosystem::{Detected, Ecosystem, marker_path};
+use crate::trigger::ChangedPaths;
 
 /// What planning reads.
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +32,7 @@ pub struct PlanRequest<'a> {
     /// Ecosystems found in the tracked files.
     pub detected: &'a Detected,
     /// Paths the pull request changed, when a merge base is known.
-    pub changed: Option<&'a BTreeSet<Utf8PathBuf>>,
+    pub changed: Option<&'a ChangedPaths>,
     /// `--check` selectors; empty means every configured check.
     pub select: &'a [String],
 }
@@ -296,7 +297,7 @@ pub fn plan(request: PlanRequest<'_>) -> Result<Vec<PlannedCheck>, PlanError> {
                 (
                     catalogue::Inputs::Files { .. } | catalogue::Inputs::Repository,
                     Some(changed),
-                ) => Some(changed.iter().any(|p| def.inputs.matches(&def.scope, p))),
+                ) => Some(changed.touch(&def.inputs, &def.scope)),
                 (catalogue::Inputs::CommitRange, Some(_)) => Some(true),
                 _ => None,
             };
@@ -317,6 +318,13 @@ mod tests {
     fn detected(files: &[&str]) -> Detected {
         let paths: Vec<Utf8PathBuf> = files.iter().map(Utf8PathBuf::from).collect();
         detect(paths.iter().map(Utf8PathBuf::as_path), &[], &[])
+    }
+
+    fn changed(path: &str) -> ChangedPaths {
+        ChangedPaths {
+            paths: BTreeSet::from([Utf8PathBuf::from(path)]),
+            ..ChangedPaths::default()
+        }
     }
 
     fn ids(planned: &[PlannedCheck]) -> Vec<String> {
@@ -691,7 +699,7 @@ mod tests {
     #[test]
     fn touched_reflects_the_changed_paths() {
         let config = Config::parse("version = 1\n[go]\n").unwrap();
-        let changed = BTreeSet::from([Utf8PathBuf::from("README.md")]);
+        let changed = changed("README.md");
         let planned = plan(PlanRequest {
             config: &config,
             detected: &detected(&["go.mod"]),
@@ -709,6 +717,26 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_submodule_touches_the_checks_that_find_their_own_files() {
+        let config = Config::parse("version = 1\n[go]\n[repo]\n").unwrap();
+        let mut changed = changed("sub");
+        let touched = |changed: &ChangedPaths| {
+            let select = ["go.fmt".to_owned(), "repo.taplo".to_owned()];
+            let planned = plan(PlanRequest {
+                config: &config,
+                detected: &detected(&["go.mod"]),
+                changed: Some(changed),
+                select: &select,
+            });
+            let planned = planned.unwrap();
+            select.map(|id| planned.iter().find(|p| p.def.check == id).unwrap().touched)
+        };
+        assert_eq!(touched(&changed), [Some(false); 2], "a file of that name");
+        changed.directories = changed.paths.clone();
+        assert_eq!(touched(&changed), [Some(true), Some(false)]);
+    }
+
+    #[test]
     fn a_scoped_check_is_touched_by_the_inputs_it_reads_outside_its_scope() {
         let config = Config::parse(
             "version = 1\n[rust]\n[[rust.scope]]\npath = \"crates/a\"\n\
@@ -716,7 +744,7 @@ mod tests {
         )
         .unwrap();
         let touched = |path: &str, id: &str| {
-            let changed = BTreeSet::from([Utf8PathBuf::from(path)]);
+            let changed = changed(path);
             plan(PlanRequest {
                 config: &config,
                 detected: &detected(&["crates/a/Cargo.toml", "crates/a/pyproject.toml"]),
