@@ -4,10 +4,9 @@
 //! check's definition (which carries the configuration slice that shaped its
 //! command line), the version of every tool it runs, the inherited
 //! environment that reaches those tools (build flags such as `RUSTFLAGS`),
-//! and the content of every input file, or the commit range for a commit
-//! check. Checks whose result
-//! depends on the outside world (advisory databases) have no key at all and
-//! always run.
+//! and the content and execute bits of every input file, or the commit range
+//! for a commit check. Checks whose result depends on the outside world
+//! (advisory databases) have no key at all and always run.
 //!
 //! The input files are a superset of every file the tool can read. A key that
 //! misses one is a cache that fails open: a cached pass is served for a tree
@@ -46,7 +45,8 @@ use crate::catalogue::{CheckDef, Inputs};
 pub struct KeyInputs {
     /// `(tool id, version string)`, sorted.
     pub tool_versions: Vec<(String, String)>,
-    /// `(repository-relative path, content hash)`, sorted.
+    /// `(repository-relative path, state)`, sorted: for a file, a hash of its
+    /// content and its execute bits.
     pub files: Vec<(Utf8PathBuf, String)>,
     /// `(merge base, head)` for commit-range checks.
     pub range: Option<(String, String)>,
@@ -72,7 +72,9 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
         ..def.clone()
     };
     let document = serde_json::json!({
-        "v": 2,
+        // Raised when what a field records changes, so that no pass stored
+        // under the older meaning is served. 3: a file's execute bits.
+        "v": 3,
         "def": def,
         "tools": inputs.tool_versions,
         "files": inputs.files,

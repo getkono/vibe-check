@@ -746,6 +746,32 @@ fn an_unchanged_tree_is_served_from_the_cache_and_a_change_misses_it() {
     assert_eq!(outcome_of(&seventh, "repo.typos"), "cached");
 }
 
+#[test]
+fn a_cached_pass_misses_when_a_file_stops_being_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new(&format!(
+        "{TYPOS_ONLY}[[repo.command]]\nname = \"script\"\ncommand = [\"./s.sh\"]\n"
+    ));
+    let id = "repo.command.script";
+    let outcome = |f: &Fixture| outcome_of(&f.run(&["--check", id, "--format", "json"]), id);
+    let set_mode = |f: &Fixture, mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(f.repo.root().join("s.sh"), mode).unwrap();
+    };
+    f.repo.write("s.sh", "#!/bin/sh\nexit 0\n");
+    set_mode(&f, 0o755);
+    f.repo.commit("feat: a script");
+    assert_eq!(outcome(&f), "pass");
+    assert_eq!(outcome(&f), "cached");
+
+    set_mode(&f, 0o644);
+    f.repo.commit("chore: drop the executable bit");
+    assert_eq!(outcome(&f), "error", "it cannot be started");
+
+    set_mode(&f, 0o755);
+    assert_eq!(outcome(&f), "cached", "the state that passed is back");
+}
+
 /// A repository with a submodule, `sub`, that passes `repo.typos`.
 fn clean_submodule_fixture() -> Fixture {
     let mut lib = TestRepo::init();

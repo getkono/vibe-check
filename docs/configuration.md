@@ -87,13 +87,16 @@ until = 2027-01-15
   (`NAME = false`) stays as inherited. The values are part of the result-cache
   key, as hashes. If mise cannot read the configuration, for example because
   you have not run `mise trust` on it, the check is an error.
+- **An input file's executable bits are part of the result-cache key**, as its
+  content is: `chmod +x` or `chmod -x` on a file a check reads runs the check
+  again.
 - **A submodule's state is part of the result-cache key.** For a check that
   reads the whole repository, that is the commit the submodule has checked out
-  and the content of every file in it that is not ignored, so moving it to
-  another commit or editing a file in it runs the check again. While that state
-  cannot be read, for example because the submodule's repository is missing or
-  a symbolic link to another checkout stands in its place, the check runs every
-  time and its pass is not cached.
+  and the content and executable bits of every file in it that is not ignored,
+  so moving it to another commit or editing a file in it runs the check again.
+  While that state cannot be read, for example because the submodule's
+  repository is missing or a symbolic link to another checkout stands in its
+  place, the check runs every time and its pass is not cached.
 - **A detected ecosystem needs a section.** If the repository tracks a
   `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` and the matching
   section is missing, vibe-check exits 2 and points at `vibe-check init`. Use

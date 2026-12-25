@@ -269,14 +269,16 @@ fn content_state(path: &Utf8Path) -> Result<String, String> {
 }
 
 /// What the cache key records for the input at `path`: a hash of a file's
-/// content, read through a link; the target of a link to anything else; and
-/// for a submodule, or another repository inside this one, its
-/// [`checkout_state`]. `None` when it cannot be read, so that no pass is keyed
-/// on it.
+/// content and its [`execute_bits`], read through a link; the target of a link
+/// to anything else; and for a submodule, or another repository inside this
+/// one, its [`checkout_state`]. `None` when it cannot be read, so that no pass
+/// is keyed on it.
 fn input_state(path: &Utf8Path) -> Option<String> {
     use std::io::ErrorKind;
     if let Ok(bytes) = std::fs::read(path) {
-        return Some(blake3::hash(&bytes).to_hex().to_string());
+        // All three bits: which one applies depends on who runs the check.
+        let bits = execute_bits(&path.metadata().ok()?);
+        return Some(format!("{} execute {bits:03o}", blake3::hash(&bytes)));
     }
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
@@ -315,27 +317,26 @@ fn checkout_state(path: &Utf8Path) -> Option<String> {
     let mut files = Vec::new();
     for file in git::tracked_files(path).ok()? {
         let at = path.join(&file);
-        let executable = at.symlink_metadata().is_ok_and(|meta| executable(&meta));
-        files.push((
-            file,
-            executable,
-            at.read_link_utf8().ok(),
-            input_state(&at)?,
-        ));
+        files.push((file, at.read_link_utf8().ok(), input_state(&at)?));
     }
     let files = blake3::hash(format!("{files:?}").as_bytes()).to_hex();
     Some(format!("checkout of {head} holding {files}"))
 }
 
-#[cfg(unix)]
 fn executable(meta: &std::fs::Metadata) -> bool {
+    execute_bits(meta) != 0
+}
+
+/// The owner, group and other execute bits; none where there are no modes.
+#[cfg(unix)]
+fn execute_bits(meta: &std::fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o111 != 0
+    meta.permissions().mode() & 0o111
 }
 
 #[cfg(not(unix))]
-fn executable(_: &std::fs::Metadata) -> bool {
-    false
+fn execute_bits(_: &std::fs::Metadata) -> u32 {
+    0
 }
 
 /// The commit checked out at `root`; `None` before the first one.
@@ -3174,6 +3175,27 @@ mod tests {
         // They recorded `absent`, so that state would be served their pass.
         assert_eq!(input_state(&sub).as_deref(), Some("missing"));
         assert_eq!(input_state(&sub.join("lib")).as_deref(), Some("missing"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_of_a_file_moves_with_each_execute_bit_and_no_other() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = committed(&["script"]);
+        let script = repo.root().join("script");
+        let link = repo.root().join("link");
+        std::os::unix::fs::symlink("script", &link).unwrap();
+        let state = |mode| {
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+            let state = input_state(&script).unwrap();
+            assert_eq!(input_state(&link).as_ref(), Some(&state), "through a link");
+            state
+        };
+        // 0o655 is executable, but not by its owner.
+        let modes = [0o644, 0o755, 0o655, 0o745, 0o754];
+        let states: BTreeSet<String> = modes.into_iter().map(state).collect();
+        assert_eq!(states.len(), modes.len(), "{states:?}");
+        assert_eq!(state(0o600), state(0o644), "read bits are not an input");
     }
 
     #[cfg(unix)]
