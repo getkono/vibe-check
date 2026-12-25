@@ -538,7 +538,8 @@ command = ["cargo", "run", "-q", "--bin", "gen-openapi"]
 Runs a command the repository already gates on, and passes when it exits 0.
 It runs alongside the other checks rather than alone at the end, so it must not
 modify the working tree. After each wave of checks vibe-check reports a
-`vibe-check.tree` error naming any tracked file whose state changed and, after
+`vibe-check.tree` error naming any tracked file whose state changed (for one in
+a submodule, the submodule, even if `.gitmodules` sets `ignore` for it) and, after
 a wave that ran a `repo.command`, any untracked file that is not ignored and
 appeared or changed during it, and caches no result from that run. Such a file
 is blamed on that wave's commands even when a builtin check running beside them
@@ -730,7 +731,8 @@ trigger = ["*.rs", "docs/requirements.md"]
   within a name, and `**` between slashes is any number of directories.
 - An empty list, a leading or trailing `/`, `..`, and `[`, `]`, `{`, `}`, `\` or
   a leading `!` are errors, and vibe-check exits 2.
-- A change inside a submodule shows as a change to the submodule's path.
+- An uncommitted change inside a submodule shows as a change to the submodule's
+  path, whatever `ignore` setting `.gitmodules` has for it.
 - Triggers are not part of a cache key.
 
 ## Baselines
