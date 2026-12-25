@@ -946,6 +946,30 @@ fn no_pass_is_cached_for_a_scope_behind_a_link() {
     assert_eq!(outcome(&f), "fail");
 }
 
+#[test]
+fn no_pass_that_reads_the_repository_is_cached_for_a_scope_linked_outside_it() {
+    let config = "version = 1\n[go]\nlint = \"none\"\nvuln = false\n\
+                  [[go.scope]]\npath = \"link\"\n";
+    let mut f = Fixture::new(config);
+    f.stubs.add(
+        "go",
+        "if [ \"$1\" = \"version\" ]; then echo 'go version go0.0.0-stub'; exit 0; fi\n\
+         if grep -q BAD a.go; then echo 'FAIL b'; exit 1; fi\n\
+         echo 'ok b 0.001s'",
+    );
+    f.stubs.add("gofmt", "exit 0");
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("go.mod"), "module b\n").unwrap();
+    std::fs::write(outside.path().join("a.go"), "package b\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), f.repo.root().join("link")).unwrap();
+    f.repo.commit("chore: a scope linked outside");
+    let outcome = |f: &Fixture| outcome_of(&f.run(&["--format", "json"]), "go.test@link");
+    assert_eq!(outcome(&f), "pass");
+    assert_eq!(outcome(&f), "pass", "no listing of the repository names it");
+    std::fs::write(outside.path().join("a.go"), "BAD\n").unwrap();
+    assert_eq!(outcome(&f), "fail");
+}
+
 /// Only `js.biome` (and the install it requires) runs.
 const BIOME_ONLY: &str = "version = 1
 [js]
