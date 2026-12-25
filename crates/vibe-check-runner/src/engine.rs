@@ -44,8 +44,9 @@
 //!    configured `rust.rustflags` with other flags.
 //! 7. Inputs unchanged since a cached pass → cached. A submodule is one input,
 //!    keyed on the commit it has checked out and on the files in it
-//!    (`input_state`); while an input cannot be read, the check runs and
-//!    its pass is not stored. A check that runs the
+//!    (`input_state`), for every check whose tool may read inside it;
+//!    while an input cannot be read, the check runs and its pass is not
+//!    stored. A check that runs the
 //!    project's install of its tool asks the cache before looking for the
 //!    installed entry (step 6 comes after this one for it): a checkout
 //!    whose install was itself served from the cache has no
@@ -321,6 +322,16 @@ fn checkout_state(path: &Utf8Path) -> Option<String> {
     }
     let files = blake3::hash(format!("{files:?}").as_bytes()).to_hex();
     Some(format!("checkout of {head} holding {files}"))
+}
+
+/// Whether `path` is a directory, or a link to one, or cannot be looked at to
+/// tell: its [`input_state`] then settles whether a pass can be keyed on it.
+fn may_be_dir(path: &Utf8Path) -> bool {
+    use std::io::ErrorKind;
+    match path.metadata() {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
 }
 
 fn executable(meta: &std::fs::Metadata) -> bool {
@@ -1261,11 +1272,16 @@ impl Engine {
     }
 
     /// Files a check reads, repository-relative: what its cache key hashes.
+    /// A submodule its tool looks for files in is one of them.
     fn input_files(&self, def: &CheckDef) -> Vec<Utf8PathBuf> {
+        let root = &self.prepared.root;
         self.prepared
             .tracked
             .iter()
-            .filter(|p| def.inputs.matches(&def.scope, p))
+            .filter(|p| {
+                def.inputs.matches(&def.scope, p)
+                    || def.inputs.matches_directory(&def.scope, p) && may_be_dir(&root.join(p))
+            })
             .cloned()
             .collect()
     }
