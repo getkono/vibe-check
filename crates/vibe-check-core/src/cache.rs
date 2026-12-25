@@ -22,6 +22,11 @@
 //!   read YAML anywhere in the repository (local actions' `action.yml`).
 //!   Only the extension-matched files are passed as arguments; the
 //!   configuration is hashed, never handed to the tool as a file to check.
+//!   Of these, gofmt, actionlint and zizmor find their files themselves, in
+//!   submodules too, where git lists the submodule's path and no file. They
+//!   also key on the state of each submodule, whatever its name
+//!   ([`Inputs::matches_directory`]): an edit there to a file the tool does
+//!   not read is a needless miss.
 //! - A tool that compiles, tests, installs, or follows paths out of its
 //!   scope keys on the repository ([`Inputs::Repository`]): cargo's checks
 //!   (`cargo fmt --all` formats local path dependencies wherever they sit),

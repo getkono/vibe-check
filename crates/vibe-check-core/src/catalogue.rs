@@ -287,6 +287,10 @@ pub enum Inputs {
         extensions: Vec<String>,
         /// Exact file names, or scope-relative paths.
         names: Vec<String>,
+        /// Whether the tool finds its own files, and so also reads those in
+        /// a submodule, of which git lists the path alone
+        /// ([`Inputs::matches_directory`]).
+        submodules: bool,
     },
     /// Every tracked file in the repository, whatever the check's scope.
     /// Compiling and testing can read anything: a path dependency or a JS
@@ -309,7 +313,18 @@ impl Inputs {
             dirs: Vec::new(),
             extensions: extensions.iter().map(|s| (*s).to_owned()).collect(),
             names: names.iter().map(|s| (*s).to_owned()).collect(),
+            submodules: false,
         }
+    }
+
+    /// [`Inputs::files`] for a tool that is given a directory, or nothing,
+    /// and finds the files itself.
+    fn found_files(extensions: &[&str], names: &[&str]) -> Self {
+        let mut inputs = Self::files(extensions, names);
+        if let Self::Files { submodules, .. } = &mut inputs {
+            *submodules = true;
+        }
+        inputs
     }
 
     /// Whether a repository-relative path is an input of a check in `scope`.
@@ -325,6 +340,7 @@ impl Inputs {
                 dirs,
                 extensions,
                 names,
+                ..
             } => (dirs, extensions, names),
             Self::Repository => return true,
             Self::CommitRange | Self::Uncacheable => return false,
@@ -350,6 +366,25 @@ impl Inputs {
                 .file_name()
                 .is_some_and(|name| names.iter().any(|n| n == name))
             || names.iter().any(|n| relative == n)
+    }
+
+    /// Whether `path`, which git lists and which is a directory on disk, is
+    /// an input of a check in `scope`: a submodule, or a link to a directory.
+    /// Git lists nothing inside it, so what it holds is known only by its own
+    /// state, whatever [`Inputs::matches`] says of its name.
+    ///
+    /// A submodule the scope lies in counts, since the files of the scope are
+    /// then in it. So does a link there, whose state does not cover them: the
+    /// runner gives a check whose scope is behind a link no key at all.
+    #[must_use]
+    pub fn matches_directory(&self, scope: &Utf8Path, path: &Utf8Path) -> bool {
+        match self {
+            Self::Files { submodules, .. } => {
+                *submodules && (scope == "." || path.starts_with(scope) || scope.starts_with(path))
+            }
+            Self::Repository => true,
+            Self::CommitRange | Self::Uncacheable => false,
+        }
     }
 
     /// Whether a repository-relative path is one [`Arg::Files`] passes to a
@@ -1380,10 +1415,10 @@ fn build_python(config: &Config, defs: &mut Vec<CheckDef>) {
 fn build_go(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(go) = &config.go else { return };
     // gofmt has no configuration and reads `.go` files alone, so its
-    // extension list is complete. golangci-lint compiles, so it reads the
-    // repository.
+    // extension list is complete; given `.`, it walks into submodules.
+    // golangci-lint compiles, so it reads the repository.
     let inputs = || {
-        Inputs::files(
+        Inputs::found_files(
             &["go"],
             &["go.mod", "go.sum", ".golangci.yml", ".golangci.yaml"],
         )
@@ -1543,13 +1578,10 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                     )],
                     // Besides the workflows: its `.github/actionlint.yaml`,
                     // the `action.yml` of each local action a workflow uses
-                    // (anywhere in the repository), and the `.shellcheckrc`
-                    // the shellcheck it runs on `run:` scripts reads.
-                    Inputs::Files {
-                        dirs: Vec::new(),
-                        extensions: vec!["yml".to_owned(), "yaml".to_owned()],
-                        names: vec![".shellcheckrc".to_owned()],
-                    },
+                    // (anywhere in the repository, a submodule or a linked
+                    // directory included), and the `.shellcheckrc` the
+                    // shellcheck it runs on `run:` scripts reads.
+                    Inputs::found_files(&["yml", "yaml"], &[".shellcheckrc"]),
                 );
                 def.output = OutputFormat::Located;
             }
@@ -1563,13 +1595,9 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                         &["--format", "sarif", "--offline", "."],
                     )],
                     // Workflows, `dependabot.yml`, its `zizmor.yml`, and every
-                    // composite action's `action.yml`, wherever it sits; it
-                    // skips what `.gitignore` lists.
-                    Inputs::Files {
-                        dirs: Vec::new(),
-                        extensions: vec!["yml".to_owned(), "yaml".to_owned()],
-                        names: vec![".gitignore".to_owned()],
-                    },
+                    // composite action's `action.yml`, wherever it sits, in
+                    // a submodule too; it skips what `.gitignore` lists.
+                    Inputs::found_files(&["yml", "yaml"], &[".gitignore"]),
                 );
                 def.output = OutputFormat::Sarif;
                 // zizmor exits 0 under `--format sarif` whatever it found, so
@@ -2830,6 +2858,7 @@ group = "cargo"
             dirs: vec![".github/workflows".to_owned()],
             extensions: vec!["yml".to_owned()],
             names: Vec::new(),
+            submodules: false,
         };
         assert!(workflows.matches(
             Utf8Path::new("."),
@@ -2837,6 +2866,50 @@ group = "cargo"
         ));
         assert!(!workflows.matches(Utf8Path::new("."), Utf8Path::new("ci.yml")));
         assert!(!Inputs::Uncacheable.matches(Utf8Path::new("."), Utf8Path::new("x")));
+    }
+
+    /// A check that lists its inputs by name and is not given them as
+    /// arguments finds them itself, so it must key on submodules.
+    #[test]
+    fn a_check_reads_submodules_unless_it_is_given_its_files() {
+        let config = "version = 1\n[rust]\n[js]\n[python]\n[go]\n[repo]\n\
+                      actions = [\"actionlint\", \"zizmor\"]\n\
+                      shell = [\"shellcheck\", \"shfmt\"]\n";
+        let mut found = Vec::new();
+        for def in build(&Config::parse(config).unwrap()) {
+            let Inputs::Files { submodules, .. } = def.inputs else {
+                continue;
+            };
+            let given = def.steps.iter().all(|s| s.args.contains(&Arg::Files));
+            assert_eq!(submodules, !given, "{}", def.check);
+            if submodules {
+                found.push(def.check);
+            }
+        }
+        assert_eq!(found, ["go.fmt", "repo.actionlint", "repo.zizmor"]);
+    }
+
+    #[test]
+    fn a_directory_is_an_input_in_the_scope_or_around_it() {
+        let found = Inputs::found_files(&["go"], &[]);
+        let reads = |inputs: &Inputs, scope: &str, path: &str| {
+            inputs.matches_directory(Utf8Path::new(scope), Utf8Path::new(path))
+        };
+        for (scope, path, expected) in [
+            (".", "sub", true),
+            ("a", "a/sub", true),
+            ("a", "a", true),
+            ("sub/a", "sub", true),
+            ("a", "sub", false),
+            ("a", "ab", false),
+        ] {
+            assert_eq!(reads(&found, scope, path), expected, "{path} from {scope}");
+        }
+        assert!(!reads(&Inputs::files(&["sh"], &[]), ".", "sub"));
+        assert!(reads(&Inputs::Repository, "a", "sub"));
+        assert!(!reads(&Inputs::Uncacheable, ".", "sub"));
+        let sub = Utf8Path::new("sub");
+        assert!(!found.operand(Utf8Path::new("."), sub), "never passed");
     }
 
     #[test]

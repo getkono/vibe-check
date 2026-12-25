@@ -839,6 +839,137 @@ fn no_pass_is_cached_while_a_submodule_cannot_be_read() {
     assert_eq!(typos_outcome(&f), "fail");
 }
 
+/// The checks that find their files themselves, each a stand-in that reports a
+/// finding when a file it reads in the submodule `sub`, or in the linked
+/// directory `link`, contains `BAD`.
+fn finding_fixture() -> Fixture {
+    let mut lib = TestRepo::init();
+    lib.write("action.yml", "name: a\n");
+    lib.write("a.go", "package a\n");
+    lib.commit("chore: base");
+    let config = ZIZMOR_ONLY.replace("[\"zizmor\"]", "[\"actionlint\", \"zizmor\"]");
+    let go = "[go]\nlint = \"none\"\ntest = false\nvuln = false\n";
+    let mut f = Fixture::new(&(config + go));
+    f.stubs.add("go", "echo 'go version go0.0.0-stub'");
+    f.stubs.add(
+        "gofmt",
+        "if grep -q BAD sub/a.go; then echo sub/a.go; fi\nexit 0",
+    );
+    f.stubs.add(
+        "actionlint",
+        "if [ \"$1\" = \"-version\" ]; then echo 'actionlint-stub 1.0'; exit 0; fi\n\
+         if cat sub/action.yml link/action.yml 2>/dev/null | grep -q BAD; then\n\
+         echo '.github/workflows/ci.yml:1:1: BAD [action]'; exit 1; fi",
+    );
+    f.stubs.add(
+        "zizmor",
+        "if [ \"$1\" = \"--version\" ]; then echo 'zizmor-stub 1.0'; exit 0; fi\n\
+         found=\n\
+         if grep -qs BAD sub/action.yml; then\n\
+         found='{\"ruleId\":\"template-injection\",\"message\":{\"text\":\"m\"}}'; fi\n\
+         echo \"{\\\"version\\\":\\\"2.1.0\\\",\\\"runs\\\":[{\\\"results\\\":[$found]}]}\"",
+    );
+    f.repo.write("go.mod", "module a\n");
+    f.repo.write(".github/workflows/ci.yml", "on: push\n");
+    f.repo.write("notes.txt", "one\n");
+    f.repo.add_submodule("sub", &lib);
+    f.repo.commit("chore: a submodule");
+    f
+}
+
+/// The outcomes of `go.fmt`, `repo.actionlint` and `repo.zizmor`.
+fn finding_outcomes(f: &Fixture) -> [String; 3] {
+    let out = f.run(&["--format", "json"]);
+    ["go.fmt", "repo.actionlint", "repo.zizmor"].map(|id| outcome_of(&out, id))
+}
+
+#[test]
+fn a_check_that_finds_its_own_files_misses_the_cache_when_a_submodule_changes() {
+    let f = finding_fixture();
+    assert_eq!(finding_outcomes(&f), ["pass"; 3]);
+    assert_eq!(finding_outcomes(&f), ["cached"; 3]);
+    f.repo.write("notes.txt", "two\n");
+    assert_eq!(
+        finding_outcomes(&f),
+        ["cached"; 3],
+        "a file none of them reads"
+    );
+
+    f.repo.write("sub/action.yml", "BAD\n");
+    f.repo.write("sub/a.go", "BAD\n");
+    assert_eq!(finding_outcomes(&f), ["fail"; 3]);
+
+    f.repo.write("sub/action.yml", "name: a\n");
+    f.repo.write("sub/a.go", "package a\n");
+    assert_eq!(finding_outcomes(&f), ["cached"; 3], "what passed is back");
+
+    // Files where git expects a submodule nobody checked out: it lists none,
+    // so no pass can be keyed on them.
+    f.repo.remove("sub/.git");
+    assert_eq!(finding_outcomes(&f), ["pass"; 3]);
+    assert_eq!(finding_outcomes(&f), ["pass"; 3]);
+}
+
+#[test]
+fn a_cached_actionlint_pass_misses_when_a_link_leads_to_another_action() {
+    let mut f = finding_fixture();
+    // Both actions are inputs throughout: only where `link` leads changes.
+    f.repo.write("good/action.yml", "name: a\n");
+    f.repo.write("bad/action.yml", "BAD\n");
+    let link = f.repo.root().join("link");
+    std::os::unix::fs::symlink("good", &link).unwrap();
+    f.repo.commit("chore: a linked action");
+    let outcome = |f: &Fixture| finding_outcomes(f)[1].clone();
+    assert_eq!(outcome(&f), "pass");
+    assert_eq!(outcome(&f), "cached");
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("bad", &link).unwrap();
+    assert_eq!(outcome(&f), "fail");
+}
+
+#[test]
+fn no_pass_is_cached_for_a_scope_behind_a_link() {
+    let config = "version = 1\nignore-paths = [\"b\"]\n[go]\nlint = \"none\"\n\
+                  test = false\nvuln = false\n[[go.scope]]\npath = \"link\"\n";
+    let mut f = Fixture::new(config);
+    f.stubs.add("go", "echo 'go version go0.0.0-stub'");
+    f.stubs.add("gofmt", "grep -l BAD *.go\nexit 0");
+    f.repo.write("b/go.mod", "module b\n");
+    f.repo.write("b/a.go", "package b\n");
+    std::os::unix::fs::symlink("b", f.repo.root().join("link")).unwrap();
+    f.repo.commit("chore: a linked scope");
+    let outcome = |f: &Fixture| outcome_of(&f.run(&["--format", "json"]), "go.fmt@link");
+    assert_eq!(outcome(&f), "pass");
+    assert_eq!(outcome(&f), "pass", "git lists its files as `b`'s");
+    f.repo.write("b/a.go", "BAD\n");
+    assert_eq!(outcome(&f), "fail");
+}
+
+#[test]
+fn no_pass_that_reads_the_repository_is_cached_for_a_scope_linked_outside_it() {
+    let config = "version = 1\n[go]\nlint = \"none\"\nvuln = false\n\
+                  [[go.scope]]\npath = \"link\"\n";
+    let mut f = Fixture::new(config);
+    f.stubs.add(
+        "go",
+        "if [ \"$1\" = \"version\" ]; then echo 'go version go0.0.0-stub'; exit 0; fi\n\
+         if grep -q BAD a.go; then echo 'FAIL b'; exit 1; fi\n\
+         echo 'ok b 0.001s'",
+    );
+    f.stubs.add("gofmt", "exit 0");
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("go.mod"), "module b\n").unwrap();
+    std::fs::write(outside.path().join("a.go"), "package b\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), f.repo.root().join("link")).unwrap();
+    f.repo.commit("chore: a scope linked outside");
+    let outcome = |f: &Fixture| outcome_of(&f.run(&["--format", "json"]), "go.test@link");
+    assert_eq!(outcome(&f), "pass");
+    assert_eq!(outcome(&f), "pass", "no listing of the repository names it");
+    std::fs::write(outside.path().join("a.go"), "BAD\n").unwrap();
+    assert_eq!(outcome(&f), "fail");
+}
+
 /// Only `js.biome` (and the install it requires) runs.
 const BIOME_ONLY: &str = "version = 1
 [js]
