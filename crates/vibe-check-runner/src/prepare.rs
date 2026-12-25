@@ -537,6 +537,45 @@ mod tests {
         assert!(err.to_string().contains("--changed"), "{err}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_range_commits_is_a_directory_unless_it_is_known_not_to_be() {
+        let mut repo = TestRepo::init();
+        repo.write("vibe-check.toml", "version = 1\n");
+        repo.write("dir/a.txt", "a\n");
+        repo.commit("chore: init");
+        for (target, directory) in [
+            ("dir", true),
+            ("dir/a.txt", false),
+            ("missing", false),
+            // It cannot be followed, so what it leads to is not known.
+            ("link", true),
+        ] {
+            std::os::unix::fs::symlink(target, repo.root().join("link")).unwrap();
+            repo.commit("chore: link");
+            let prepared = prepare(&Request {
+                root: repo.root().to_owned(),
+                range: Some("HEAD~1..HEAD".into()),
+                changed: true,
+                ..Request::default()
+            })
+            .unwrap();
+            let link = BTreeSet::from([Utf8PathBuf::from("link")]);
+            let changed = prepared.changed.unwrap();
+            assert_eq!(changed.paths, link, "{target}");
+            assert_eq!(changed.directories == link, directory, "{target}");
+            for id in ["repo.actionlint", "repo.zizmor"] {
+                assert_eq!(
+                    !prepared.untouched.contains_key(id),
+                    directory,
+                    "{id} {target}"
+                );
+            }
+            repo.remove("link");
+            repo.commit("chore: remove the link");
+        }
+    }
+
     #[test]
     fn a_range_must_name_two_commits_and_end_at_head() {
         let mut repo = TestRepo::init();
