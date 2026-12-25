@@ -1592,6 +1592,42 @@ fn a_repo_command_that_rewrites_a_tracked_file_is_an_error() {
     assert!(summary.contains("`vibe-check.toml`"), "{summary}");
 }
 
+/// Adds a submodule, `sub`, that `.gitmodules` tells git to ignore.
+fn add_ignored_submodule(f: &mut Fixture) {
+    let mut lib = TestRepo::init();
+    lib.write("lib.txt", "the\n");
+    lib.commit("chore: base");
+    f.repo.add_submodule("sub", &lib);
+    f.repo
+        .git(&["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"]);
+    f.repo.commit("chore: a submodule");
+}
+
+#[test]
+fn a_repo_command_that_writes_to_an_ignored_submodule_is_an_error() {
+    let mut f = repo_command_fixture("echo x >> sub/lib.txt");
+    add_ignored_submodule(&mut f);
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let tree = result_of(&out, "vibe-check.tree");
+    assert_eq!(tree["outcome"], "error", "{tree}");
+    let summary = tree["summary"].as_str().unwrap();
+    assert!(summary.contains("`sub`"), "{summary}");
+}
+
+#[test]
+fn a_freshness_command_that_writes_to_an_ignored_submodule_is_an_error() {
+    let mut f = freshness_fixture();
+    add_ignored_submodule(&mut f);
+    f.stubs.add("gen", "echo x >> sub/lib.txt");
+    let out = f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.freshness.gen");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("`sub`"), "{summary}");
+}
+
 /// The only blocking result of this run belongs to no planned check, so
 /// stderr would show nothing but passes without a line of its own for it.
 #[test]

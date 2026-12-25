@@ -462,19 +462,35 @@ pub fn untracked_files(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
 /// [`GitError`] when git fails or a path is not UTF-8.
 pub fn untracked_files_and_in_submodules(root: &Utf8Path) -> Result<Vec<Utf8PathBuf>, GitError> {
     let mut files = untracked_files(root)?;
-    for (path, _) in gitlinks(root)? {
-        let checkout = root.join(&path);
-        // Not through a link, and only where git finds the submodule rather
-        // than the repository around it.
-        let is_dir = checkout.symlink_metadata().is_ok_and(|meta| meta.is_dir());
-        if is_dir && checkout.join(".git").symlink_metadata().is_ok() {
-            let inside = untracked_files_and_in_submodules(&checkout)?;
-            files.extend(inside.into_iter().map(|file| path.join(file)));
-        }
+    for (path, checkout) in checked_out_submodules(root)? {
+        let inside = untracked_files_and_in_submodules(&checkout)?;
+        files.extend(inside.into_iter().map(|file| path.join(file)));
     }
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+/// The submodules checked out in `root`: each path with where it is. One whose
+/// `.git` is no repository is an error: git run there would answer for the
+/// repository around it.
+fn checked_out_submodules(root: &Utf8Path) -> Result<Vec<(Utf8PathBuf, Utf8PathBuf)>, GitError> {
+    let mut found = Vec::new();
+    for (path, _) in gitlinks(root)? {
+        let checkout = root.join(&path);
+        // Not through a link, and not where nobody checked it out.
+        let is_dir = checkout.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+        if is_dir && checkout.join(".git").symlink_metadata().is_ok() {
+            // Prints an empty line at the root of a checkout.
+            if offline_git(&checkout, &["rev-parse", "--show-cdup"])? != b"\n" {
+                return Err(GitError::Git(format!(
+                    "{checkout} is not the root of a git checkout"
+                )));
+            }
+            found.push((path, checkout));
+        }
+    }
+    Ok(found)
 }
 
 /// The commit checked out at `dir`, which must be the root of a checkout of
@@ -516,6 +532,11 @@ fn ls_files(root: &Utf8Path, which: &[&str]) -> Result<Vec<Utf8PathBuf>, GitErro
 /// out. Read-only: `--no-optional-locks` keeps git from refreshing the
 /// index, so asking writes nothing to the repository.
 ///
+/// A submodule is listed when it has another commit checked out than the one
+/// recorded, or when a tracked file in it, or in a submodule of its own,
+/// changed. An untracked file in it does not count. No setting, such as an
+/// `ignore = all` in `.gitmodules`, hides one or adds one.
+///
 /// # Errors
 /// [`GitError`] when git fails or a path is not UTF-8.
 pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, GitError> {
@@ -527,6 +548,10 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
             "--porcelain=v1",
             "-z",
             "--untracked-files=no",
+            // Lists a submodule for its commit only, whatever the settings
+            // say. What changed inside is asked below, since git asks a
+            // submodule under the settings it has for its own submodules.
+            "--ignore-submodules=dirty",
         ],
     )?;
     let utf8 = |raw: &[u8]| {
@@ -553,6 +578,12 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
         }
         changes.push((status, Utf8PathBuf::from(utf8(path)?)));
     }
+    for (path, checkout) in checked_out_submodules(root)? {
+        let listed = changes.iter().any(|(_, changed)| *changed == path);
+        if !listed && !tracked_changes(&checkout)?.is_empty() {
+            changes.push((" M".to_owned(), path));
+        }
+    }
     changes.sort();
     Ok(changes)
 }
@@ -561,12 +592,20 @@ pub fn tracked_changes(root: &Utf8Path) -> Result<Vec<(String, Utf8PathBuf)>, Gi
 /// both sides of a rename and untracked files that are not ignored included:
 /// what a commit made now could hold. An uncommitted change git would leave
 /// out of that commit is listed too, since the checks read the working tree.
+/// So any change in a submodule, an untracked file included, lists the
+/// submodule's path, whatever `submodule.<name>.ignore` says.
 ///
 /// # Errors
 /// [`GitError`] when git fails or a path is not UTF-8.
 pub fn uncommitted_paths(root: &Utf8Path) -> Result<BTreeSet<Utf8PathBuf>, GitError> {
     let tracked = tracked_changes(root)?.into_iter().map(|(_, path)| path);
-    Ok(tracked.chain(untracked_files(root)?).collect())
+    let mut paths: BTreeSet<_> = tracked.chain(untracked_files(root)?).collect();
+    for (path, checkout) in checked_out_submodules(root)? {
+        if !paths.contains(&path) && !untracked_files_and_in_submodules(&checkout)?.is_empty() {
+            paths.insert(path);
+        }
+    }
+    Ok(paths)
 }
 
 /// Put `paths` back to what `commit` records, in the index and the working
@@ -1092,6 +1131,89 @@ mod tests {
                 ("R ".to_owned(), "src/renamed.rs".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn no_setting_hides_a_change_in_a_submodule_or_adds_one() {
+        let mut inner = TestRepo::init();
+        inner.write("deep.txt", "committed\n");
+        inner.commit("chore: inner");
+        let mut lib = TestRepo::init();
+        lib.write("lib.txt", "committed\n");
+        lib.add_submodule("inner", &inner);
+        lib.commit("chore: lib");
+        let mut repo = TestRepo::init();
+        repo.add_submodule("sub", &lib);
+        repo.git(&[
+            "-C",
+            "sub",
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--quiet",
+            "--init",
+        ]);
+        repo.commit("chore: a submodule");
+        let sub = [Utf8PathBuf::from("sub")];
+        let tracked = || -> Vec<Utf8PathBuf> {
+            let changes = tracked_changes(repo.root()).unwrap();
+            changes.into_iter().map(|(_, path)| path).collect()
+        };
+        let uncommitted = || Vec::from_iter(uncommitted_paths(repo.root()).unwrap());
+
+        for ignore in ["all", "dirty", "untracked", "none"] {
+            repo.git(&["config", "submodule.sub.ignore", ignore]);
+            repo.git(&["-C", "sub", "config", "submodule.inner.ignore", ignore]);
+            assert!(tracked().is_empty(), "{ignore}");
+            assert!(uncommitted().is_empty(), "{ignore}");
+
+            for file in ["sub/lib.txt", "sub/inner/deep.txt"] {
+                repo.write(file, "changed\n");
+                assert_eq!(tracked(), sub, "{ignore}: {file}");
+                assert_eq!(uncommitted(), sub, "{ignore}: {file}");
+                repo.write(file, "committed\n");
+            }
+            for file in ["sub/new", "sub/inner/new"] {
+                repo.write(file, "x");
+                assert!(tracked().is_empty(), "{ignore}: {file}");
+                assert_eq!(uncommitted(), sub, "{ignore}: {file}");
+                repo.remove(file);
+            }
+        }
+
+        // Another commit checked out, over the same files, then staged.
+        repo.git(&["config", "submodule.sub.ignore", "all"]);
+        repo.git(&[
+            "-C",
+            "sub",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "--message=chore: empty",
+        ]);
+        assert_eq!(tracked(), sub);
+        repo.git(&["add", "--force", "sub"]);
+        assert_eq!(tracked(), sub);
+    }
+
+    #[test]
+    fn a_submodule_whose_repository_is_broken_has_no_known_changes() {
+        let (repo, _lib, _) = with_submodule();
+        let dot_git = repo.root().join("vendor/lib/.git");
+        std::fs::write(&dot_git, "gitdir: gone\n").unwrap();
+        assert!(tracked_changes(repo.root()).is_err());
+        assert!(uncommitted_paths(repo.root()).is_err());
+        // Git ignores this one and looks further up.
+        std::fs::remove_file(&dot_git).unwrap();
+        std::fs::create_dir(&dot_git).unwrap();
+        let why = tracked_changes(repo.root()).unwrap_err().to_string();
+        assert!(why.contains("not the root"), "{why}");
     }
 
     #[test]

@@ -116,7 +116,9 @@
 //! So `git status` is read, and each listed file hashed, before the Rust
 //! toolchains are provisioned and again after that and after each wave of
 //! checks; a tracked file whose state changed is an error,
-//! [`TREE_CHECK`], naming the file and what ran while it changed. Around a
+//! [`TREE_CHECK`], naming the file and what ran while it changed. A tracked
+//! file in a submodule counts as a change to the submodule, even one that
+//! `.gitmodules` tells git to ignore. Around a
 //! wave holding a repository's own command (`repo.command.*`), untracked
 //! files that are not ignored are listed too, before and after, and one
 //! that appeared or changed (a `clippy.toml` a concurrent check would read)
