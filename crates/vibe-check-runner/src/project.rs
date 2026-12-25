@@ -27,11 +27,18 @@
 //! tsconfig files are JSON with comments and trailing commas, which tsc
 //! accepts; both are removed before parsing. The file is the pull request's
 //! own content, so it is read with a size cap.
+//!
+//! The two workflow linters fail where there is nothing for them to read
+//! (both exit 3), so [`no_workflow`] tells that case from the repository's
+//! files before either runs. The exit cannot tell it: zizmor also exits 3,
+//! with the same message, over an `action.yml` it could not parse.
 
 use std::io::Read;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_core::catalogue::{CheckDef, Step};
+
+use crate::git;
 
 /// The largest project file read; a larger one is an error.
 const PROJECT_FILE_CAP: u64 = 1024 * 1024;
@@ -87,6 +94,86 @@ pub(crate) fn find(def: &CheckDef, tree: &Utf8Path) -> Result<Option<ProjectFile
     relative.push(path.file_name().unwrap_or_default());
     let solution = !def.solution_steps.is_empty() && is_solution(tree, &path)?;
     Ok(Some(ProjectFile { relative, solution }))
+}
+
+/// Where GitHub reads workflows from.
+const WORKFLOWS: &str = ".github/workflows";
+
+/// What zizmor reads at the repository's root and nowhere below it, besides
+/// workflows. It knows the pre-commit files by these names only, not `.yml`.
+const ZIZMOR_ROOT_FILES: [&str; 4] = [
+    ".github/dependabot.yml",
+    ".github/dependabot.yaml",
+    ".pre-commit-config.yaml",
+    ".pre-commit-hooks.yaml",
+];
+
+/// Why `repo.actionlint` or `repo.zizmor` has nothing to check in `tree`,
+/// whose files git lists as `listed`; `None` where its tool must run, and for
+/// every other check.
+///
+/// `.github/workflows` must be missing both on disk and from the list: a
+/// directory that holds no workflow, one that cannot be looked up, and one a
+/// sparse checkout left out are the tool's to judge. zizmor also reads
+/// composite actions anywhere, those in a checked-out submodule included, and
+/// the root's Dependabot and pre-commit files, so any of those means it runs.
+pub(crate) fn no_workflow<'a>(
+    def: &CheckDef,
+    tree: &Utf8Path,
+    listed: impl IntoIterator<Item = &'a Utf8PathBuf>,
+) -> Option<&'static str> {
+    let (zizmor, why) = match def.check.as_str() {
+        "repo.actionlint" => (false, "no workflow to check: there is no .github/workflows"),
+        "repo.zizmor" => (
+            true,
+            "no workflow to check: there is no .github/workflows, composite action, \
+             Dependabot configuration or pre-commit file",
+        ),
+        _ => return None,
+    };
+    let missing = tree
+        .join(WORKFLOWS)
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let read = |path: &Utf8PathBuf| {
+        path.starts_with(WORKFLOWS)
+            || zizmor
+                && (ZIZMOR_ROOT_FILES.iter().any(|file| path == file)
+                    || is_action(path)
+                    || submodule_may_hold_action(&tree.join(path)))
+    };
+    (missing && !listed.into_iter().any(read)).then_some(why)
+}
+
+/// Whether `path` is named as a composite action's metadata is.
+fn is_action(path: &Utf8Path) -> bool {
+    matches!(path.file_name(), Some("action.yml" | "action.yaml"))
+}
+
+/// Whether `path`, an entry of git's list, is a submodule in which zizmor may
+/// find an action: git lists the submodule and nothing inside it. zizmor
+/// follows no link to a directory and reads only actions there. One never
+/// checked out is empty; one that cannot be listed may hold an action.
+fn submodule_may_hold_action(path: &Utf8Path) -> bool {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    if path
+        .read_dir()
+        .is_ok_and(|mut inside| inside.next().is_none())
+    {
+        return false;
+    }
+    // In a directory that is no checkout of its own, git would answer for the
+    // repository around it, and list nothing.
+    if git::checked_out_commit(path).is_err() {
+        return true;
+    }
+    git::tracked_files(path).map_or(true, |files| {
+        files
+            .iter()
+            .any(|file| is_action(file) || submodule_may_hold_action(&path.join(file)))
+    })
 }
 
 /// Whether the tsconfig at `path` (relative to `tree`) is solution-style.
@@ -368,6 +455,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use vibe_check_core::config::Config;
+    use vibe_check_testkit::TestRepo;
 
     use super::*;
 
@@ -424,6 +512,104 @@ mod tests {
         // A check that reads no project file never asks.
         let install = defs.iter().find(|d| d.check == "js.install").unwrap();
         assert_eq!(find(install, Utf8Path::new("/nonexistent")), Ok(None));
+    }
+
+    #[test]
+    fn a_workflow_linter_is_left_out_only_where_it_has_nothing_to_read() {
+        let defs = defs("version = 1\n");
+        let def = |check: &str| defs.iter().find(|d| d.check == check).unwrap();
+        // Whether actionlint, then zizmor, is left out in `tree`.
+        let left_out = |tree: &Utf8Path, listed: &[&str]| {
+            let listed: Vec<Utf8PathBuf> = listed.iter().map(Utf8PathBuf::from).collect();
+            ["repo.actionlint", "repo.zizmor"]
+                .map(|check| no_workflow(def(check), tree, &listed).is_some())
+        };
+        let (_dir, tree) = tree();
+
+        assert_eq!(left_out(&tree, &["README.md", "a.yml"]), [true, true]);
+        assert_eq!(no_workflow(def("repo.typos"), &tree, &[]), None);
+        // Listed but not on disk, as a sparse checkout leaves it.
+        let listed = [".github/workflows/ci.yml"];
+        assert_eq!(left_out(&tree, &listed), [false, false]);
+        // What zizmor reads besides workflows.
+        for path in [
+            "action.yml",
+            "tools/setup/action.yaml",
+            ".github/dependabot.yml",
+            ".github/dependabot.yaml",
+            ".pre-commit-config.yaml",
+            ".pre-commit-hooks.yaml",
+        ] {
+            assert_eq!(left_out(&tree, &[path]), [true, false], "{path}");
+        }
+        // Root files only.
+        assert_eq!(
+            left_out(&tree, &["sub/.pre-commit-config.yaml"]),
+            [true, true]
+        );
+
+        // `.github` as a file: the lookup fails, but not with "not found".
+        std::fs::write(tree.join(".github"), "").unwrap();
+        assert_eq!(left_out(&tree, &[".github"]), [false, false]);
+        // A directory with no workflow in it.
+        std::fs::remove_file(tree.join(".github")).unwrap();
+        std::fs::create_dir_all(tree.join(WORKFLOWS)).unwrap();
+        assert_eq!(left_out(&tree, &[]), [false, false]);
+    }
+
+    #[test]
+    fn a_submodule_makes_zizmor_run_only_where_it_may_hold_an_action() {
+        let defs = defs("version = 1\n");
+        let zizmor = defs.iter().find(|d| d.check == "repo.zizmor").unwrap();
+        let mut inner = TestRepo::init();
+        inner.write(".gitignore", "ignored\n");
+        inner.commit("chore: inner");
+        let mut lib = TestRepo::init();
+        lib.write(".pre-commit-config.yaml", "repos: []\n");
+        lib.add_submodule("deep", &inner);
+        lib.commit("chore: lib");
+        let mut repo = TestRepo::init();
+        repo.add_submodule("vendor/lib", &lib);
+        repo.commit("chore: a submodule");
+        let left_out = || {
+            let listed = git::tracked_files(repo.root()).unwrap();
+            assert!(listed.contains(&"vendor/lib".into()), "{listed:?}");
+            no_workflow(zizmor, repo.root(), &listed).is_some()
+        };
+        let sub = repo.root().join("vendor/lib");
+        // `deep` is not checked out, and zizmor reads no other root file here.
+        assert!(left_out());
+
+        repo.write("vendor/lib/setup/action.yml", "");
+        assert!(!left_out());
+        std::fs::remove_dir_all(sub.join("setup")).unwrap();
+        assert!(left_out());
+
+        // A submodule of the submodule.
+        repo.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--quiet",
+            "--init",
+            "--recursive",
+        ]);
+        repo.write("vendor/lib/deep/ignored/action.yml", "");
+        assert!(left_out());
+        repo.write("vendor/lib/deep/action.yaml", "");
+        assert!(!left_out());
+        std::fs::remove_file(sub.join("deep/action.yaml")).unwrap();
+        assert!(left_out());
+
+        // Files, but no repository git can list them from.
+        std::fs::remove_file(sub.join(".git")).unwrap();
+        assert!(!left_out());
+
+        // Never checked out.
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        assert!(left_out());
     }
 
     #[test]
