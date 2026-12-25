@@ -737,9 +737,9 @@ trigger = ["*.rs", "docs/requirements.md"]
   within a name, and `**` between slashes is any number of directories.
 - An empty list, a leading or trailing `/`, `..`, and `[`, `]`, `{`, `}`, `\` or
   a leading `!` are errors, and vibe-check exits 2.
-- A change inside a submodule shows as a change to the submodule's path. For an
-  uncommitted one, that is whatever `ignore` setting `.gitmodules` has for it. A
-  glob must match that path, as `sub` or `sub/**` does and `sub/*.yml` does not.
+- A change inside a submodule, committed or not, shows as a change to the
+  submodule's path, whatever `ignore` setting `.gitmodules` has for it. A glob
+  must match that path, as `sub` or `sub/**` does and `sub/*.yml` does not.
 - Triggers are not part of a cache key.
 
 ## Baselines

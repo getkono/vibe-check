@@ -142,9 +142,10 @@ pub fn changed_paths(root: &Utf8Path, base: &str, head: &str) -> Result<ChangedP
 /// option.
 ///
 /// `-M` forces rename detection as `range_changes` does, whatever
-/// `diff.renames` says; `--no-ext-diff` and `--no-textconv` keep any diff
-/// driver the repository configures from running, and [`offline_git`] keeps
-/// git offline and hookless.
+/// `diff.renames` says; `--ignore-submodules=none` lists a submodule whatever
+/// `submodule.<name>.ignore` says; `--no-ext-diff` and `--no-textconv` keep
+/// any diff driver the repository configures from running, and
+/// [`offline_git`] keeps git offline and hookless.
 fn listed_by_git(root: &Utf8Path, base: &str, head: &str) -> Result<ChangedPaths, GitError> {
     let head = resolve(root, head)?;
     let base = merge_base(root, base, &head)?;
@@ -156,6 +157,7 @@ fn listed_by_git(root: &Utf8Path, base: &str, head: &str) -> Result<ChangedPaths
             "-z",
             "-M",
             "--raw",
+            "--ignore-submodules=none",
             "--no-ext-diff",
             "--no-textconv",
             &base,
@@ -1611,6 +1613,24 @@ mod tests {
         let changed = changed_paths(repo.root(), &base, "HEAD").unwrap();
         assert_eq!(listed(&changed.directories), ["vendor/lib"]);
         assert_eq!(listed(&changed.paths), ["vendor/lib"]);
+    }
+
+    #[test]
+    fn no_ignore_setting_hides_a_submodule_a_range_moves_or_removes() {
+        let (mut repo, _lib, base) = with_submodule();
+        let bumped = repo.rev_parse("HEAD");
+        // `.gitmodules` keeps its entry: git reads the setting only for a
+        // path that file names.
+        repo.git(&["rm", "--quiet", "--cached", "vendor/lib"]);
+        repo.commit_staged("chore: remove lib");
+        for ignore in ["all", "dirty", "untracked", "none"] {
+            repo.git(&["config", "submodule.vendor/lib.ignore", ignore]);
+            for (from, to) in [(&base, bumped.as_str()), (&bumped, "HEAD")] {
+                let changed = changed_paths(repo.root(), from, to).unwrap();
+                assert_eq!(listed(&changed.directories), ["vendor/lib"], "{ignore}");
+                assert_eq!(listed(&changed.paths), ["vendor/lib"], "{ignore}");
+            }
+        }
     }
 
     #[test]

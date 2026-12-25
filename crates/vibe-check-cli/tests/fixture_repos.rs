@@ -2013,10 +2013,33 @@ fn changed_runs_the_checks_that_find_their_own_files_when_a_submodule_changes() 
     assert_eq!(ran(&f, &[]), found, "a repository of its own");
     std::fs::remove_dir_all(f.repo.root().join("nested")).unwrap();
 
+    let range = ["--range", "HEAD~1..HEAD"];
+    let ignore = ["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"];
+    f.repo.git(&ignore);
+    f.repo.commit("chore: ignore the submodule");
+    assert_eq!(ran(&f, &range), none, "no change in the submodule");
+    f.repo.git(&[
+        "-C",
+        "sub",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--quiet",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "--message=chore: empty",
+    ]);
+    assert_eq!(ran(&f, &[]), found, "a bump");
+    f.repo.git(&["add", "--force", "sub"]);
+    f.repo.commit_staged("chore: bump the submodule");
+    assert_eq!(ran(&f, &range), found, "a committed bump");
+
     f.repo.git(&["rm", "--quiet", "sub"]);
     assert_eq!(ran(&f, &[]), found, "a removed submodule");
     f.repo.commit("chore: remove the submodule");
-    assert_eq!(ran(&f, &["--range", "HEAD~1..HEAD"]), found);
+    assert_eq!(ran(&f, &range), found, "a committed removal");
 }
 
 #[test]
