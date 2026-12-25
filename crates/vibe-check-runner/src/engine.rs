@@ -45,8 +45,8 @@
 //! 7. Inputs unchanged since a cached pass → cached. A submodule is one input,
 //!    keyed on the commit it has checked out and on the files in it
 //!    (`input_state`), for every check whose tool may read inside it;
-//!    while an input cannot be read, the check runs and its pass is not
-//!    stored. A check that runs the
+//!    while an input cannot be read, or the scope is reached through a link
+//!    (`scope_in_place`), the check runs and its pass is not stored. A check that runs the
 //!    project's install of its tool asks the cache before looking for the
 //!    installed entry (step 6 comes after this one for it): a checkout
 //!    whose install was itself served from the cache has no
@@ -332,6 +332,13 @@ fn may_be_dir(path: &Utf8Path) -> bool {
         Ok(meta) => meta.is_dir(),
         Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
     }
+}
+
+/// Whether `scope` is where its path says: no link on the way to it, from
+/// `root`. Git lists what is behind a link under another path, or not at all.
+fn scope_in_place(root: &Utf8Path, scope: &Utf8Path) -> bool {
+    let real = |path: &Utf8Path| path.canonicalize_utf8().ok();
+    real(root).is_some_and(|root| real(&root.join(scope)) == Some(root.join(scope)))
 }
 
 fn executable(meta: &std::fs::Metadata) -> bool {
@@ -2270,6 +2277,11 @@ impl Engine {
         // `None`: no key, so nothing is served from the cache or stored.
         let hashed = match def.inputs {
             _ if self.options.fix => None,
+            Inputs::Files { .. } | Inputs::Repository
+                if !scope_in_place(&self.prepared.root, &def.scope) =>
+            {
+                None
+            }
             Inputs::Files { .. } | Inputs::Repository => {
                 self.hash_files(&inputs).await.map(|files| (files, None))
             }
@@ -3221,6 +3233,49 @@ mod tests {
         let link = repo.root().join("link");
         std::os::unix::fs::symlink("one", &link).unwrap();
         assert_eq!(input_state(&link).as_deref(), Some("link to one"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_looked_at_may_be_a_directory() {
+        let repo = committed(&["dir/file"]);
+        let at = |path: &str| repo.root().join(path);
+        std::os::unix::fs::symlink("dir", at("link")).unwrap();
+        std::os::unix::fs::symlink("gone", at("dangling")).unwrap();
+        // Following it fails, whoever runs the test.
+        std::os::unix::fs::symlink("loop", at("loop")).unwrap();
+        for (path, expected) in [
+            ("dir", true),
+            ("link", true),
+            ("loop", true),
+            ("dir/file", false),
+            ("dangling", false),
+            ("gone", false),
+            ("dir/file/gone", false),
+        ] {
+            assert_eq!(may_be_dir(&at(path)), expected, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scope_behind_a_link_is_not_in_place() {
+        let repo = committed(&["dir/inner/a"]);
+        std::os::unix::fs::symlink("dir", repo.root().join("link")).unwrap();
+        for (scope, expected) in [
+            (".", true),
+            ("dir", true),
+            ("dir/inner", true),
+            ("link", false),
+            ("link/inner", false),
+            ("gone", false),
+        ] {
+            let scope = Utf8Path::new(scope);
+            assert_eq!(scope_in_place(repo.root(), scope), expected, "{scope}");
+        }
+        // A link above the repository is not on the way.
+        let above = repo.root().join("link");
+        assert!(scope_in_place(&above, Utf8Path::new("inner")));
     }
 
     #[cfg(unix)]

@@ -373,8 +373,9 @@ impl Inputs {
     /// Git lists nothing inside it, so what it holds is known only by its own
     /// state, whatever [`Inputs::matches`] says of its name.
     ///
-    /// One the scope lies in counts, since the files of the scope are then in
-    /// it.
+    /// A submodule the scope lies in counts, since the files of the scope are
+    /// then in it. So does a link there, whose state does not cover them: the
+    /// runner gives a check whose scope is behind a link no key at all.
     #[must_use]
     pub fn matches_directory(&self, scope: &Utf8Path, path: &Utf8Path) -> bool {
         match self {

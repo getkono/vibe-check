@@ -871,6 +871,7 @@ fn finding_fixture() -> Fixture {
     );
     f.repo.write("go.mod", "module a\n");
     f.repo.write(".github/workflows/ci.yml", "on: push\n");
+    f.repo.write("notes.txt", "one\n");
     f.repo.add_submodule("sub", &lib);
     f.repo.commit("chore: a submodule");
     f
@@ -887,6 +888,12 @@ fn a_check_that_finds_its_own_files_misses_the_cache_when_a_submodule_changes() 
     let f = finding_fixture();
     assert_eq!(finding_outcomes(&f), ["pass"; 3]);
     assert_eq!(finding_outcomes(&f), ["cached"; 3]);
+    f.repo.write("notes.txt", "two\n");
+    assert_eq!(
+        finding_outcomes(&f),
+        ["cached"; 3],
+        "a file none of them reads"
+    );
 
     f.repo.write("sub/action.yml", "BAD\n");
     f.repo.write("sub/a.go", "BAD\n");
@@ -918,6 +925,24 @@ fn a_cached_actionlint_pass_misses_when_a_link_leads_to_another_action() {
 
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink("bad", &link).unwrap();
+    assert_eq!(outcome(&f), "fail");
+}
+
+#[test]
+fn no_pass_is_cached_for_a_scope_behind_a_link() {
+    let config = "version = 1\nignore-paths = [\"b\"]\n[go]\nlint = \"none\"\n\
+                  test = false\nvuln = false\n[[go.scope]]\npath = \"link\"\n";
+    let mut f = Fixture::new(config);
+    f.stubs.add("go", "echo 'go version go0.0.0-stub'");
+    f.stubs.add("gofmt", "grep -l BAD *.go\nexit 0");
+    f.repo.write("b/go.mod", "module b\n");
+    f.repo.write("b/a.go", "package b\n");
+    std::os::unix::fs::symlink("b", f.repo.root().join("link")).unwrap();
+    f.repo.commit("chore: a linked scope");
+    let outcome = |f: &Fixture| outcome_of(&f.run(&["--format", "json"]), "go.fmt@link");
+    assert_eq!(outcome(&f), "pass");
+    assert_eq!(outcome(&f), "pass", "git lists its files as `b`'s");
+    f.repo.write("b/a.go", "BAD\n");
     assert_eq!(outcome(&f), "fail");
 }
 

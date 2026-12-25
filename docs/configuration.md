@@ -99,6 +99,9 @@ until = 2027-01-15
   While that state cannot be read, for example because the submodule's
   repository is missing or a symbolic link to another checkout stands in its
   place, the check runs every time and its pass is not cached.
+- **A scope reached through a symbolic link is not cached.** Git lists its
+  files under another path, or not at all, so its file-reading checks run
+  every time.
 - **A detected ecosystem needs a section.** If the repository tracks a
   `Cargo.toml`, `package.json`, `pyproject.toml` or `go.mod` and the matching
   section is missing, vibe-check exits 2 and points at `vibe-check init`. Use
