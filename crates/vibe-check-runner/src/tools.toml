@@ -163,15 +163,15 @@ description = "Go linter aggregator"
 url         = "https://golangci-lint.run"
 
 [govulncheck]
-kind        = "check"
-mise        = "go:golang.org/x/vuln/cmd/govulncheck"
-pin         = "1.11.0"
-bin         = "govulncheck"
-version     = ["govulncheck", "-version"]
+kind    = "check"
+mise    = "go:golang.org/x/vuln/cmd/govulncheck"
+pin     = "1.11.0"
+bin     = "govulncheck"
+version = ["govulncheck", "-version"]
 # After a `Go: go1.27.5` line, and before the vulnerability database's date.
 version_prefix = "Scanner:"
-description = "Go vulnerability scanner"
-url         = "https://go.dev/doc/security/vuln"
+description    = "Go vulnerability scanner"
+url            = "https://go.dev/doc/security/vuln"
 
 [git]
 kind        = "toolchain"
@@ -208,15 +208,15 @@ description = "GitHub Actions security auditor"
 url         = "https://docs.zizmor.sh"
 
 [shellcheck]
-kind        = "check"
-mise        = "aqua:koalaman/shellcheck"
-pin         = "0.12.0"
-bin         = "shellcheck"
-version     = ["shellcheck", "--version"]
+kind    = "check"
+mise    = "aqua:koalaman/shellcheck"
+pin     = "0.12.0"
+bin     = "shellcheck"
+version = ["shellcheck", "--version"]
 # After a `ShellCheck - shell script analysis tool` line.
 version_prefix = "version:"
-description = "Shell script linter"
-url         = "https://www.shellcheck.net"
+description    = "Shell script linter"
+url            = "https://www.shellcheck.net"
 
 [shfmt]
 kind        = "check"
