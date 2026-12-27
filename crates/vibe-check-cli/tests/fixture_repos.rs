@@ -1743,6 +1743,91 @@ fn a_line_count_script_gates_the_tracked_rust_files() {
     );
 }
 
+/// A repository whose `repo.command.ratchet` fails when the number in
+/// `coverage` is below the one at the merge base, starting at 80.
+fn ratchet_fixture() -> Fixture {
+    let config = format!(
+        "{TYPOS_ONLY}[[repo.command]]\nname = \"ratchet\"\n\
+         command = [\"sh\", \"scripts/ratchet.sh\", \"{{base}}\"]\n"
+    );
+    let mut f = Fixture::new(&config);
+    f.repo.write(
+        "scripts/ratchet.sh",
+        "before=$(git show \"$1:coverage\") || exit 2\n\
+         now=$(cat coverage)\n\
+         [ \"$now\" -ge \"$before\" ] && exit 0\n\
+         echo \"coverage fell from $before to $now since $1\"\n\
+         exit 1\n",
+    );
+    f.repo.write("coverage", "80\n");
+    f.repo.commit("feat: a ratchet");
+    f
+}
+
+const RATCHET: &str = "repo.command.ratchet";
+
+#[test]
+fn a_ratchet_given_the_merge_base_passes_and_fails_against_its_value() {
+    let mut f = ratchet_fixture();
+    let base = f.repo.rev_parse("HEAD");
+    f.repo.branch("feature");
+    let args = ["--base", "master", "--format", "json", "--check", RATCHET];
+
+    f.repo.write("coverage", "81\n");
+    f.repo.commit("test: cover more");
+    let out = f.run_ci(&args);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, RATCHET), "pass");
+
+    f.repo.write("coverage", "79\n");
+    f.repo.commit("test: cover less");
+    let out = f.run_ci(&args);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, RATCHET);
+    assert_eq!(result["outcome"], "fail", "{result}");
+    assert_eq!(
+        result["log"],
+        format!("coverage fell from 80 to 79 since {base}"),
+        "{result}"
+    );
+}
+
+#[test]
+fn a_command_given_the_merge_base_runs_again_when_only_that_commit_differs() {
+    let mut f = ratchet_fixture();
+    // A command that does not ask for the base, to show it stays cached.
+    let config = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    f.repo.write(
+        "vibe-check.toml",
+        format!("{config}[[repo.command]]\nname = \"plain\"\ncommand = [\"true\"]\n"),
+    );
+    let low = f.repo.commit("feat: a second gate");
+    f.repo.write("coverage", "90\n");
+    let high = f.repo.commit("test: cover more");
+    f.repo.write("coverage", "85\n");
+    f.repo.commit("test: cover less");
+    let outcomes = |base: &str| {
+        let out = f.run(&["--base", base, "--format", "json"]);
+        [RATCHET, "repo.command.plain"].map(|id| outcome_of(&out, id))
+    };
+    assert_eq!(outcomes(&low), ["pass", "pass"]);
+    assert_eq!(outcomes(&low), ["cached", "cached"]);
+    assert_eq!(outcomes(&high), ["fail", "cached"]);
+    assert_eq!(outcomes(&low), ["cached", "cached"]);
+}
+
+#[test]
+fn a_command_given_the_merge_base_errors_in_ci_and_skips_locally_without_one() {
+    let f = ratchet_fixture();
+    let args = ["--no-cache", "--format", "json", "--check", RATCHET];
+    let local = f.run(&args);
+    assert_eq!(code(&local), 0, "{}", stderr(&local));
+    assert_eq!(outcome_of(&local, RATCHET), "skipped");
+    let ci = f.run_ci(&args);
+    assert_eq!(code(&ci), 1, "{}", stderr(&ci));
+    assert_eq!(outcome_of(&ci, RATCHET), "error");
+}
+
 #[test]
 fn a_repo_command_that_rewrites_a_tracked_file_is_an_error() {
     let f = repo_command_fixture("echo rewritten > vibe-check.toml");

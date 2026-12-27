@@ -1124,6 +1124,7 @@ pub struct RepoCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Program and arguments, already split. Never run through a shell.
+    /// An argument that is exactly `{base}` becomes the merge base commit.
     pub command: Vec<String>,
     /// The exclusive group it joins.
     #[serde(default)]

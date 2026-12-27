@@ -2340,6 +2340,8 @@ impl Engine {
             !steps.iter().all(|step| step.env.contains_key(name))
         });
         let env: Vec<(String, String)> = inherited.chain(&mise_env).cloned().collect();
+        let base = self.prepared.merge_base.clone();
+        let base = base.filter(|_| planned_def.is_given_base());
         let key_for = |tool_versions: Vec<(String, String)>| {
             let (files, range) = hashed.clone()?;
             cache::key(
@@ -2348,6 +2350,7 @@ impl Engine {
                     tool_versions,
                     files,
                     range,
+                    base: base.clone(),
                     env: env.clone(),
                 },
             )

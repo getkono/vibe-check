@@ -5,7 +5,9 @@
 //! command line), the version of every tool it runs, the inherited
 //! environment that reaches those tools (build flags such as `RUSTFLAGS`),
 //! and the content and execute bits of every input file, or the commit range
-//! for a commit check. Checks whose result depends on the outside world
+//! for a commit check, and the merge base for a check that is given it
+//! ([`Arg::Base`](crate::catalogue::Arg::Base)): what it compares against can
+//! change while every file stays the same. Checks whose result depends on the outside world
 //! (advisory databases) have no key at all and always run.
 //!
 //! The input files are a superset of every file the tool can read. A key that
@@ -55,6 +57,10 @@ pub struct KeyInputs {
     pub files: Vec<(Utf8PathBuf, String)>,
     /// `(merge base, head)` for commit-range checks.
     pub range: Option<(String, String)>,
+    /// The merge base, for a check that is given it
+    /// ([`CheckDef::is_given_base`]); `None` for every other check, whose
+    /// result does not depend on it.
+    pub base: Option<String>,
     /// `(name, value)` of every inherited environment variable that can
     /// change a tool's result (`RUSTFLAGS`, `GOFLAGS`, ...), sorted.
     pub env: Vec<(String, String)>,
@@ -67,6 +73,7 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
     match def.inputs {
         Inputs::Uncacheable => return None,
         Inputs::CommitRange if inputs.range.is_none() => return None,
+        _ if def.is_given_base() && inputs.base.is_none() => return None,
         _ => {}
     }
     // When a check starts and what a report calls it change nothing it does,
@@ -76,7 +83,7 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
         description: None,
         ..def.clone()
     };
-    let document = serde_json::json!({
+    let mut document = serde_json::json!({
         // Raised when what a field records changes, so that no pass stored
         // under the older meaning is served. 3: a file's execute bits.
         "v": 3,
@@ -86,6 +93,11 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
         "range": inputs.range,
         "env": inputs.env,
     });
+    // Present only where there is one, so that adding it moved no other
+    // check's key.
+    if let Some(base) = &inputs.base {
+        document["base"] = base.as_str().into();
+    }
     // serde_json maps are ordered (no `preserve_order` feature), and every
     // list above is sorted by the caller, so this is canonical.
     let bytes = serde_json::to_vec(&document).ok()?;
@@ -110,6 +122,7 @@ mod tests {
             tool_versions: vec![("cargo".into(), "1.0".into())],
             files: vec![("src/lib.rs".into(), content.into())],
             range: None,
+            base: None,
             env: vec![("RUSTFLAGS".into(), String::new())],
         }
     }
@@ -284,6 +297,29 @@ mod tests {
     fn advisory_checks_are_never_cached() {
         let advisories = def("rust.advisories", "version = 1\n[rust]\n");
         assert_eq!(key(&advisories, &inputs("a")), None);
+    }
+
+    #[test]
+    fn a_check_given_the_merge_base_keys_on_it() {
+        let config = "version = 1\n[rust]\nsemver = true\n[repo]\n\
+             [[repo.command]]\nname = \"ratchet\"\ncommand = [\"ratchet\", \"{base}\"]\n";
+        for check in ["repo.command.ratchet", "rust.semver"] {
+            let def = def(check, config);
+            let at = |base: Option<&str>| {
+                let base = base.map(str::to_owned);
+                key(
+                    &def,
+                    &KeyInputs {
+                        base,
+                        ..inputs("a")
+                    },
+                )
+            };
+            assert_eq!(at(None), None, "{check}: no base, no key");
+            assert!(at(Some("b1")).is_some(), "{check}");
+            assert_eq!(at(Some("b1")), at(Some("b1")), "{check}");
+            assert_ne!(at(Some("b1")), at(Some("b2")), "{check}");
+        }
     }
 
     #[test]
