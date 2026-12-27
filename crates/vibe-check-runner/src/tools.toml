@@ -17,6 +17,8 @@
 #
 # `version` is the command whose output identifies the installed version; it
 # goes into the result cache key, so upgrading a tool misses the cache.
+# The version is the first line it prints, or, where that line is not the
+# version, what follows `version_prefix` on the line that starts with it.
 
 [cargo]
 kind        = "toolchain"
@@ -166,6 +168,8 @@ mise        = "go:golang.org/x/vuln/cmd/govulncheck"
 pin         = "1.11.0"
 bin         = "govulncheck"
 version     = ["govulncheck", "-version"]
+# After a `Go: go1.27.5` line, and before the vulnerability database's date.
+version_prefix = "Scanner:"
 description = "Go vulnerability scanner"
 url         = "https://go.dev/doc/security/vuln"
 
@@ -209,6 +213,8 @@ mise        = "aqua:koalaman/shellcheck"
 pin         = "0.12.0"
 bin         = "shellcheck"
 version     = ["shellcheck", "--version"]
+# After a `ShellCheck - shell script analysis tool` line.
+version_prefix = "version:"
 description = "Shell script linter"
 url         = "https://www.shellcheck.net"
 

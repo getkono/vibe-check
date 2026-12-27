@@ -684,15 +684,75 @@ fn actionlint_is_an_error_without_a_working_shellcheck() {
     }
 }
 
+/// Runs `f` twice, upgrades its shellcheck from 0.12.0 to 0.13.0, and runs it
+/// twice more: each version's first pass of `id` runs, and names the version.
+fn assert_a_new_shellcheck_misses_the_cache(f: &Fixture, id: &str) {
+    let assert_runs_then_cached = |version: &str| {
+        for outcome in ["pass", "cached"] {
+            let result = result_of(&f.run(&["--format", "json"]), id);
+            assert_eq!(result["outcome"], outcome, "{result}");
+            assert_eq!(result["tools"]["shellcheck"], version, "{result}");
+        }
+    };
+    assert_runs_then_cached("0.12.0");
+    let newer = SHELLCHECK_STUB.replace("version: 0.12.0", "version: 0.13.0");
+    assert_ne!(newer, SHELLCHECK_STUB);
+    f.stubs.add("shellcheck", &newer);
+    assert_runs_then_cached("0.13.0");
+}
+
 #[test]
 fn a_cached_actionlint_pass_misses_when_shellcheck_reports_another_version() {
+    assert_a_new_shellcheck_misses_the_cache(&one_workflow(), "repo.actionlint");
+}
+
+#[test]
+fn a_cached_shellcheck_pass_misses_when_shellcheck_reports_another_version() {
+    let mut f = Fixture::new(SHELLCHECK_BASELINE);
+    f.stubs.add("shellcheck", SHELLCHECK_STUB);
+    f.repo.write("ok.sh", "echo fine\n");
+    f.repo.commit("feat: a script");
+    assert_a_new_shellcheck_misses_the_cache(&f, "repo.shellcheck");
+}
+
+#[test]
+fn a_shellcheck_whose_version_cannot_be_read_is_an_error() {
     let f = one_workflow();
-    let outcome = || outcome_of(&f.run(&["--format", "json"]), "repo.actionlint");
-    assert_eq!(outcome(), "pass");
-    assert_eq!(outcome(), "cached");
-    f.stubs.add("shellcheck", "echo 'shellcheck-stub 2.0'");
-    assert_eq!(outcome(), "pass");
-    assert_eq!(outcome(), "cached");
+    f.stubs.add(
+        "shellcheck",
+        "echo 'ShellCheck - shell script analysis tool'",
+    );
+    let out = f.run(&["--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.actionlint");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("printed no version"), "{summary}");
+}
+
+#[test]
+fn a_govulncheck_pass_names_its_version_and_is_never_cached() {
+    let mut f = Fixture::new(
+        &(TYPOS_ONLY.to_owned() + "[go]\nfmt = false\nlint = \"none\"\ntest = false\n"),
+    );
+    f.repo.write("go.mod", "module example.com/m\n\ngo 1.27\n");
+    f.repo.commit("feat: a module");
+    // The version output is the real one's.
+    f.stubs.add(
+        "govulncheck",
+        r#"if [ "$1" = "-version" ]; then
+  printf 'Go: go1.27.5\nScanner: govulncheck@v1.11.0\nDB: https://vuln.go.dev\n'; exit 0
+fi
+echo '{"config":{"protocol_version":"v1.0.0","scanner_name":"govulncheck"}}'"#,
+    );
+    for _ in 0..2 {
+        let result = result_of(&f.run(&["--format", "json"]), "go.vuln");
+        assert_eq!(result["outcome"], "pass", "{result}");
+        assert_eq!(
+            result["tools"]["govulncheck"], "govulncheck@v1.11.0",
+            "{result}"
+        );
+    }
 }
 
 /// A mise stand-in for `mise exec SPEC... -- PROGRAM ARGS` that logs each
@@ -747,8 +807,14 @@ fn mise_provides_actionlint_with_the_pinned_shellcheck_ahead_of_any_other() {
 
 /// A shellcheck stand-in that takes its files as arguments, as the real one
 /// does: a named file that is missing is exit 2, and a script containing `BAD`
-/// is a finding and exit 1.
-const SHELLCHECK_STUB: &str = r#"if [ "$1" = "--version" ]; then echo "shellcheck-stub 1.0"; exit 0; fi
+/// is a finding and exit 1. Its version output is the real one's.
+const SHELLCHECK_STUB: &str = r#"if [ "$1" = "--version" ]; then
+  echo "ShellCheck - shell script analysis tool"
+  echo "version: 0.12.0"
+  echo "license: GNU General Public License, version 3"
+  echo "website: https://www.shellcheck.net"
+  exit 0
+fi
 shift
 for f in "$@"; do [ -f "$f" ] || { echo "$f: does not exist" >&2; exit 2; }; done
 code=0

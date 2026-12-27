@@ -49,6 +49,10 @@ pub struct ToolDef {
     pub bin: String,
     /// The command that prints the installed version.
     pub version: Vec<String>,
+    /// What precedes the version on its line, for a tool whose first line of
+    /// output is something else. `None` reads the whole first line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_prefix: Option<String>,
     /// One line for humans.
     pub description: String,
     /// Where to read about it.
