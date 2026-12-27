@@ -235,8 +235,8 @@ ignore-filename-regex = "/vendor/"
   even those it leaves out by itself, such as `tests/`, which would raise the
   percentage. So vibe-check exits 2 on a pattern that is not in the subset it
   knows to be safe: printable ASCII, with `\` only before punctuation (no `\d`
-  or `\b`), no `{2}` repetition, no `(?...)`, no lazy `*?`, and no empty group
-  or alternative.
+  or `\b`), no `{2}` repetition, no `(?...)`, no lazy `*?`, no empty group or
+  alternative, and no range in a `[...]` that starts with `-` (put the `-` last).
 - Leaving out every file fails the check, unless `lines` is 0.
 - Both are part of the result-cache key.
 

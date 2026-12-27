@@ -661,8 +661,8 @@ fn regex_problem(pattern: &str) -> Option<&'static str> {
                 }
                 if !bracket_is_plain(set.strip_prefix('^').unwrap_or(&set)) {
                     return Some(
-                        "has a `[...]` that is empty, holds `[` or `\\`, or has a range out of \
-                         order",
+                        "has a `[...]` that is empty, holds `[` or `\\`, or has a range that is \
+                         out of order or starts with `-`",
                     );
                 }
                 Last::Atom
@@ -698,6 +698,9 @@ fn regex_problem(pattern: &str) -> Option<&'static str> {
 }
 
 /// Whether `set`, the inside of a `[...]`, holds only characters and ranges.
+///
+/// A `-` is itself only first or last, and never starts a range: llvm-cov takes
+/// a leading one as a character, then refuses the second `-` of `[--a]`.
 fn bracket_is_plain(set: &str) -> bool {
     let set: Vec<char> = set.chars().collect();
     let mut at = 0;
@@ -707,7 +710,9 @@ fn bracket_is_plain(set: &str) -> bool {
             return false;
         }
         at += match set.get(at + 1..at + 3) {
-            Some(&['-', end]) if end < c || matches!(end, '[' | '\\') => return false,
+            Some(&['-', end]) if c == '-' || end < c || matches!(end, '[' | '\\') => {
+                return false;
+            }
             Some(&['-', _]) => 3,
             _ => 1,
         };
@@ -2489,15 +2494,18 @@ until = 2027-01-15
             "(a|b)?c",
             "[a-z_-]+",
             "[-a]",
+            "[--]",
+            "[-a-c]",
+            "[+--]",
             "^(/x)*",
             "]",
         ] {
             assert_eq!(regex_problem(good), None, "{good}");
         }
         for bad in [
-            "", "[", "[]", "[^]", "[]a]", "[z-a]", "[a[]", r"[\d]", "[a-c-e]", "(", ")", "()",
-            "a|", "|a", "a||b", "(a|)", "*a", "^*a", "a**", "a+?", "(?:a)", "a{2}", r"\d",
-            r"\bv\b", "a\\", "\u{e9}", "a\nb",
+            "", "[", "[]", "[^]", "[]a]", "[z-a]", "[a[]", r"[\d]", "[a-c-e]", "[--a]", "[^--a]",
+            "[---]", "(", ")", "()", "a|", "|a", "a||b", "(a|)", "*a", "^*a", "a**", "a+?",
+            "(?:a)", "a{2}", r"\d", r"\bv\b", "a\\", "\u{e9}", "a\nb",
         ] {
             assert!(regex_problem(bad).is_some(), "{bad}");
         }
