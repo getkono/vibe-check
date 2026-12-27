@@ -39,6 +39,10 @@ vibe-check does not switch locked mode off for you. Remove it, or run with
 name: vibe-check
 
 on:
+  # A run on the default branch saves the caches that pull requests restore.
+  push:
+    branches:
+      - "main"
   pull_request:
   merge_group:
 
@@ -51,10 +55,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # vibe-check computes the merge base itself, so it needs history.
           fetch-depth: 0
           persist-credentials: false
+      # Pin this to a release commit SHA; `v0` is the moving major tag.
       - uses: getkono/vibe-check@v0
+        with:
+          # A pull request names its own base branch; the other events do not.
+          args: ${{ github.event_name != 'pull_request' && '--base origin/main' || '' }}
 ```
+
+`init` writes your default branch where this shows `main`: the one
+`origin/HEAD` records, or a guess it tells you about. A push and a merge group
+name no base branch, so the workflow passes one; on the default branch the
+merge base is then the pushed commit itself, and nothing counts as changed.
 
 Pin `getkono/vibe-check` to a release commit SHA (`@<sha> # v0.2.0`) and let
 Dependabot's `github-actions` updater move it. `@v0` follows every stable
@@ -75,6 +89,13 @@ The action:
    next section describes.
 
 ### How the action caches
+
+GitHub scopes a cache to the ref that saved it: a pull request can restore its
+own entries, and those of the branch it targets and of the default branch, but
+never another pull request's.
+The `push` trigger on the default branch is therefore what warms a pull
+request's first run. Without it, the first run of every pull request starts
+cold.
 
 The **result cache** is keyed on the head commit and saved after every run
 that reached the binary. It holds results, not what an install leaves on

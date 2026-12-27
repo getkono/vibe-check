@@ -485,13 +485,36 @@ const fn js_test_name(test: JsTest) -> &'static str {
 /// Where `init --workflow` writes.
 pub const WORKFLOW_PATH: &str = ".github/workflows/vibe-check.yml";
 
-/// A GitHub Actions workflow that runs vibe-check on pull requests.
-#[must_use]
-pub fn workflow() -> String {
-    "\
+/// A GitHub Actions workflow that runs vibe-check on pull requests, in a merge
+/// queue, and on pushes to `default_branch`.
+///
+/// The push run is what warms a pull request's first run: GitHub lets a pull
+/// request restore only its own caches and those saved on the branch it
+/// targets or on the default branch. Only `pull_request` events name a base
+/// branch, so the others are given one.
+///
+/// # Errors
+/// When `default_branch` holds a character that YAML, a branch filter or an
+/// expression would read as something else.
+pub fn workflow(default_branch: &str) -> Result<String, String> {
+    let plain = |c: char| c.is_alphanumeric() || "._/@-".contains(c);
+    if default_branch.is_empty() || !default_branch.chars().all(plain) {
+        return Err(format!(
+            "the default branch `{default_branch}` has a name the generated workflow cannot \
+             hold; run `init` without `--workflow` and write the workflow by hand"
+        ));
+    }
+    Ok(WORKFLOW.replace("DEFAULT_BRANCH", default_branch))
+}
+
+const WORKFLOW: &str = "\
 name: vibe-check
 
 on:
+  # A run on the default branch saves the caches that pull requests restore.
+  push:
+    branches:
+      - \"DEFAULT_BRANCH\"
   pull_request:
   merge_group:
 
@@ -509,9 +532,10 @@ jobs:
           persist-credentials: false
       # Pin this to a release commit SHA; `v0` is the moving major tag.
       - uses: getkono/vibe-check@v0
-"
-    .to_owned()
-}
+        with:
+          # A pull request names its own base branch; the other events do not.
+          args: ${{ github.event_name != 'pull_request' && '--base origin/DEFAULT_BRANCH' || '' }}
+";
 
 #[cfg(test)]
 mod tests {
@@ -990,9 +1014,32 @@ mod tests {
 
     #[test]
     fn the_workflow_pins_checkout_and_never_uses_pull_request_target() {
-        let text = workflow();
+        let text = workflow("main").unwrap();
         assert!(!text.contains("pull_request_target"));
         assert!(text.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"));
         assert!(text.contains("persist-credentials: false"));
+    }
+
+    #[test]
+    fn the_workflow_runs_on_the_default_branch_with_an_explicit_base() {
+        let text = workflow("release/1.x").unwrap();
+        assert!(
+            text.contains("\n  push:\n    branches:\n      - \"release/1.x\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "args: ${{ github.event_name != 'pull_request' && '--base origin/release/1.x' || '' }}\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("DEFAULT_BRANCH"), "{text}");
+    }
+
+    #[test]
+    fn a_branch_name_the_workflow_would_misread_is_refused() {
+        for name in ["", "it's", "a\"b", "a+", "!a", "a}}b"] {
+            assert!(workflow(name).is_err(), "{name}");
+        }
     }
 }

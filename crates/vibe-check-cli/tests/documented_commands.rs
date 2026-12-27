@@ -99,6 +99,17 @@ fn a_command_is_found_where_the_documentation_puts_one() {
 }
 
 #[test]
+fn the_documented_workflow_is_the_generated_one() {
+    let documented = CI
+        .split_once("`vibe-check init --workflow` writes")
+        .and_then(|(_, rest)| rest.split_once("```yaml\n"))
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .expect("docs/ci.md shows the workflow")
+        .0;
+    assert_eq!(documented, vibe_check_core::init::workflow("main").unwrap());
+}
+
+#[test]
 fn every_documented_command_parses() {
     let mut hooks = Vec::new();
     for (name, text) in DOCS {
