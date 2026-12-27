@@ -712,6 +712,17 @@ impl CheckDef {
         def
     }
 
+    /// Whether a step is given the merge base ([`Arg::Base`]), so that the
+    /// result depends on which commit that is.
+    #[must_use]
+    pub fn is_given_base(&self) -> bool {
+        self.steps
+            .iter()
+            .chain(&self.fix)
+            .chain(&self.solution_steps)
+            .any(|step| step.args.contains(&Arg::Base))
+    }
+
     /// The tool-map ids this check needs.
     #[must_use]
     pub fn tools(&self) -> Vec<&str> {
@@ -1567,6 +1578,12 @@ pub fn is_git_revert(message: &str) -> bool {
         })
 }
 
+/// The argument of a `[[repo.command]]` that stands for the merge base.
+///
+/// Only as a whole argument: inside a longer one it could be the script's own
+/// text, as in `sh -c 'git diff "${base}"'`.
+const BASE_PLACEHOLDER: &str = "{base}";
+
 fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
     let default = RepoConfig::default();
     let repo = config.repo.as_ref().unwrap_or(&default);
@@ -1758,13 +1775,19 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
             vec![Step {
                 tool: None,
                 program: program.clone(),
-                args: command.map(|a| Arg::Lit(a.clone())).collect(),
+                args: command
+                    .map(|a| match a.as_str() {
+                        BASE_PLACEHOLDER => Arg::Base,
+                        _ => Arg::Lit(a.clone()),
+                    })
+                    .collect(),
                 env: BTreeMap::new(),
                 with: Vec::new(),
                 doctests_of: None,
             }],
             all_files(),
         );
+        def.needs_base = def.is_given_base();
         def.exclusive = match cmd.group {
             CommandGroup::None => None,
             CommandGroup::Cargo => {
@@ -2027,6 +2050,30 @@ group = "cargo"
             [Arg::Lit("xtask".to_owned()), Arg::Lit("lines".to_owned())]
         );
         assert_eq!(def("repo.command.lean").exclusive.as_deref(), Some("cargo"));
+    }
+
+    #[test]
+    fn a_repo_command_is_given_the_merge_base_for_a_whole_base_argument_alone() {
+        let command = |args: &str| {
+            let config = format!(
+                "version = 1\n[repo]\n[[repo.command]]\nname = \"a\"\ncommand = [{args}]\n"
+            );
+            build(&Config::parse(&config).unwrap())
+                .into_iter()
+                .find(|d| d.check == "repo.command.a")
+                .unwrap()
+        };
+        let asks = command("\"gate\", \"--since\", \"{base}\"");
+        assert_eq!(
+            asks.steps[0].args,
+            [Arg::Lit("--since".to_owned()), Arg::Base]
+        );
+        assert!(asks.needs_base);
+        for literal in ["--since={base}", "git diff ${base}", "{head}", "base"] {
+            let def = command(&format!("\"gate\", \"{literal}\""));
+            assert_eq!(def.steps[0].args, [Arg::Lit(literal.to_owned())]);
+            assert!(!def.needs_base, "{literal}");
+        }
     }
 
     #[test]

@@ -595,7 +595,7 @@ result cache keys it on every file in the repository.
 |---|---|---|---|
 | `repo.command.name` | string | required | Letters, digits, `-` and `_`. The check id is `repo.command.<name>`. Unique. |
 | `repo.command.description` | string | none | One line for the reader of the report, shown before the outcome's own explanation in every format, and by `vibe-check plan`. Use it for what the name cannot hold, such as a requirement id. |
-| `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. |
+| `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. An argument that is exactly `{base}` becomes the merge base commit; see below. |
 | `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. It also gets [`rust.rustflags`](#compiler-flags). |
 | `repo.command.order` | `"first"` | none | `"first"` starts it before every check of its group that is not marked first; see below. |
 | `repo.command.trigger` | list of strings | any file | Globs of the files `run --changed` runs it for; see [Triggers](#triggers). |
@@ -631,6 +631,26 @@ order = "first"
 - Neither `order` nor `description` is part of the check's own cache key.
   `vibe-check.toml` is, as is every other file in the repository, so editing it
   runs the command once more.
+
+A gate that compares with the code before the change, such as a number that may
+only improve, takes the merge base as the argument `{base}`:
+
+```toml
+[[repo.command]]
+name = "coverage-ratchet"
+command = ["scripts/coverage-ratchet.sh", "{base}"]
+```
+
+- The command gets the full hash of the merge base vibe-check computed: that of
+  `HEAD` and `--base`, or the base it finds without one.
+- Only a whole argument is replaced. `--since={base}`, or `${base}` inside a
+  `bash -c` script, reaches the command as written; pass `"--since", "{base}"`,
+  or `"bash", "-c", "…", "bash", "{base}"` and read `$1`.
+- The commit is part of the command's result-cache key, so the command runs
+  again when the merge base moves, even if no file changed.
+- With no merge base, the check is an error in CI and is skipped locally.
+- In a run on the base branch itself, the merge base can be `HEAD`. To compare a
+  push with what was there before it, pass that commit with `--base`.
 
 ## Scopes
 
