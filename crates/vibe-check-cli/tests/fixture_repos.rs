@@ -1683,6 +1683,28 @@ fn a_command_for_this_platform_runs_and_its_limit_is_in_the_report() {
     );
 }
 
+#[test]
+fn the_json_plan_lists_the_platforms_of_a_limited_command_alone() {
+    let f = Fixture::new(&limited_to("\"macos\", \"linux\""));
+    let out = f.sub(&["plan", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let def = |id: &str| {
+        plan.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["def"])
+            .find(|def| def["check"] == id)
+            .unwrap_or_else(|| panic!("no {id} in {plan}"))
+    };
+    assert_eq!(
+        def("repo.command.gate")["platforms"],
+        serde_json::json!(["linux", "macos"])
+    );
+    let unlimited = def("repo.typos");
+    assert!(unlimited.get("platforms").is_none(), "{unlimited}");
+}
+
 /// Untracked files are watched because of the repository's own commands. One
 /// that is skipped cannot have written any.
 #[test]
