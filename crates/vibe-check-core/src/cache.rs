@@ -43,6 +43,8 @@
 //! catalogue entry's inputs changes its definition, which the key hashes, so
 //! widening one never serves a pass cached under the narrower set.
 
+use std::collections::BTreeSet;
+
 use camino::Utf8PathBuf;
 
 use crate::catalogue::{CheckDef, Inputs};
@@ -76,10 +78,11 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
         _ if def.is_given_base() && inputs.base.is_none() => return None,
         _ => {}
     }
-    // When a check starts and what a report calls it change nothing it does,
-    // so neither is part of the key.
+    // When a check starts, which platforms it is limited to and what a report
+    // calls it change nothing it does, so none is part of the key.
     let def = CheckDef {
         start_first: None,
+        platforms: BTreeSet::new(),
         description: None,
         ..def.clone()
     };
@@ -271,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn the_key_ignores_when_a_repository_command_starts_and_its_description() {
+    fn the_key_ignores_when_and_where_a_repository_command_runs_and_its_description() {
         let command = |before: &str, extra: &str| {
             let config = format!(
                 "version = 1\n[repo]\n{before}\
@@ -291,6 +294,9 @@ mod tests {
         let described = command("", "description = \"D-59\"\n");
         assert_eq!(described.description.as_deref(), Some("D-59"));
         assert_eq!(key(&described, &inputs("a")), base);
+        let limited = command("", "platforms = [\"linux\"]\n");
+        assert_eq!(limited.platforms.len(), 1);
+        assert_eq!(key(&limited, &inputs("a")), base);
     }
 
     #[test]

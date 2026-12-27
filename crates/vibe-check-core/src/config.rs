@@ -1114,6 +1114,33 @@ pub enum CommandOrder {
     First,
 }
 
+// Those vibe-check is released for.
+/// An operating system a repository command can be limited to.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Platform {
+    /// Linux.
+    Linux,
+    /// macOS.
+    Macos,
+    /// Windows.
+    Windows,
+}
+
+impl Platform {
+    /// The name, as the configuration and [`std::env::consts::OS`] spell it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Macos => "macos",
+            Self::Windows => "windows",
+        }
+    }
+}
+
 /// A repository's own read-only gate: run `command`, pass on exit 0.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -1133,6 +1160,10 @@ pub struct RepoCommand {
     /// first keep the order they are listed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<CommandOrder>,
+    /// The operating systems it runs on; on any other it is skipped, and the
+    /// report says why. Default: every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platforms: Option<Vec<Platform>>,
     /// Globs of the files `run --changed` runs it for. Default: any file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<Vec<String>>,
@@ -1352,6 +1383,13 @@ impl Config {
                 {
                     return Err(ConfigError::Invalid(format!(
                         "the `description` of repo.command `{}` must be one line of text",
+                        command.name
+                    )));
+                }
+                if command.platforms.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(ConfigError::Invalid(format!(
+                        "the `platforms` of repo.command `{}` is empty, so it would run \
+                         nowhere; list the platforms it runs on, or leave it out",
                         command.name
                     )));
                 }
@@ -2011,6 +2049,10 @@ until = 2027-01-15
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\ngroup = \"js\"\n",
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\nshell = true\n",
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\norder = \"last\"\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\nplatforms = []\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\nplatforms = [\"darwin\"]\n",
+            "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\nplatforms = [\"linux\", \"macOS\"]\n",
+            "[[repo.freshness]]\nname = \"a\"\ncommand = [\"x\"]\nplatforms = [\"linux\"]\n",
             "[[repo.freshness]]\nname = \"a\"\ncommand = [\"x\"]\norder = \"first\"\n",
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\ndescription = \" \"\n",
             "[[repo.command]]\nname = \"a\"\ncommand = [\"x\"]\ndescription = \"a\\nb\"\n",

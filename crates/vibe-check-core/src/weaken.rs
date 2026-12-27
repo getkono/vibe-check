@@ -4,8 +4,9 @@
 //! request can turn its own checks off. That is allowed — it is how a
 //! repository changes its mind — but it is never silent: every check disabled,
 //! waiver added, baseline widened, ecosystem ignored, compiler flag dropped
-//! (`rust.rustflags`), leftover pattern dropped (`rust.test-leaks`) or host
-//! variable passed through (`[env]`) is listed in the report.
+//! (`rust.rustflags`), leftover pattern dropped (`rust.test-leaks`), platform
+//! dropped (`platforms` of a `[[repo.command]]`) or host variable passed
+//! through (`[env]`) is listed in the report.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -151,6 +152,26 @@ pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
                         .map(catalogue::Step::display)
                         .collect::<Vec<_>>()
                         .join(" && ")
+                ),
+            ));
+        }
+    }
+
+    // No platforms means every one, so a first restriction always drops some:
+    // even one naming each platform there is a name for leaves out the rest.
+    for def in &head_defs {
+        if let Some(old) = base_defs
+            .iter()
+            .find(|d| d.instance_id() == def.instance_id())
+            && let Some(new) = def.only_on()
+            && (old.platforms.is_empty() || !old.platforms.is_subset(&def.platforms))
+        {
+            out.push(weakening(
+                "platforms-narrowed",
+                format!(
+                    "`{}` runs on {} on the merge base and only on {new} here",
+                    def.instance_id(),
+                    old.only_on().as_deref().unwrap_or("every platform")
                 ),
             ));
         }
@@ -512,6 +533,51 @@ mod tests {
                 "version = 1\n[rust]\ntest = \"none\"\n"
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn limiting_a_command_to_fewer_platforms_is_surfaced() {
+        let with = |extra: &str| {
+            format!(
+                "version = 1\n[repo]\n[[repo.command]]\nname = \"swift\"\n\
+                 command = [\"swift\", \"test\"]\n{extra}\n"
+            )
+        };
+        let list = |platforms: &[&str]| with(&format!("platforms = {platforms:?}"));
+        let every = with("");
+        let mac = list(&["macos"]);
+        let both = list(&["linux", "macos"]);
+        let all = list(&["linux", "macos", "windows"]);
+        for (base, head) in [
+            (&every, &mac),
+            (&every, &all),
+            (&both, &mac),
+            (&all, &both),
+            // As many platforms, but not the same ones.
+            (&mac, &list(&["linux"])),
+            (&mac, &list(&["linux", "windows"])),
+        ] {
+            assert_eq!(kinds(base, head), ["platforms-narrowed"], "{base}\n{head}");
+        }
+        for (base, head) in [
+            (&mac, &every),
+            (&mac, &both),
+            (&both, &list(&["macos", "linux", "macos"])),
+        ] {
+            assert!(kinds(base, head).is_empty(), "{base}\n{head}");
+        }
+        assert!(
+            kinds("version = 1\n[repo]\n", &mac).is_empty(),
+            "a new command checks more"
+        );
+        assert_eq!(
+            details(&every, &mac)[0].1,
+            "`repo.command.swift` runs on every platform on the merge base and only on macos here"
+        );
+        assert_eq!(
+            details(&both, &mac)[0].1,
+            "`repo.command.swift` runs on linux, macos on the merge base and only on macos here"
         );
     }
 

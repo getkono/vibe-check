@@ -329,11 +329,15 @@ pub fn plan_human(planned: &[PlannedCheck]) -> String {
         };
         let _ = writeln!(
             out,
-            "{}  ({}; {}{})",
+            "{}  ({}; {}{}{})",
             p.def.instance_id(),
             p.def.description.as_ref().unwrap_or(&p.def.summary),
             touched,
-            if p.baseline { "; baseline" } else { "" }
+            if p.baseline { "; baseline" } else { "" },
+            p.def
+                .only_on()
+                .map(|platforms| format!("; only on {platforms}"))
+                .unwrap_or_default()
         );
         for step in &p.def.steps {
             let _ = writeln!(out, "    $ {}", step.display());
@@ -582,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_names_a_command_by_its_description_when_it_has_one() {
+    fn a_plan_names_a_command_by_its_description_and_the_platforms_it_is_limited_to() {
         let plan = |extra: &str| {
             let config = crate::config::Config::parse(&format!(
                 "version = 1\n[repo]\n[[repo.command]]\nname = \"arch\"\n\
@@ -605,6 +609,12 @@ mod tests {
             "{without}"
         );
         assert!(with.contains("repo.command.arch  (D-59; "), "{with}");
+        assert!(!with.contains("only on"), "{with}");
+        let limited = plan("platforms = [\"macos\", \"linux\"]\n");
+        assert!(
+            limited.contains("; change unknown; only on linux, macos)\n"),
+            "{limited}"
+        );
     }
 
     #[test]
