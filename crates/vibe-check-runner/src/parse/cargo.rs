@@ -16,23 +16,50 @@ fn json_lines(text: &str) -> impl Iterator<Item = Value> + '_ {
 }
 
 /// The `message` of each `compiler-message` in a `--message-format=json`
-/// stream.
-fn compiler_messages(text: &str) -> impl Iterator<Item = Value> + '_ {
+/// stream, with the source file of the target it is about.
+fn compiler_messages(text: &str) -> impl Iterator<Item = (Value, Option<String>)> + '_ {
     json_lines(text).filter_map(|v| {
-        (v.get("reason").and_then(Value::as_str) == Some("compiler-message"))
-            .then(|| v.get("message").cloned())
-            .flatten()
+        if v.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            return None;
+        }
+        let source = v.pointer("/target/src_path").and_then(Value::as_str);
+        Some((v.get("message")?.clone(), source.map(str::to_owned)))
     })
+}
+
+/// Whether `text`, an error with neither a span nor a code, says that rustc
+/// could not link (`` linking with `cc` failed: exit status: 1 ``) or could not
+/// start the linker (`` linker `cc` not found ``).
+fn is_link_error(text: &str) -> bool {
+    text.starts_with("linking with `") || text.starts_with("linker `")
+}
+
+/// What the linker printed: a link error's notes, but for the command line and
+/// the remark that some of it is left out.
+fn linker_output(message: &Value) -> String {
+    let notes = message.get("children").and_then(Value::as_array);
+    notes
+        .into_iter()
+        .flatten()
+        .filter_map(|note| note.get("message").and_then(Value::as_str))
+        .filter(|note| {
+            !note.trim_start().starts_with('"') && !note.starts_with("some arguments are omitted")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Diagnostics from rustc, clippy and rustdoc under `--message-format=json`.
 ///
 /// Errors and warnings only; a diagnostic with neither a primary span nor a
-/// code is a summary (`aborting due to 2 previous errors`) and is skipped.
+/// code is a summary (`aborting due to 2 previous errors`) and is skipped,
+/// unless it is a link error, which has neither: that is a finding on the
+/// source file of the target that did not link, with what the linker printed as
+/// its detail.
 /// The rule is the lint or error code; the path is the primary span's file.
 pub(crate) fn diagnostics(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
     let mut sink = Sink::dedup();
-    for message in compiler_messages(stdout) {
+    for (message, source) in compiler_messages(stdout) {
         let level = message.get("level").and_then(Value::as_str).unwrap_or("");
         if !(level.starts_with("error") || level == "warning") {
             continue;
@@ -49,12 +76,18 @@ pub(crate) fn diagnostics(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
                     .iter()
                     .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
             });
-        if primary.is_none() && rule.is_none() {
-            continue;
-        }
         let Some(text) = message.get("message").and_then(Value::as_str) else {
             continue;
         };
+        if primary.is_none() && rule.is_none() {
+            if is_link_error(text) {
+                let finding = ctx.finding(source.as_deref(), None, None, text.to_owned());
+                if !sink.push(finding.with_detail(Some(&linker_output(&message)))) {
+                    break;
+                }
+            }
+            continue;
+        }
         let path = primary.and_then(|s| s.get("file_name").and_then(Value::as_str));
         let line = primary
             .and_then(|s| s.get("line_start").and_then(Value::as_u64))
@@ -71,7 +104,7 @@ pub(crate) fn diagnostics(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
 pub(crate) fn rendered(stdout: &str) -> String {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = String::new();
-    for message in compiler_messages(stdout) {
+    for (message, _) in compiler_messages(stdout) {
         if let Some(text) = message.get("rendered").and_then(Value::as_str)
             && seen.insert(text.to_owned())
         {
@@ -447,6 +480,35 @@ mod tests {
         assert!(diagnostics(&ctx(), line).is_empty());
         let note = r#"{"reason":"compiler-message","message":{"level":"note","message":"n","code":{"code":"x"},"spans":[]}}"#;
         assert!(diagnostics(&ctx(), note).is_empty());
+    }
+
+    #[test]
+    fn a_link_error_is_a_finding_on_its_target() {
+        let line = |source: &str, text: &str| {
+            format!(
+                "{{\"reason\":\"compiler-message\",\"target\":{{\"src_path\":\"{source}\"}},\
+                 \"message\":{{\"level\":\"error\",\"message\":\"{text}\",\"code\":null,\
+                 \"spans\":[],\"children\":[]}}}}\n"
+            )
+        };
+        let failed = "linking with `cc` failed: exit status: 1";
+        // Two targets are two findings, and one reported twice is one.
+        let text = line("benches/a.rs", failed)
+            + &line("benches/b.rs", failed)
+            + &line("benches/b.rs", failed)
+            + &line("benches/c.rs", "linker `cc` not found")
+            + &line("benches/d.rs", "aborting due to 1 previous error");
+        let found: Vec<(Option<String>, String)> = diagnostics(&ctx(), &text)
+            .into_iter()
+            .map(|f| (f.path, f.message))
+            .collect();
+        let expected = [
+            ("benches/a.rs", failed),
+            ("benches/b.rs", failed),
+            ("benches/c.rs", "linker `cc` not found"),
+        ]
+        .map(|(path, text)| (Some(path.to_owned()), text.to_owned()));
+        assert_eq!(found, expected);
     }
 
     #[test]
