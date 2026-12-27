@@ -562,7 +562,7 @@ impl JsonSchema for Powerset {
 }
 
 /// `rust.coverage`: the threshold, and what it is measured over. A bare
-/// number is [`Self::lines`] over the whole workspace.
+/// number is `lines` over the whole workspace.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RustCoverage {
