@@ -1,0 +1,2 @@
+   Compiling demo v0.1.0 (/repo)
+error: could not compile `demo` (bench "index") due to 1 previous error

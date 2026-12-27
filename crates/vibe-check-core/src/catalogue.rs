@@ -17,8 +17,8 @@ use serde::Serialize;
 
 use crate::config::{
     ActionsTool, CommandGroup, CommandOrder, Commits, Config, DepsTool, Features, GoLint, JsCheck,
-    JsTest, JsTypecheck, LegCheck, PackageManager, PythonCheck, PythonTest, PythonTypecheck,
-    RepoConfig, RustFmt, RustLeg, RustTest, Scope, ShellTool, TomlTool,
+    JsTest, JsTypecheck, LegCheck, PackageManager, Powerset, PythonCheck, PythonTest,
+    PythonTypecheck, RepoConfig, RustFmt, RustLeg, RustTest, Scope, ShellTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
 
@@ -839,6 +839,19 @@ fn add_clippy(b: &mut Builder, leg: Option<&str>, packages: &[&str], features: &
     def.exclusive = Some("cargo".to_owned());
 }
 
+/// A leg's `rust.bench-build`, over `packages` with `features`. It links, which
+/// `rust.clippy`'s `--all-targets` does not, and runs nothing. Cargo leaves out
+/// a bench whose `required-features` are off, as it does for tests.
+fn add_bench_build(b: &mut Builder, leg: &str, packages: &[&str], features: &[&str]) {
+    let summary = "benches build and link, without running";
+    let (id, summary) = named_for_leg("rust.bench-build", summary, Some(leg));
+    let build = [&["bench", "--no-run"], packages, &["--message-format=json"]];
+    let steps = vec![Step::cargo("cargo", &build.concat()).lits(features)];
+    let def = b.add(&id, &summary, steps, all_files());
+    def.output = OutputFormat::CargoJson;
+    def.exclusive = Some("cargo".to_owned());
+}
+
 /// `rust.test`, or `leg`'s, with `runner` over `packages` with `features`.
 fn add_tests(
     b: &mut Builder,
@@ -920,12 +933,21 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 .flat_map(|p| ["-p", p.as_str()])
                 .collect();
             let enabled = leg.features.join(",");
-            let features = ["--features", enabled.as_str()];
+            let mut features = Vec::new();
+            if !leg.default_features {
+                features.push("--no-default-features");
+            }
+            if !leg.features.is_empty() {
+                features.extend(["--features", enabled.as_str()]);
+            }
             for check in &leg.checks {
                 let name = Some(leg.name.as_str());
                 match check {
                     LegCheck::Test => add_tests(&mut b, rust.test, Some(leg), &packages, &features),
                     LegCheck::Clippy => add_clippy(&mut b, name, &packages, &features),
+                    LegCheck::BenchBuild => {
+                        add_bench_build(&mut b, &leg.name, &packages, &features);
+                    }
                 }
             }
         }
@@ -1065,7 +1087,15 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.needs_base = true;
             def.exclusive = Some("cargo".to_owned());
         }
-        if rust.powerset {
+        let combinations = match rust.powerset {
+            Powerset::Off => None,
+            Powerset::Full => Some(("--feature-powerset", "every feature combination builds")),
+            Powerset::EachFeature => Some((
+                "--each-feature",
+                "no features, each feature alone, and all of them build",
+            )),
+        };
+        if let Some((select, summary)) = combinations {
             // No `--no-dev-deps`, for the reason `rust.msrv` has none:
             // cargo-hack implements it by rewriting `Cargo.toml` for the
             // length of the run, while checks outside the cargo lock read
@@ -1076,13 +1106,13 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             // combination forgot to enable is not supplied by one.
             let def = b.add(
                 "rust.powerset",
-                "every feature combination builds",
+                summary,
                 vec![Step::cargo(
                     "cargo-hack",
                     &[
                         "hack",
                         "check",
-                        "--feature-powerset",
+                        select,
                         "--workspace",
                         "--message-format=json",
                     ],
@@ -1769,7 +1799,16 @@ pub fn build(config: &Config) -> Vec<CheckDef> {
 #[must_use]
 pub fn every_variant() -> Vec<CheckDef> {
     use crate::config::{GoConfig, JsConfig, Msrv, PythonConfig, PythonManager, RustConfig};
-    let rust = |fmt, test| RustConfig {
+    // A check only a leg can run, so its id always holds a leg's name.
+    let bench_build = RustLeg {
+        name: "<leg>".to_owned(),
+        packages: Vec::new(),
+        default_features: true,
+        features: Vec::new(),
+        checks: vec![LegCheck::BenchBuild],
+        scope: None,
+    };
+    let rust = |fmt, test, powerset| RustConfig {
         fmt,
         clippy: true,
         test,
@@ -1779,12 +1818,12 @@ pub fn every_variant() -> Vec<CheckDef> {
         advisories: true,
         msrv: Msrv::Both,
         semver: true,
-        powerset: true,
+        powerset,
         coverage: Some(80),
         unused_deps: true,
         rustflags: None,
         test_leaks: Vec::new(),
-        leg: Vec::new(),
+        leg: vec![bench_build.clone()],
         scope: Vec::new(),
     };
     let js = |package_manager| JsConfig {
@@ -1807,7 +1846,7 @@ pub fn every_variant() -> Vec<CheckDef> {
     };
     let mut configs = vec![Config {
         version: crate::config::VERSION,
-        rust: Some(rust(RustFmt::Toolchain, RustTest::Nextest)),
+        rust: Some(rust(RustFmt::Toolchain, RustTest::Nextest, Powerset::Full)),
         js: Some(js(PackageManager::Bun)),
         python: Some(python(PythonTypecheck::Mypy)),
         go: Some(GoConfig {
@@ -1822,7 +1861,11 @@ pub fn every_variant() -> Vec<CheckDef> {
     }];
     configs.push(Config {
         version: crate::config::VERSION,
-        rust: Some(rust(RustFmt::Nightly, RustTest::Cargo)),
+        rust: Some(rust(
+            RustFmt::Nightly,
+            RustTest::Cargo,
+            Powerset::EachFeature,
+        )),
         js: Some(js(PackageManager::Pnpm)),
         python: Some(python(PythonTypecheck::Pyright)),
         ..Config::default()
@@ -1847,6 +1890,8 @@ pub fn every_variant() -> Vec<CheckDef> {
 
 /// Every check id this build knows, whatever the configuration. Used to
 /// reject a waiver, baseline override or selector that names nothing.
+/// `rust.bench-build` is not one: it only runs in a `[[rust.leg]]`, so without
+/// a leg's name it names nothing.
 #[must_use]
 pub fn known_check_ids() -> Vec<&'static str> {
     vec![
@@ -1989,6 +2034,7 @@ group = "cargo"
         let mut ids: Vec<String> = every_variant().into_iter().map(|d| d.check).collect();
         ids.dedup();
         let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
+        known.push("rust.bench-build#<leg>".to_owned());
         known.sort();
         assert_eq!(ids, known);
         // Each package manager and type checker contributes its own variant.
@@ -2325,6 +2371,63 @@ group = "cargo"
         let ids: Vec<&String> = defs.keys().filter(|id| !id.starts_with("repo")).collect();
         assert!(ids.contains(&&"rust.clippy#fault".to_owned()), "{ids:?}");
         assert!(!ids.iter().any(|id| id.starts_with("rust.test")), "{ids:?}");
+    }
+
+    #[test]
+    fn a_leg_can_build_the_benches_without_running_them() {
+        let leg = LEG.replace("\"clippy\"", "\"bench-build\"");
+        let def = rust(&leg).remove("rust.bench-build#fault").unwrap();
+        let shown: Vec<String> = def.steps.iter().map(Step::display).collect();
+        assert_eq!(
+            shown,
+            ["cargo bench --no-run -p store -p wal --message-format=json --locked --features a,b"]
+        );
+        assert_eq!(def.output, OutputFormat::CargoJson);
+        assert_eq!(def.exclusive.as_deref(), Some("cargo"));
+        assert_eq!(def.inputs, Inputs::Repository);
+        // Whatever `rust.test` is: it runs no tests.
+        let alone = leg.replace("\"test\", ", "");
+        let defs = rust(&format!("test = \"none\"\n{alone}"));
+        assert!(defs.contains_key("rust.bench-build#fault"));
+    }
+
+    #[test]
+    fn a_leg_can_turn_the_default_features_off() {
+        let leg = LEG
+            .replace("\"clippy\"", "\"clippy\", \"bench-build\"")
+            .replace(", \"wal\"", "")
+            + "default-features = false\n";
+        let bare = leg.replace("\"a\", \"b\"", "");
+        for (leg, features) in [
+            (&leg, "--locked --no-default-features --features a,b"),
+            (&bare, "--locked --no-default-features"),
+        ] {
+            for runner in ["nextest", "cargo"] {
+                let mut defs = rust(&format!("test = \"{runner}\"\n{leg}"));
+                for (id, steps) in [
+                    ("rust.test#fault", if runner == "cargo" { 1 } else { 2 }),
+                    ("rust.clippy#fault", 1),
+                    ("rust.bench-build#fault", 1),
+                ] {
+                    let def = defs.remove(id).unwrap();
+                    assert_eq!(def.steps.len(), steps, "{id}");
+                    for step in &def.steps {
+                        let line = step.display();
+                        let line = line.strip_suffix(" -- -D warnings").unwrap_or(&line);
+                        assert!(line.ends_with(features), "{id}: {line}");
+                    }
+                    for fix in &def.fix {
+                        assert!(fix.display().ends_with(features), "{id}: {}", fix.display());
+                    }
+                }
+                // The scope-wide checks keep `rust.features`.
+                for def in defs.values() {
+                    for step in &def.steps {
+                        assert!(!step.display().contains("--no-default-features"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3230,5 +3333,20 @@ group = "cargo"
             line,
             "cargo hack check --feature-powerset --workspace --message-format=json --locked"
         );
+    }
+
+    #[test]
+    fn each_feature_replaces_the_powerset_in_the_same_check() {
+        let line = |value: &str| {
+            let def = rust_def("rust.powerset", &format!("powerset = {value}\n"));
+            assert_eq!(def.steps.len(), 1);
+            def.steps[0].display()
+        };
+        assert_eq!(
+            line("\"each-feature\""),
+            line("true").replace("--feature-powerset", "--each-feature")
+        );
+        let defs = build(&Config::parse("version = 1\n[rust]\npowerset = false\n").unwrap());
+        assert!(defs.iter().all(|d| d.check != "rust.powerset"));
     }
 }

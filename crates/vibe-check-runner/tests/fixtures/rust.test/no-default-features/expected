@@ -1,0 +1,3 @@
+-:- [fail] `demo tests::is_hosted` failed
+    thread 'tests::is_hosted' (127828) panicked at src/lib.rs:22:9:
+    built without std

@@ -178,12 +178,12 @@ Every key is optional once the section exists.
 | `rust.advisories` | bool | `true` | `rust.advisories`: `cargo deny --workspace check advisories`. Baselined by default. |
 | `rust.msrv` | `false`, `"locked"`, `"fresh"`, `"both"` (`true` = `"locked"`) | `false` | Builds each member's library and binaries, with `rust.features`, at the `rust-version` it declares (`cargo hack check --rust-version`). Tests, benches and examples are not built. A member that declares no `rust-version` (directly or as `rust-version.workspace = true`) is skipped; a scope where no member declares one, or whose member manifests cannot be read, is an error. `"locked"` runs `rust.msrv`, against the committed `Cargo.lock`. `"fresh"` runs `rust.msrv-fresh`, against what a downstream user of a published crate resolves: in a throwaway copy of the tree (tracked files with uncommitted edits, and untracked files that are not ignored), `cargo generate-lockfile` resolves afresh with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` (MSRV-aware, cargo 1.84 or later), then builds against that lockfile. The committed `Cargo.lock` is never touched, a failed resolution blocks, and since the registry moves under an unchanged tree a pass is never cached. `"both"` runs both checks. |
 | `rust.semver` | bool | `false` | `rust.semver`: `cargo semver-checks` against the merge base. |
-| `rust.powerset` | bool | `false` | `rust.powerset`: every feature combination builds (`cargo hack check --feature-powerset`), libraries and binaries only. Dev-dependencies stay in resolution (no `--no-dev-deps`, which rewrites `Cargo.toml` while the check runs); under feature resolver 2, the default from edition 2021, they enable no feature in these builds. |
+| `rust.powerset` | bool or `"each-feature"` | `false` | `rust.powerset`: every feature combination builds (`cargo hack check --feature-powerset`), libraries and binaries only. `"each-feature"` instead builds with no features, with each feature alone, and with all of them (`cargo hack check --each-feature`). The full powerset doubles with every feature, and this grows by one build for each. Dev-dependencies stay in resolution (no `--no-dev-deps`, which rewrites `Cargo.toml` while the check runs); under feature resolver 2, the default from edition 2021, they enable no feature in these builds. |
 | `rust.coverage` | integer 0–100 | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. |
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
 | `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
 | `rust.test-leaks` | list of strings | `[]` | Name patterns, such as `["myapp-*"]`, for what tests must not leave in their temporary directory; see [Temporary files](#temporary-files). |
-| `rust.leg` | array of tables | `[]` | Extra feature sets for chosen packages, tested and linted on top of `rust.features`; see [Feature legs](#feature-legs). |
+| `rust.leg` | array of tables | `[]` | Extra feature sets for chosen packages, tested, linted or built as benches on top of `rust.features`; see [Feature legs](#feature-legs). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
 
 Every Rust check except a [feature leg](#feature-legs) covers every member of
@@ -223,12 +223,36 @@ This adds `rust.test#fault`, which runs the tests of `store` with
 `--features fault-injection`, and `rust.clippy#fault`, which lints it the same
 way. `rust.test` and `rust.clippy` run as before.
 
+A leg can also turn the default features off, to test a crate bare or with one
+feature alone, and can build its benches:
+
+```toml
+[[rust.leg]]
+name = "bare"
+packages = ["geo"]
+default-features = false
+features = []
+checks = ["test"]
+
+[[rust.leg]]
+name = "index"
+packages = ["geo"]
+default-features = false
+features = ["index"]
+checks = ["test", "bench-build"]
+```
+
+`rust.test#bare` runs with `--no-default-features`, and `rust.test#index` with
+`--no-default-features --features index`. `rust.bench-build#index` builds and
+links the benches with those features (`cargo bench --no-run`) and runs none.
+
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `rust.leg.name` | string | required | Ends the ids of the leg's checks. Letters, digits, `-` and `_`, unique in its scope. |
-| `rust.leg.packages` | list of strings | required | The workspace members it covers, by package name (`-p`). |
-| `rust.leg.features` | list of strings | required | Features turned on besides the default ones (`--features`). A package that does not declare one is built without it. |
-| `rust.leg.checks` | list of `"test"`, `"clippy"` | required | What it runs. `"test"` uses the runner `rust.test` names, so it is an error with `rust.test = "none"`. `"clippy"` runs even with `rust.clippy = false`. |
+| `rust.leg.packages` | list of strings | required | The workspace members it covers, by package name (`-p`). Only one with `default-features = false`. |
+| `rust.leg.default-features` | bool | `true` | `false` turns the packages' default features off (`--no-default-features`). |
+| `rust.leg.features` | list of strings | required | Features turned on (`--features`), besides the default ones unless `default-features = false`. May be empty only with `default-features = false`. A package that does not declare one is built without it. |
+| `rust.leg.checks` | list of `"test"`, `"clippy"`, `"bench-build"` | required | What it runs. `"test"` uses the runner `rust.test` names, so it is an error with `rust.test = "none"`. `"clippy"` runs even with `rust.clippy = false`. `"bench-build"` builds and links what `cargo bench` would run, and runs nothing; cargo leaves out a bench whose `required-features` the leg does not turn on. It runs only in a leg, so its id always has the leg's name. |
 | `rust.leg.scope` | string | the only scope | The `rust.scope` path the packages are in. Required when there is more than one. |
 
 - vibe-check exits 2 when a leg names a package that is neither the root package
@@ -243,6 +267,20 @@ way. `rust.test` and `rust.clippy` run as before.
   `--features` on for the root package alone, so the leg would pass with its
   features off. Set `resolver = "2"`. A workspace without a root package is not
   affected.
+- A leg with `default-features = false` exits 2 in every workspace that uses
+  resolver 1, whichever packages it names. Besides ignoring the setting for a
+  member other than the root package, that resolver turns on features that only
+  a build script or another platform's dependencies ask for, so the leg could
+  pass with features on that it is there to do without. A workspace without a
+  root package uses resolver 1 unless it sets `resolver`, whatever its members'
+  edition.
+- A leg with `default-features = false` names one package; naming more exits 2.
+  Cargo builds a leg's packages together, so one that depends on another would
+  turn the other's default features back on. Give each package its own leg.
+  The same happens to a single package when one of its dev-dependencies depends
+  on it with default features. vibe-check does not detect that: in the
+  dev-dependency's manifest, depend on the package with
+  `default-features = false`.
 - `rust.rustflags` and `rust.test-leaks` apply to a leg too, and it takes its
   turn with the other cargo checks.
 - A waiver, baseline or `--check` that names `rust.test` does not cover
@@ -253,8 +291,9 @@ way. `rust.test` and `rust.clippy` run as before.
 - With nextest, a leg runs the doctests of its own packages, and has no doctest
   step when none of them has a library that can have doctests.
 
-Removing a leg, or a package, feature or check from one, relative to the merge
-base is reported as [weakening](#rules).
+Removing a leg, a package, feature or check from one, or its
+`default-features = false`, relative to the merge base is reported as
+[weakening](#rules).
 
 ### Temporary files
 

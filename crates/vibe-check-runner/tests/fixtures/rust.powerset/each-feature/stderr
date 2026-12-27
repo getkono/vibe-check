@@ -1,0 +1,16 @@
+info: running `cargo check --message-format=json --locked --all-features` on demo (1/5)
+    Checking demo v0.1.0 (/repo)
+    Finished `dev` profile [unoptimized] target(s) in 0.05s
+
+info: running `cargo check --message-format=json --locked --no-default-features` on demo (2/5)
+    Checking demo v0.1.0 (/repo)
+    Finished `dev` profile [unoptimized] target(s) in 0.04s
+
+info: running `cargo check --message-format=json --locked --no-default-features --features default` on demo (3/5)
+    Checking demo v0.1.0 (/repo)
+    Finished `dev` profile [unoptimized] target(s) in 0.04s
+
+info: running `cargo check --message-format=json --locked --no-default-features --features index` on demo (4/5)
+    Checking demo v0.1.0 (/repo)
+error: could not compile `demo` (lib) due to 1 previous error
+error: process didn't exit successfully: `/var/home/user/.cache/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo check --message-format=json --locked --manifest-path Cargo.toml --no-default-features --features index` (exit status: 101)

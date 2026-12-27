@@ -102,12 +102,14 @@ fn render(findings: &[Finding]) -> String {
 
 /// Every output format each builtin check reads, across its variants.
 /// Freshness checks and repository commands are the repository's own
-/// commands, so they have no fixed output.
+/// commands, so they have no fixed output. A check only a `[[rust.leg]]` runs
+/// goes by its id without the leg's name.
 fn checks() -> BTreeMap<String, BTreeSet<OutputFormat>> {
     let mut out: BTreeMap<String, BTreeSet<OutputFormat>> = BTreeMap::new();
     for def in catalogue::every_variant() {
         if !def.check.starts_with("repo.freshness.") && !def.check.starts_with("repo.command.") {
-            out.entry(def.check).or_default().insert(def.output);
+            let id = def.check.split('#').next().unwrap().to_owned();
+            out.entry(id).or_default().insert(def.output);
         }
     }
     out
@@ -196,10 +198,13 @@ fn exit_code_checks_are_exactly_the_listed_ones() {
 
 #[test]
 fn no_fixture_names_a_check_that_does_not_exist() {
-    let known = catalogue::known_check_ids();
+    let known = checks();
     for dir in sorted_dirs(&fixtures()) {
         let name = dir.file_name().unwrap();
-        assert!(known.contains(&name), "tests/fixtures/{name} is no check");
+        assert!(
+            known.contains_key(name),
+            "tests/fixtures/{name} is no check"
+        );
     }
 }
 

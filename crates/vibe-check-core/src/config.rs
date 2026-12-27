@@ -259,20 +259,30 @@ pub enum LegCheck {
     Test,
     /// Clippy with warnings denied: `rust.clippy#NAME`.
     Clippy,
+    /// The benches, built and linked but never run (`cargo bench --no-run`):
+    /// `rust.bench-build#NAME`.
+    BenchBuild,
 }
 
-/// Extra features for chosen packages, checked on top of what `rust.features`
-/// covers: a feature that must be tested but never be on by default.
+/// A feature set for chosen packages, checked on top of what `rust.features`
+/// covers: a feature that must be tested but never be on by default, or the
+/// packages without their default features.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct RustLeg {
-    /// The leg's name. Its checks' ids are `rust.test#NAME` and
-    /// `rust.clippy#NAME`.
+    /// The leg's name. Its checks' ids are `rust.test#NAME`,
+    /// `rust.clippy#NAME` and `rust.bench-build#NAME`.
     pub name: String,
-    /// The workspace members it covers, by package name.
+    /// The workspace members it covers, by package name. One alone where
+    /// `default-features` is `false`.
     pub packages: Vec<String>,
-    /// The features it turns on besides the default ones; each must be
-    /// declared by one of `packages`.
+    /// Whether the packages' default features stay on. `false` passes
+    /// `--no-default-features`, and then `features` may be empty.
+    #[serde(default = "yes")]
+    pub default_features: bool,
+    /// The features it turns on, besides the default ones unless
+    /// `default-features` is `false`; each must be declared by one of
+    /// `packages`.
     pub features: Vec<String>,
     /// What it runs.
     pub checks: Vec<LegCheck>,
@@ -475,6 +485,82 @@ impl JsonSchema for Msrv {
     }
 }
 
+/// Which feature combinations `rust.powerset` builds: `true`, `false` or
+/// `"each-feature"`.
+///
+/// The number of combinations doubles with every feature, so a crate with
+/// many can ask for each one alone instead. The two booleans keep the key's
+/// original meaning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Powerset {
+    /// `false`: no check.
+    #[default]
+    Off,
+    /// `true`: every combination (`cargo hack --feature-powerset`).
+    Full,
+    /// `"each-feature"`: no features, each feature alone, and all of them
+    /// (`cargo hack --each-feature`).
+    EachFeature,
+}
+
+impl Serialize for Powerset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Full => serializer.serialize_bool(true),
+            Self::EachFeature => serializer.serialize_str("each-feature"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Powerset {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Powerset;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("true, false or \"each-feature\"")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Powerset, E> {
+                Ok(if v { Powerset::Full } else { Powerset::Off })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Powerset, E> {
+                match v {
+                    "each-feature" => Ok(Powerset::EachFeature),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl JsonSchema for Powerset {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Powerset".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Which feature combinations `rust.powerset` builds.",
+            "anyOf": [
+                {
+                    "type": "boolean",
+                    "description": "`true`: every combination; `false`: no check."
+                },
+                {
+                    "type": "string",
+                    "enum": ["each-feature"],
+                    "description": "`\"each-feature\"`: no features, each feature alone, and all of them."
+                }
+            ]
+        })
+    }
+}
+
 /// `[rust]`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -508,9 +594,10 @@ pub struct RustConfig {
     /// Opt-in: `cargo semver-checks` against the merge base.
     #[serde(default)]
     pub semver: bool,
-    /// Opt-in: `cargo hack` feature powerset.
+    /// Opt-in: `cargo hack` builds of every feature combination, or of each
+    /// feature alone.
     #[serde(default)]
-    pub powerset: bool,
+    pub powerset: Powerset,
     /// Opt-in: minimum line coverage percentage (`cargo llvm-cov`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<u8>,
@@ -527,8 +614,7 @@ pub struct RustConfig {
     /// on a top-level entry one matches, after their tests passed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_leaks: Vec<String>,
-    /// Extra feature legs of `rust.test` and `rust.clippy`, each limited to
-    /// chosen packages.
+    /// Extra feature legs, each running its own checks over chosen packages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leg: Vec<RustLeg>,
     /// Directories checked as separate workspaces. Default: the root.
@@ -613,8 +699,14 @@ impl RustConfig {
                 "has a `scope` that is not a rust.scope path"
             } else if leg.packages.is_empty() {
                 "has an empty `packages`"
-            } else if leg.features.is_empty() {
-                "has an empty `features`"
+            } else if leg.features.is_empty() && leg.default_features {
+                "has an empty `features`, which only `default-features = false` allows"
+            } else if !leg.default_features && leg.packages.len() > 1 {
+                // Cargo builds the selected packages together, so one that
+                // depends on another turns the other's default features on.
+                "names more than one package, which `default-features = false` does not allow: \
+                 one that depends on another would turn its default features back on; give \
+                 each package its own leg"
             } else if leg.checks.is_empty() {
                 "has an empty `checks`"
             } else if twice {
@@ -1619,6 +1711,10 @@ until = 2027-01-15
         for good in [
             leg("x", "") + &leg("y", ""),
             leg("x", root),
+            leg("x", "default-features = false\n"),
+            leg("x", "default-features = false\n").replace("\"f\"", ""),
+            leg("x", "").replace("\"p\"", "\"p\", \"q\""),
+            leg("x", "").replace("clippy", "bench-build"),
             format!("{one}{}", leg("x", "")),
             format!("{two}{a}{b}"),
         ] {
@@ -1634,6 +1730,14 @@ until = 2027-01-15
             (format!("{one}{b}"), "not a rust.scope path"),
             (leg("x", "").replace("\"p\"", ""), "empty `packages`"),
             (leg("x", "").replace("\"f\"", ""), "empty `features`"),
+            (
+                leg("x", "default-features = true\n").replace("\"f\"", ""),
+                "`default-features = false`",
+            ),
+            (
+                leg("x", "default-features = false\n").replace("\"p\"", "\"p\", \"q\""),
+                "its own leg",
+            ),
             (
                 leg("x", "").replace("\"test\", \"clippy\"", ""),
                 "empty `checks`",
@@ -1963,6 +2067,33 @@ until = 2027-01-15
         assert!(!Msrv::Fresh.locked() && Msrv::Fresh.fresh());
         assert!(Msrv::Both.locked() && Msrv::Both.fresh());
         assert!(!Msrv::Off.locked() && !Msrv::Off.fresh());
+    }
+
+    #[test]
+    fn rust_powerset_takes_a_bool_or_each_feature() {
+        let powerset = |value: &str| {
+            Config::parse(&format!("version = 1\n[rust]\n{value}"))
+                .map(|c| c.rust.unwrap().powerset)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(powerset(""), Ok(Powerset::Off));
+        assert_eq!(powerset("powerset = false\n"), Ok(Powerset::Off));
+        assert_eq!(powerset("powerset = true\n"), Ok(Powerset::Full));
+        assert_eq!(
+            powerset("powerset = \"each-feature\"\n"),
+            Ok(Powerset::EachFeature)
+        );
+        for bad in ["powerset = \"full\"\n", "powerset = 1\n"] {
+            let err = powerset(bad).unwrap_err();
+            assert!(
+                err.contains("true, false or \"each-feature\""),
+                "{bad}: {err}"
+            );
+        }
+        for value in [Powerset::Off, Powerset::Full, Powerset::EachFeature] {
+            let json = serde_json::to_value(value).unwrap();
+            assert_eq!(serde_json::from_value::<Powerset>(json).unwrap(), value);
+        }
     }
 
     fn env(body: &str) -> Result<Config, String> {

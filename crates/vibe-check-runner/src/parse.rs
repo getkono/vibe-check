@@ -10,7 +10,8 @@
 //! message, never a line number, a version or a commit hash, so the same
 //! problem on the merge base and on the head is recognised as one problem.
 //! What a parser adds as a finding's detail, such as a failed test's panic
-//! message, is never part of it.
+//! message, is not part of it, but for the cause of a failed link: its message
+//! is the same for every cause.
 //!
 //! Generic line formats live here; tool-specific ones live in `parse/cargo.rs`
 //! (rustc, clippy, rustdoc, nextest, libtest, cargo-deny), `parse/repo.rs`

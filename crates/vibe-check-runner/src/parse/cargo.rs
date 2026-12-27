@@ -1,9 +1,10 @@
 //! Parsers for cargo and the Rust tools that run under it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use camino::Utf8Path;
 use serde_json::Value;
-use vibe_check_core::result::Finding;
+use vibe_check_core::result::{Finding, fingerprint};
 
 use super::{Ctx, Sink, strip_ansi};
 
@@ -16,23 +17,106 @@ fn json_lines(text: &str) -> impl Iterator<Item = Value> + '_ {
 }
 
 /// The `message` of each `compiler-message` in a `--message-format=json`
-/// stream.
-fn compiler_messages(text: &str) -> impl Iterator<Item = Value> + '_ {
+/// stream, with the source file of the target it is about.
+fn compiler_messages(text: &str) -> impl Iterator<Item = (Value, Option<String>)> + '_ {
     json_lines(text).filter_map(|v| {
-        (v.get("reason").and_then(Value::as_str) == Some("compiler-message"))
-            .then(|| v.get("message").cloned())
-            .flatten()
+        if v.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            return None;
+        }
+        let source = v.pointer("/target/src_path").and_then(Value::as_str);
+        Some((v.get("message")?.clone(), source.map(str::to_owned)))
     })
+}
+
+/// Whether `text`, an error with neither a span nor a code, says that rustc
+/// could not link (`` linking with `cc` failed: exit status: 1 ``) or could not
+/// start the linker (`` linker `cc` not found ``).
+fn is_link_error(text: &str) -> bool {
+    text.starts_with("linking with `") || text.starts_with("linker `")
+}
+
+/// Whether a link error's note is the linker's command line: quoted arguments,
+/// after the variables rustc set (`LC_ALL="C" PATH="…" "cc" …`, up to at least
+/// 1.85) or removed (`env -u NAME …`), if it shows them.
+fn is_command_line(note: &str) -> bool {
+    let note = note.trim_start();
+    let sets_variable = note.split_once("=\"").is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    note.starts_with('"') || note.starts_with("env -") || sets_variable
+}
+
+/// What the linker printed: a link error's notes, but for the command line and
+/// the remark that some of it is left out.
+fn linker_output(message: &Value) -> String {
+    let notes = message.get("children").and_then(Value::as_array);
+    notes
+        .into_iter()
+        .flatten()
+        .filter_map(|note| note.get("message").and_then(Value::as_str))
+        .filter(|note| !is_command_line(note) && !note.starts_with("some arguments are omitted"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Why a link failed, for its fingerprint: the distinct lines of `output`,
+/// without what differs between two builds of the same code. That is where a
+/// symbol is used (lld's `>>>` lines, and GNU ld's `in function` lines and
+/// section offsets), the checkout's own path, the name of rustc's temporary
+/// directory, and hashes.
+///
+/// Anything else that differs makes the failure a new one, which blocks.
+fn link_cause(root: &Utf8Path, output: &str) -> String {
+    let root = format!("{root}/");
+    let lines: BTreeSet<String> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with(">>>") && !l.contains(": in function `"))
+        .map(|line| {
+            let used_at = line.find("undefined reference to ").unwrap_or(0);
+            without_hashes(&line[used_at..].replace(&root, ""))
+        })
+        .collect();
+    lines.into_iter().collect::<Vec<_>>().join("\n")
+}
+
+/// `text` with a run of 16 or more lowercase hexadecimal digits, and each path
+/// component `rustcXXXXXX`, replaced by a fixed word.
+fn without_hashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
+        let word = part.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        let end = &part[word.len()..];
+        // The `17h…E` of a mangled Rust symbol is a hash inside a word.
+        let digits = |c: char| matches!(c, '0'..='9' | 'a'..='f');
+        let hash = word
+            .split(|c| !digits(c))
+            .filter(|run| run.len() >= 16)
+            .max_by_key(|run| run.len());
+        if word.len() == 11 && word.starts_with("rustc") && out.ends_with('/') && end == "/" {
+            out.push_str("<tmp>");
+        } else if let Some(hash) = hash {
+            out.push_str(&word.replace(hash, "<hash>"));
+        } else {
+            out.push_str(word);
+        }
+        out.push_str(end);
+    }
+    out
 }
 
 /// Diagnostics from rustc, clippy and rustdoc under `--message-format=json`.
 ///
 /// Errors and warnings only; a diagnostic with neither a primary span nor a
-/// code is a summary (`aborting due to 2 previous errors`) and is skipped.
+/// code is a summary (`aborting due to 2 previous errors`) and is skipped,
+/// unless it is a link error, which has neither: that is a finding on the
+/// source file of the target that did not link, with what the linker printed as
+/// its detail and the cause in its fingerprint ([`link_cause`]), so a target
+/// that already failed to link on the merge base blocks on a new cause.
 /// The rule is the lint or error code; the path is the primary span's file.
 pub(crate) fn diagnostics(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
     let mut sink = Sink::dedup();
-    for message in compiler_messages(stdout) {
+    for (message, source) in compiler_messages(stdout) {
         let level = message.get("level").and_then(Value::as_str).unwrap_or("");
         if !(level.starts_with("error") || level == "warning") {
             continue;
@@ -49,12 +133,22 @@ pub(crate) fn diagnostics(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
                     .iter()
                     .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
             });
-        if primary.is_none() && rule.is_none() {
-            continue;
-        }
         let Some(text) = message.get("message").and_then(Value::as_str) else {
             continue;
         };
+        if primary.is_none() && rule.is_none() {
+            if is_link_error(text) {
+                let output = strip_ansi(&linker_output(&message));
+                let mut finding = ctx.finding(source.as_deref(), None, None, text.to_owned());
+                let identity = format!("{text}\n{}", link_cause(ctx.root, &output));
+                finding.fingerprint =
+                    fingerprint(ctx.check, finding.path.as_deref(), None, &identity);
+                if !sink.push(finding.with_detail(Some(&output))) {
+                    break;
+                }
+            }
+            continue;
+        }
         let path = primary.and_then(|s| s.get("file_name").and_then(Value::as_str));
         let line = primary
             .and_then(|s| s.get("line_start").and_then(Value::as_u64))
@@ -71,7 +165,7 @@ pub(crate) fn diagnostics(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
 pub(crate) fn rendered(stdout: &str) -> String {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = String::new();
-    for message in compiler_messages(stdout) {
+    for (message, _) in compiler_messages(stdout) {
         if let Some(text) = message.get("rendered").and_then(Value::as_str)
             && seen.insert(text.to_owned())
         {
@@ -354,8 +448,6 @@ pub(crate) fn rustfmt_ignored(stderr: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use camino::Utf8Path;
-
     use super::*;
 
     fn ctx() -> Ctx<'static> {
@@ -447,6 +539,114 @@ mod tests {
         assert!(diagnostics(&ctx(), line).is_empty());
         let note = r#"{"reason":"compiler-message","message":{"level":"note","message":"n","code":{"code":"x"},"spans":[]}}"#;
         assert!(diagnostics(&ctx(), note).is_empty());
+    }
+
+    #[test]
+    fn a_link_error_is_a_finding_on_its_target() {
+        let line = |source: &str, text: &str| {
+            format!(
+                "{{\"reason\":\"compiler-message\",\"target\":{{\"src_path\":\"{source}\"}},\
+                 \"message\":{{\"level\":\"error\",\"message\":\"{text}\",\"code\":null,\
+                 \"spans\":[],\"children\":[]}}}}\n"
+            )
+        };
+        let failed = "linking with `cc` failed: exit status: 1";
+        // Two targets are two findings, and one reported twice is one.
+        let text = line("benches/a.rs", failed)
+            + &line("benches/b.rs", failed)
+            + &line("benches/b.rs", failed)
+            + &line("benches/c.rs", "linker `cc` not found")
+            + &line("benches/d.rs", "aborting due to 1 previous error");
+        let found: Vec<(Option<String>, String)> = diagnostics(&ctx(), &text)
+            .into_iter()
+            .map(|f| (f.path, f.message))
+            .collect();
+        let expected = [
+            ("benches/a.rs", failed),
+            ("benches/b.rs", failed),
+            ("benches/c.rs", "linker `cc` not found"),
+        ]
+        .map(|(path, text)| (Some(path.to_owned()), text.to_owned()));
+        assert_eq!(found, expected);
+    }
+
+    /// The finding for a link error with `notes`, in a check run in `root`.
+    fn link_error(root: &str, notes: &[&str]) -> Finding {
+        let children: Vec<Value> = notes
+            .iter()
+            .map(|n| serde_json::json!({ "message": n }))
+            .collect();
+        let line = serde_json::json!({
+            "reason": "compiler-message",
+            "target": { "src_path": format!("{root}/benches/scan.rs") },
+            "message": {
+                "level": "error", "code": null, "spans": [], "children": children,
+                "message": "linking with `cc` failed: exit status: 1",
+            },
+        });
+        let root = Utf8Path::new(root);
+        let mut found = diagnostics(&Ctx { root, ..ctx() }, &line.to_string());
+        assert_eq!(found.len(), 1);
+        found.remove(0)
+    }
+
+    #[test]
+    fn a_link_errors_detail_leaves_out_the_command_line() {
+        let long = format!("\"cc\" \"-m64\" \"{}\"", "x".repeat(3000));
+        for command in [
+            format!(" {long}"),
+            // As rustc 1.80.0 prints it.
+            format!("LC_ALL=\"C\" PATH=\"/usr/bin:/bin\" VSLANG=\"1033\" {long}"),
+            format!("env -u SDKROOT LC_ALL=\"C\" {long}"),
+        ] {
+            let found = link_error("/repo", &[&command, "ld: cannot find -lfoo"]);
+            assert_eq!(found.detail.as_deref(), Some("ld: cannot find -lfoo"));
+        }
+        for output in ["env: 'cc': not found", "ld: bad option --defsym=\"a\""] {
+            let found = link_error("/repo", &[output]);
+            assert_eq!(found.detail.as_deref(), Some(output));
+        }
+    }
+
+    #[test]
+    fn a_link_errors_fingerprint_holds_its_cause_and_not_the_build() {
+        // What rustc 1.80.0 with GNU ld and a current rustc with lld print.
+        let gnu = |root: &str, hash: &str, at: &str, symbol: &str| {
+            let object = format!("scan.{hash}-cgu.0");
+            let output = format!(
+                "/usr/bin/ld: {root}/target/release/deps/scan-{hash}.{object}.rcgu.o: in \
+                 function `scan::main':\n{object}:(.text._ZN4scan4main17h{hash}E+{at}): \
+                 undefined reference to `{symbol}'\ncollect2: error: ld returned 1 exit status\n"
+            );
+            link_error(root, &[&output]).fingerprint
+        };
+        let lld = |root: &str, hash: &str, at: &str, symbol: &str| {
+            let output = format!(
+                "rust-lld: error: undefined symbol: {symbol}\n>>> referenced by scan.rs:{at}\n\
+                 >>>               {root}/target/scan-{hash}.rcgu.o:(scan::main)\n\
+                 rust-lld: error: cannot open {root}/target/rustc{}/libdemo-{hash}.rlib\n",
+                &hash[..6]
+            );
+            link_error(root, &[&output]).fingerprint
+        };
+        let (one, two) = ("44794523e94e320c", "560763af39a0c3b6");
+        for print in [&gnu as &dyn Fn(&str, &str, &str, &str) -> String, &lld] {
+            let base = print("/base", one, "0x2", "missing");
+            assert_eq!(base, print("/head", two, "0x9", "missing"));
+            assert_ne!(base, print("/base", one, "0x2", "also_missing"));
+        }
+        // One more cause beside the old one is new too.
+        let old = "undefined reference to `a'";
+        let both = format!("{old}\nundefined reference to `b'");
+        assert_ne!(
+            link_error("/repo", &[old]).fingerprint,
+            link_error("/repo", &[&both]).fingerprint
+        );
+        // A hash inside a mangled name goes, and the name stays.
+        assert_eq!(
+            without_hashes(&format!("_ZN4scan4main17h{one}E in rustcAb12Cd/x")),
+            "_ZN4scan4main17h<hash>E in rustcAb12Cd/x"
+        );
     }
 
     #[test]

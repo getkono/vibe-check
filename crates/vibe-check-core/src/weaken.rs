@@ -369,6 +369,36 @@ mod tests {
     }
 
     #[test]
+    fn losing_a_bare_leg_a_bench_build_or_the_feature_builds_is_surfaced() {
+        let leg = "version = 1\n[rust]\n[[rust.leg]]\nname = \"bare\"\npackages = [\"p\"]\n\
+                   default-features = false\nfeatures = [\"f\"]\n\
+                   checks = [\"test\", \"bench-build\"]\n";
+        let changed = ["check-changed", "check-changed"];
+        assert_eq!(
+            kinds(leg, &leg.replace("default-features = false\n", "")),
+            changed
+        );
+        assert_eq!(kinds(leg, &leg.replace("\"f\"", "")), changed);
+        assert_eq!(
+            details(leg, &leg.replace(", \"bench-build\"", "")),
+            [(
+                "check-disabled".to_owned(),
+                "`rust.bench-build#bare` runs on the merge base and not here".to_owned()
+            )]
+        );
+
+        let powerset = |value: &str| format!("version = 1\n[rust]\npowerset = {value}\n");
+        let (off, each, full) = (
+            powerset("false"),
+            powerset("\"each-feature\""),
+            powerset("true"),
+        );
+        assert_eq!(kinds(&each, &off), ["check-disabled"]);
+        assert_eq!(kinds(&full, &each), ["check-changed"]);
+        assert!(kinds(&off, &each).is_empty());
+    }
+
+    #[test]
     fn passing_a_host_variable_is_surfaced_and_its_value_is_not() {
         let base = "version = 1\n[env]\npass = [\"FFMPEG_DIR\"]\n";
         let head = "version = 1\n[env]\npass = [\"FFMPEG_DIR\", \"PKG_CONFIG_PATH\"]\n\
