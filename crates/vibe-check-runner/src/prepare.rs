@@ -4,6 +4,7 @@
 //! All git reads happen here, on one thread, before anything fans out.
 
 use std::collections::BTreeMap;
+use std::env::consts::OS;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use vibe_check_core::catalogue::{self, CheckDef};
@@ -108,6 +109,11 @@ impl Prepared {
     pub fn skipped(&self, def: &CheckDef) -> Option<String> {
         if self.skip.iter().any(|s| def.selected_by(s)) {
             return Some("skipped with --skip".to_owned());
+        }
+        if let Some(platforms) = def.only_on().filter(|_| !def.runs_on(OS)) {
+            return Some(format!(
+                "runs only on {platforms} (`platforms`), and this is {OS}"
+            ));
         }
         self.untouched.get(&def.instance_id()).cloned()
     }
@@ -384,6 +390,18 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
     notices.extend(waivers.notices.iter().cloned());
     for skip in &request.skip {
         notices.push(format!("`{skip}` skipped with --skip (local runs only)"));
+    }
+    // One run sees one platform, so it cannot tell whether a job runs on the
+    // platforms a check is limited to. Each is listed in every run instead,
+    // so that a check nothing runs is in the report and not only in the file.
+    for def in &defs {
+        if let Some(platforms) = def.only_on() {
+            notices.push(format!(
+                "`{}` is limited to {platforms}, and skipped on any other platform; one run \
+                 cannot tell whether another job covers it",
+                def.instance_id()
+            ));
+        }
     }
     // convco skips these without a word, so each is listed like a waiver,
     // and a range that cannot be listed blocks the check.

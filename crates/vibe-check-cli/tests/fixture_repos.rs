@@ -1625,6 +1625,108 @@ fn a_repo_command_description_reaches_every_format_and_a_cached_pass() {
     }
 }
 
+/// The operating system this test runs on, and one it does not.
+const THIS_OS: &str = std::env::consts::OS;
+const OTHER_OS: &str = if cfg!(target_os = "macos") {
+    "linux"
+} else {
+    "macos"
+};
+
+/// [`TYPOS_ONLY`] and `repo.command.gate`, limited to `platforms`.
+fn limited_to(platforms: &str) -> String {
+    format!(
+        "{TYPOS_ONLY}[[repo.command]]\nname = \"gate\"\ncommand = [\"gate\"]\n\
+         platforms = [{platforms}]\n"
+    )
+}
+
+#[test]
+fn a_command_for_another_platform_is_skipped_with_the_reason_and_starts_nothing() {
+    let f = Fixture::new(&limited_to(&format!("\"{OTHER_OS}\"")));
+    let ran = Utf8Path::from_path(f.home.path()).unwrap().join("ran");
+    f.stubs.add("gate", &format!(": > {ran}\nexit 1"));
+    for select in [&[][..], &["--check", "repo.command.gate"]] {
+        let args = [&["--no-cache", "--format", "json"], select].concat();
+        let out = f.run_ci(&args);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        let result = result_of(&out, "repo.command.gate");
+        assert_eq!(result["outcome"], "skipped", "{result}");
+        assert_eq!(
+            result["summary"],
+            format!("runs only on {OTHER_OS} (`platforms`), and this is {THIS_OS}")
+        );
+    }
+    assert!(!ran.exists(), "the command started");
+
+    let notice = format!("`repo.command.gate` is limited to {OTHER_OS}, and skipped on any other");
+    let plan = stdout(&f.sub(&["plan"]));
+    assert!(plan.contains(&format!("; only on {OTHER_OS})\n")), "{plan}");
+    assert!(plan.contains(&notice), "{plan}");
+    for format in ["human", "github"] {
+        let report = stdout(&f.run(&["--no-cache", "--format", format]));
+        assert!(report.contains(&notice), "{report}");
+    }
+}
+
+#[test]
+fn a_command_for_this_platform_runs_and_its_limit_is_in_the_report() {
+    let f = Fixture::new(&limited_to(&format!("\"{OTHER_OS}\", \"{THIS_OS}\"")));
+    f.stubs.add("gate", "exit 1");
+    let out = f.run_ci(&["--no-cache", "--format", "json"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.command.gate"), "fail");
+    assert!(
+        stdout(&out).contains("`repo.command.gate` is limited to linux, macos"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn the_json_plan_lists_the_platforms_of_a_limited_command_alone() {
+    let f = Fixture::new(&limited_to("\"macos\", \"linux\""));
+    let out = f.sub(&["plan", "--format", "json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let def = |id: &str| {
+        plan.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["def"])
+            .find(|def| def["check"] == id)
+            .unwrap_or_else(|| panic!("no {id} in {plan}"))
+    };
+    assert_eq!(
+        def("repo.command.gate")["platforms"],
+        serde_json::json!(["linux", "macos"])
+    );
+    let unlimited = def("repo.typos");
+    assert!(unlimited.get("platforms").is_none(), "{unlimited}");
+}
+
+/// Untracked files are watched because of the repository's own commands. One
+/// that is skipped cannot have written any.
+#[test]
+fn a_skipped_command_is_not_blamed_for_a_file_a_builtin_check_left() {
+    for (platform, tree_error) in [(OTHER_OS, false), (THIS_OS, true)] {
+        let f = Fixture::new(&limited_to(&format!("\"{platform}\"")));
+        f.stubs.add("gate", "exit 0");
+        f.stubs.add(
+            "typos",
+            "if [ \"$1\" = \"--version\" ]; then echo 1.0; exit 0; fi\n: > left.log",
+        );
+        let out = f.run_ci(&["--no-cache", "--format", "json"]);
+        assert_eq!(
+            stdout(&out).contains("vibe-check.tree"),
+            tree_error,
+            "{}",
+            stdout(&out)
+        );
+        assert_eq!(code(&out), i32::from(tree_error), "{}", stdout(&out));
+    }
+}
+
 /// The second check ends only once the test has read the first one's line, so
 /// a line held back to the end of the run would fail it.
 #[test]

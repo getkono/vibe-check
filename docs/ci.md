@@ -173,6 +173,27 @@ against the merge base. Two environment variables change how the action runs:
   verified, and the job summary says so.
 - `RUST_LOG`: diagnostics on stderr.
 
+### Several operating systems
+
+One `vibe-check.toml` serves a matrix. Every check runs in every job, except a
+`[[repo.command]]` limited with
+[`platforms`](configuration.md#repocommand), which the other jobs report as
+skipped:
+
+```yaml
+jobs:
+  vibe-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+```
+
+A command limited to a platform that no job runs on is checked nowhere, and no
+single run can tell. Each report lists every limited command under Notices, so
+compare those with your matrix, and make each job a required check.
+
 ## Other CI systems
 
 Install the binary from a release, verify it, then cache and run:

@@ -4,6 +4,8 @@
 //!
 //! 1. `--skip`, or `--changed` and the change does not touch the check →
 //!    skipped (local only; both are rejected in CI before we get here).
+//!    So is a repository command whose `platforms` leave out this one, in CI
+//!    too: another job runs it.
 //!    Nothing is run for a skipped check, its toolchain included.
 //! 2. Needs a merge base and has none → error in CI, skipped locally.
 //! 3. A prerequisite did not pass → error.
@@ -2807,9 +2809,13 @@ pub async fn run_observed(
         let watched = if writes {
             None
         } else {
+            // A skipped check changes nothing, so it is not blamed, and a
+            // skipped command is no reason to watch the untracked files.
             let ids: Vec<String> = wave
                 .iter()
-                .map(|&i| engine.prepared.planned[i].def.instance_id())
+                .map(|&i| &engine.prepared.planned[i].def)
+                .filter(|def| engine.prepared.skipped(def).is_none())
+                .map(CheckDef::instance_id)
                 .collect();
             let (commands, builtins): (Vec<&str>, Vec<&str>) = ids
                 .iter()
@@ -2826,11 +2832,12 @@ pub async fn run_observed(
                     builtins.join(", ")
                 )
             };
-            Some((
-                format!("running {}", ids.join(", ")),
-                untracked_by,
-                !commands.is_empty(),
-            ))
+            let during = if ids.is_empty() {
+                "no check was running".to_owned()
+            } else {
+                format!("running {}", ids.join(", "))
+            };
+            Some((during, untracked_by, !commands.is_empty()))
         };
         if let (Some(guard), Some((_, _, true))) = (&mut guard, &watched) {
             guard.watch_untracked().await;

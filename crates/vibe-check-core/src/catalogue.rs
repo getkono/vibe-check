@@ -9,7 +9,7 @@
 //! cache key, so changing a flag (say `features = "default"`) misses the cache
 //! the way it should.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use crate::config::{
     ActionsTool, CommandGroup, CommandOrder, Commits, Config, DepsTool, Features, GoLint, JsCheck,
-    JsTest, JsTypecheck, LegCheck, PackageManager, Powerset, PythonCheck, PythonTest,
+    JsTest, JsTypecheck, LegCheck, PackageManager, Platform, Powerset, PythonCheck, PythonTest,
     PythonTypecheck, RepoConfig, RustFmt, RustLeg, RustTest, Scope, ShellTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
@@ -546,6 +546,12 @@ pub struct CheckDef {
     /// what it does, so [`crate::cache::key`] leaves it out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_first: Option<usize>,
+    /// For a repository command with `platforms`, the only operating systems
+    /// it runs on; empty for a check that runs on every one. It says where
+    /// the check runs, not what it does, so [`crate::cache::key`] leaves it
+    /// out.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub platforms: BTreeSet<Platform>,
     /// The repository's own line for a repository command, carried to its
     /// result. Text for the reader alone, so [`crate::cache::key`] leaves it
     /// out.
@@ -723,6 +729,21 @@ impl CheckDef {
             .any(|step| step.args.contains(&Arg::Base))
     }
 
+    /// Whether the check runs on `os`, named as [`std::env::consts::OS`]
+    /// does.
+    #[must_use]
+    pub fn runs_on(&self, os: &str) -> bool {
+        self.platforms.is_empty() || self.platforms.iter().any(|p| p.as_str() == os)
+    }
+
+    /// The platforms the check is limited to, for a reader; `None` for one
+    /// that runs on every platform.
+    #[must_use]
+    pub fn only_on(&self) -> Option<String> {
+        let names: Vec<&str> = self.platforms.iter().map(|p| p.as_str()).collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    }
+
     /// The tool-map ids this check needs.
     #[must_use]
     pub fn tools(&self) -> Vec<&str> {
@@ -785,6 +806,7 @@ impl Builder {
             private_temp: false,
             test_leaks: Vec::new(),
             start_first: None,
+            platforms: BTreeSet::new(),
             description: None,
         });
         let last = self.defs.len() - 1;
@@ -1799,6 +1821,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
         };
         def.description.clone_from(&cmd.description);
         def.start_first = cmd.order.map(|CommandOrder::First| position);
+        def.platforms = cmd.platforms.iter().flatten().copied().collect();
     }
     defs.append(&mut b.defs);
 }
@@ -2073,6 +2096,32 @@ group = "cargo"
             let def = command(&format!("\"gate\", \"{literal}\""));
             assert_eq!(def.steps[0].args, [Arg::Lit(literal.to_owned())]);
             assert!(!def.needs_base, "{literal}");
+        }
+    }
+
+    #[test]
+    fn a_repo_command_runs_on_its_platforms_alone_and_without_any_on_every_one() {
+        let command = |extra: &str| {
+            let config = format!(
+                "version = 1\n[repo]\n[[repo.command]]\nname = \"a\"\ncommand = [\"a\"]\n{extra}"
+            );
+            build(&Config::parse(&config).unwrap())
+                .into_iter()
+                .find(|d| d.check == "repo.command.a")
+                .unwrap()
+        };
+        let anywhere = command("");
+        assert_eq!(anywhere.only_on(), None);
+        let limited = command("platforms = [\"macos\", \"linux\", \"macos\"]\n");
+        assert_eq!(limited.only_on().as_deref(), Some("linux, macos"));
+        for (os, runs) in [
+            ("linux", true),
+            ("macos", true),
+            ("windows", false),
+            ("freebsd", false),
+        ] {
+            assert!(anywhere.runs_on(os), "{os}");
+            assert_eq!(limited.runs_on(os), runs, "{os}");
         }
     }
 

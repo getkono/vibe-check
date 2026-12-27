@@ -109,8 +109,8 @@ until = 2027-01-15
 - **Weakening is reported.** The file is read from the pull request's head, so
   a pull request can change its own checks. Every check disabled, waiver added,
   baseline widened, ecosystem ignored, compiler flag or leftover pattern
-  dropped, or host variable passed through relative to the merge base is listed
-  in the report.
+  dropped, repository command limited to fewer platforms, or host variable
+  passed through relative to the merge base is listed in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
@@ -598,6 +598,7 @@ result cache keys it on every file in the repository.
 | `repo.command.command` | list of strings | required | Program and arguments, already split. Never run through a shell. An argument that is exactly `{base}` becomes the merge base commit; see below. |
 | `repo.command.group` | `"none"`, `"cargo"` | `"none"` | `"cargo"` runs it one at a time with the cargo checks, which share `target/`; use it for a command that runs cargo. It also gets [`rust.rustflags`](#compiler-flags). |
 | `repo.command.order` | `"first"` | none | `"first"` starts it before every check of its group that is not marked first; see below. |
+| `repo.command.platforms` | list of `"linux"`, `"macos"`, `"windows"` | every platform | The operating systems it runs on. On any other it is skipped; see below. |
 | `repo.command.trigger` | list of strings | any file | Globs of the files `run --changed` runs it for; see [Triggers](#triggers). |
 
 ```toml
@@ -651,6 +652,31 @@ command = ["scripts/coverage-ratchet.sh", "{base}"]
 - With no merge base, the check is an error in CI and is skipped locally.
 - In a run on the base branch itself, the merge base can be `HEAD`. To compare a
   push with what was there before it, pass that commit with `--base`.
+
+A gate that belongs to one operating system names it in `platforms`, so that one
+file serves every job of a [matrix](ci.md#several-operating-systems):
+
+```toml
+[[repo.command]]
+name = "swift"
+command = ["mise", "run", "swift-test"]
+platforms = ["macos"]
+```
+
+- On another platform the check is reported as skipped, with the reason, and
+  starts nothing, in CI too. A skipped check does not block, even when `--check`
+  names it.
+- The platform is the operating system vibe-check was built for: a Linux
+  container on a Mac is `linux`.
+- An empty list or an unknown name is an error, and vibe-check exits 2.
+- vibe-check sees one run at a time, so it cannot tell that no job runs on a
+  platform listed here. Instead, the report of every run that includes a
+  limited command lists it under Notices, whatever the platform, and
+  `vibe-check plan` shows its platforms.
+- Adding `platforms` to a command, or dropping a platform from it, relative to
+  the merge base is reported as [weakening](#rules). Swapping one platform for
+  another drops one.
+- Like `order`, it is not part of the check's own cache key.
 
 ## Scopes
 
