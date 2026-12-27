@@ -109,8 +109,9 @@ until = 2027-01-15
 - **Weakening is reported.** The file is read from the pull request's head, so
   a pull request can change its own checks. Every check disabled, waiver added,
   baseline widened, ecosystem ignored, compiler flag or leftover pattern
-  dropped, repository command limited to fewer platforms, or host variable
-  passed through relative to the merge base is listed in the report.
+  dropped, coverage measured over fewer packages or other files, repository
+  command limited to fewer platforms, or host variable passed through relative
+  to the merge base is listed in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
@@ -179,16 +180,17 @@ Every key is optional once the section exists.
 | `rust.msrv` | `false`, `"locked"`, `"fresh"`, `"both"` (`true` = `"locked"`) | `false` | Builds each member's library and binaries, with `rust.features`, at the `rust-version` it declares (`cargo hack check --rust-version`). Tests, benches and examples are not built. A member that declares no `rust-version` (directly or as `rust-version.workspace = true`) is skipped; a scope where no member declares one, or whose member manifests cannot be read, is an error. `"locked"` runs `rust.msrv`, against the committed `Cargo.lock`. `"fresh"` runs `rust.msrv-fresh`, against what a downstream user of a published crate resolves: in a throwaway copy of the tree (tracked files with uncommitted edits, and untracked files that are not ignored), `cargo generate-lockfile` resolves afresh with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` (MSRV-aware, cargo 1.84 or later), then builds against that lockfile. The committed `Cargo.lock` is never touched, a failed resolution blocks, and since the registry moves under an unchanged tree a pass is never cached. `"both"` runs both checks. |
 | `rust.semver` | bool | `false` | `rust.semver`: `cargo semver-checks` against the merge base. |
 | `rust.powerset` | bool or `"each-feature"` | `false` | `rust.powerset`: every feature combination builds (`cargo hack check --feature-powerset`), libraries and binaries only. `"each-feature"` instead builds with no features, with each feature alone, and with all of them (`cargo hack check --each-feature`). The full powerset doubles with every feature, and this grows by one build for each. Dev-dependencies stay in resolution (no `--no-dev-deps`, which rewrites `Cargo.toml` while the check runs); under feature resolver 2, the default from edition 2021, they enable no feature in these builds. |
-| `rust.coverage` | integer 0–100 | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. |
+| `rust.coverage` | integer 0–100, or a table | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. The table form measures chosen packages or leaves files out; see [Coverage](#coverage). |
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
 | `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
 | `rust.test-leaks` | list of strings | `[]` | Name patterns, such as `["myapp-*"]`, for what tests must not leave in their temporary directory; see [Temporary files](#temporary-files). |
 | `rust.leg` | array of tables | `[]` | Extra feature sets for chosen packages, tested, linted or built as benches on top of `rust.features`; see [Feature legs](#feature-legs). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
 
-Every Rust check except a [feature leg](#feature-legs) covers every member of
-the workspace (`--workspace`, which cargo-deny also takes, so a root package
-does not narrow its graph), so `[workspace] default-members` does not narrow it.
+Every Rust check except a [feature leg](#feature-legs), and `rust.coverage` when
+it [lists packages](#coverage), covers every member of the workspace
+(`--workspace`, which cargo-deny also takes, so a root package does not narrow
+its graph), so `[workspace] default-members` does not narrow it.
 `default-members` chooses what a bare `cargo build` builds on a developer's
 machine. It does not say which members are allowed to break, and a gate that
 followed it would stop checking the other members without saying so. To leave a
@@ -201,6 +203,46 @@ so a check never rewrites `Cargo.lock`. A lockfile that does not match the
 manifests fails the check, and so does a missing one: run
 `cargo update --workspace` (`cargo generate-lockfile` where there is none) and
 commit `Cargo.lock`, for a library too. The failing check's summary says so.
+
+### Coverage
+
+`rust.coverage = 80` measures every file of every workspace member. As a table,
+it can measure less, so that code the threshold is not about, such as a bindings
+crate or vendored sources, does not move the percentage:
+
+```toml
+[rust.coverage]
+lines = 98
+packages = ["geo"]
+ignore-filename-regex = "/vendor/"
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `rust.coverage.lines` | integer 0–100 | required | The line coverage percentage to fail below. |
+| `rust.coverage.packages` | list of strings | every member | The workspace members to measure, by package name. `-p NAME` for each replaces `--workspace`, on the tests and on both reports: only their tests run, and only their files count. An empty list is an error. |
+| `rust.coverage.ignore-filename-regex` | string | unset | Leaves out each file whose path matches, from the lcov report and from the percentage (`cargo llvm-cov report --ignore-filename-regex`). |
+
+- vibe-check exits 2 when `packages` names something that is neither the root
+  package nor in `workspace.members`, by the rules a [leg](#feature-legs)'s
+  packages follow, and when it is set beside more than one `rust.scope`, since
+  it could not say which one a package is in.
+- The tests of the other members do not run in this check, so what only they
+  cover counts as uncovered. `rust.test` still runs them.
+- The regex is a POSIX extended regular expression, searched for anywhere in a
+  file's absolute path: `/vendor/` matches, and `^src/vendor/` never does.
+  Where one does not compile, llvm-cov says nothing and leaves out no file, not
+  even those it leaves out by itself, such as `tests/`, which would raise the
+  percentage. So vibe-check exits 2 on a pattern that is not in the subset it
+  knows to be safe: printable ASCII, with `\` only before punctuation (no `\d`
+  or `\b`), no `{2}` repetition, no `(?...)`, no lazy `*?`, and no empty group
+  or alternative.
+- Leaving out every file fails the check, unless `lines` is 0.
+- Both are part of the result-cache key.
+
+A `packages` that leaves out a package the merge base measures is reported as
+[weakening](#rules). So is adding or changing `ignore-filename-regex`, whether or
+not the new pattern matches more.
 
 ### Feature legs
 

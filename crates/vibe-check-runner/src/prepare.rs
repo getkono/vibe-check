@@ -17,7 +17,7 @@ use vibe_check_core::trigger::{self, Change, ChangedPaths};
 use vibe_check_core::waiver::{DecisionTime, Waivers, parse_trailers};
 use vibe_check_core::weaken;
 
-use crate::cargo_workspace::{self, LegError};
+use crate::cargo_workspace::{self, SelectionError};
 use crate::git::{self, HeadCommit};
 
 /// What the caller asks for.
@@ -181,9 +181,10 @@ fn range_start(
 }
 
 /// Refuse a `[[rust.leg]]` that names a package or feature its scope does not
-/// have, or that cargo would run without its features, whichever checks were
+/// have, or that cargo would run without its features, and a `rust.coverage`
+/// that names a package its scope does not have, whichever checks were
 /// selected: like a waiver that names nothing, it is a mistake in the file.
-fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
+fn check_rust_packages(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
     let Some(rust) = &config.rust else {
         return Ok(());
     };
@@ -193,18 +194,23 @@ fn check_legs(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
     } else {
         listed
     };
+    let coverage = rust.coverage.as_ref().and_then(|c| c.packages.as_deref());
     for scope in scopes {
-        cargo_workspace::check_legs(&root.join(scope), rust.legs_in(scope)).map_err(
-            |e| match e {
-                LegError::Unknown(why) | LegError::Unapplied(why) => PrepareError::Usage(format!(
-                    "{} is invalid: {why} (scope `{scope}`)",
-                    config::FILE_NAME
+        let dir = root.join(scope);
+        cargo_workspace::check_legs(&dir, rust.legs_in(scope))
+            .and_then(|()| cargo_workspace::check_coverage(&dir, coverage.unwrap_or_default()))
+            .map_err(|e| match e {
+                SelectionError::Unknown(why) | SelectionError::Unapplied(why) => {
+                    PrepareError::Usage(format!(
+                        "{} is invalid: {why} (scope `{scope}`)",
+                        config::FILE_NAME
+                    ))
+                }
+                SelectionError::Unreadable(why) => PrepareError::Failure(format!(
+                    "cannot check the packages and features rust.leg and rust.coverage name in \
+                     scope `{scope}`: {why}"
                 )),
-                LegError::Unreadable(why) => PrepareError::Failure(format!(
-                    "cannot check the packages and features of rust.leg in scope `{scope}`: {why}"
-                )),
-            },
-        )?;
+            })?;
     }
     Ok(())
 }
@@ -235,7 +241,8 @@ fn with_directories(
 /// # Errors
 /// [`PrepareError::Usage`] for a missing or invalid configuration, an
 /// unconfigured ecosystem, an unknown selector, a `[[rust.leg]]` naming an
-/// unknown package or feature, or one cargo would run without its features, or
+/// unknown package or feature, or one cargo would run without its features, a
+/// `rust.coverage` naming an unknown package, or
 /// `--skip` or `--changed` in CI, or a `--range` that does not resolve, does
 /// not end at `HEAD`, or whose ends share no history;
 /// [`PrepareError::Failure`] when the repository cannot be read.
@@ -330,7 +337,7 @@ pub fn prepare(request: &Request) -> Result<Prepared, PrepareError> {
         select: &request.select,
     })
     .map_err(|e| PrepareError::Usage(e.to_string()))?;
-    check_legs(&root, &config)?;
+    check_rust_packages(&root, &config)?;
     let defs: Vec<_> = planned.iter().map(|p| p.def.clone()).collect();
 
     if !request.skip.is_empty() && ci {
