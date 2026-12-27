@@ -1,0 +1,29 @@
+   Compiling demo v0.1.0 (/repo)
+    Finished `test` profile [unoptimized] target(s) in 0.14s
+────────────
+ Nextest run ID 019ef6a7-c2fb-48ae-bfcb-6528c05c7b80 with nextest profile: default
+    Starting 1 test across 1 binary
+        FAIL [   0.026s] (1/1) demo tests::is_hosted
+  stdout ───
+
+    running 1 test
+    test tests::is_hosted ... FAILED
+
+    failures:
+
+    failures:
+        tests::is_hosted
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'tests::is_hosted' (127828) panicked at src/lib.rs:22:9:
+    built without std
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure
+────────────
+     Summary [   0.030s] 1 test run: 0 passed, 1 failed, 0 skipped
+        FAIL [   0.026s] (1/1) demo tests::is_hosted
+error: test run failed

@@ -2809,6 +2809,47 @@ fn a_leg_fails_on_what_only_its_feature_compiles_and_the_whole_scope_passes() {
 }
 
 #[test]
+fn a_leg_without_default_features_and_a_bench_that_does_not_link_are_reported() {
+    let mut f = leg_fixture("store", "fault", "\"test\", \"bench-build\"");
+    let config = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    f.repo.write(
+        "vibe-check.toml",
+        config.replace(
+            "features = [\"fault\"]",
+            "default-features = false\nfeatures = []",
+        ),
+    );
+    f.repo.write(
+        "store/Cargo.toml",
+        "[package]\nname = \"store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [features]\ndefault = [\"std\"]\nstd = []\n\n\
+         [[bench]]\nname = \"scan\"\nharness = false\n",
+    );
+    f.repo.write(
+        "store/src/lib.rs",
+        "#[test]\nfn hosted() { if cfg!(not(feature = \"std\")) { panic!(\"bare\") } }\n",
+    );
+    f.repo.write(
+        "store/benches/scan.rs",
+        "extern \"C\" { fn in_no_library(); }\nfn main() { unsafe { in_no_library() } }\n",
+    );
+    f.repo.commit("feat: a bare leg");
+    let out = run_cached_with_cargo(&f, &[], None);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    // With the default features the test passes, and clippy, which type-checks
+    // the bench, does not link it.
+    assert_eq!(outcome_of(&out, "rust.test"), "pass", "{}", stdout(&out));
+    assert_eq!(outcome_of(&out, "rust.clippy"), "pass", "{}", stdout(&out));
+    assert_eq!(messages(&out, "rust.test#x"), ["`hosted` failed"]);
+    let result = result_of(&out, "rust.bench-build#x");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    let finding = &result["findings"][0];
+    assert_eq!(finding["path"], "store/benches/scan.rs", "{result}");
+    let message = finding["message"].as_str().unwrap();
+    assert!(message.starts_with("linking with"), "{result}");
+}
+
+#[test]
 fn a_leg_naming_an_unknown_package_or_feature_is_a_usage_error() {
     for (package, feature, named) in [
         ("shop", "fault", "the package `shop`"),
