@@ -31,7 +31,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | [npm](https://docs.npmjs.com/cli) | toolchain | native installer | repository pin | `js.biome`, `js.install`, `js.test`, `js.typecheck` |
 | [pnpm](https://pnpm.io) | fallback toolchain | `aqua:pnpm/pnpm` | 12.29.0, unless the repository pins it | `js.biome`, `js.install`, `js.test`, `js.typecheck` |
 | [ruff](https://docs.astral.sh/ruff) | check | `aqua:astral-sh/ruff` | 0.17.7 | `python.format`, `python.lint` |
-| [shellcheck](https://www.shellcheck.net) | check | `aqua:koalaman/shellcheck` | 0.12.0 | `repo.shellcheck` |
+| [shellcheck](https://www.shellcheck.net) | check | `aqua:koalaman/shellcheck` | 0.12.0 | `repo.actionlint`, `repo.shellcheck` |
 | [shfmt](https://github.com/mvdan/sh) | check | `aqua:mvdan/sh` | 3.15.0 | `repo.shfmt` |
 | [taplo](https://taplo.tamasfe.dev) | check | `aqua:tamasfe/taplo` | 0.10.0 | `repo.taplo` |
 | [typos](https://github.com/crate-ci/typos) | check | `aqua:crate-ci/typos` | 1.53.0 | `repo.typos` |
@@ -57,7 +57,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | `python.sync` | python | uv sync --locked | `uv` | `exit-code` |  |
 | `python.test` | python | pytest | `uv` | `pytest` |  |
 | `python.typecheck` | python | type check | `uv` | `located-errors`, `pyright` |  |
-| `repo.actionlint` | repo | actionlint on workflows | `actionlint` | `located` |  |
+| `repo.actionlint` | repo | actionlint on workflows | `actionlint`, `shellcheck` | `located` |  |
 | `repo.commits` | repo | conventional commits on the pull request | `convco` | `convco` |  |
 | `repo.dependable` | repo | dependable vulnerability scan | `dependable` | `dependable` | yes |
 | `repo.shellcheck` | repo | shellcheck on shell scripts | `shellcheck` | `located` |  |

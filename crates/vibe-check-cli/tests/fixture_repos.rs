@@ -585,6 +585,7 @@ fn zizmor_passes_only_on_a_readable_sarif_document_with_no_results() {
 fn workflow_fixture(config: &str) -> Fixture {
     let config = ZIZMOR_ONLY.replace("[\"zizmor\"]", "[\"actionlint\", \"zizmor\"]") + config;
     let f = Fixture::new(&config);
+    f.stubs.add("shellcheck", SHELLCHECK_STUB);
     let read = "ci=.github/workflows/ci.yml\n\
                 [ -f $ci ] || { echo 'no project was found' >&2; exit 3; }\n";
     f.stubs.add(
@@ -648,6 +649,100 @@ fn findings_in_the_first_workflow_are_new_against_a_merge_base_without_one() {
     let result = result_of(&out, "repo.actionlint");
     assert_eq!(result["outcome"], "fail", "{result}");
     assert_eq!(result["findings"][0]["pre_existing"], false, "{result}");
+}
+
+/// [`workflow_fixture`] with a workflow in it.
+fn one_workflow() -> Fixture {
+    let mut f = workflow_fixture("");
+    f.repo.write(".github/workflows/ci.yml", "on: push\n");
+    f.repo.commit("ci: a workflow");
+    f
+}
+
+#[test]
+fn actionlint_is_an_error_without_a_working_shellcheck() {
+    let f = one_workflow();
+    let run = || f.run(&["--no-cache", "--format", "json"]);
+    assert_eq!(outcome_of(&run(), "repo.actionlint"), "pass");
+
+    let shim = "echo 'mise ERROR No version is set for shim: shellcheck' >&2; exit 1";
+    f.stubs.add("shellcheck", shim);
+    let failing = run();
+    std::fs::remove_file(f.stubs.dir().join("shellcheck")).unwrap();
+    // Unless the machine running this test has one in /usr/bin or /bin.
+    let installed = ["/usr/bin/shellcheck", "/bin/shellcheck"]
+        .iter()
+        .any(|path| Utf8Path::new(path).exists());
+    let missing = (!installed).then(run);
+    for out in std::iter::once(failing).chain(missing) {
+        assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+        let result = result_of(&out, "repo.actionlint");
+        assert_eq!(result["outcome"], "error", "{result}");
+        let summary = result["summary"].as_str().unwrap();
+        assert!(summary.contains("shellcheck"), "{summary}");
+        assert_eq!(outcome_of(&out, "repo.zizmor"), "pass");
+    }
+}
+
+#[test]
+fn a_cached_actionlint_pass_misses_when_shellcheck_reports_another_version() {
+    let f = one_workflow();
+    let outcome = || outcome_of(&f.run(&["--format", "json"]), "repo.actionlint");
+    assert_eq!(outcome(), "pass");
+    assert_eq!(outcome(), "cached");
+    f.stubs.add("shellcheck", "echo 'shellcheck-stub 2.0'");
+    assert_eq!(outcome(), "pass");
+    assert_eq!(outcome(), "cached");
+}
+
+/// A mise stand-in for `mise exec SPEC... -- PROGRAM ARGS` that logs each
+/// call, after the value of the variable that puts the tools it provides
+/// first on `PATH`, to `mise.log` beside the stubs.
+const MISE_EXEC_STUB: &str = r#"[ "$1" = exec ] || exit 2
+echo "${MISE_ACTIVATE_AGGRESSIVE:-0} $*" >> "$(dirname "$0")/mise.log"
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@""#;
+
+#[test]
+fn mise_provides_actionlint_with_the_pinned_shellcheck_ahead_of_any_other() {
+    let f = one_workflow();
+    let args = ["run", "--tools", "mise", "--no-cache", "--format", "json"];
+    f.stubs.add("mise", MISE_EXEC_STUB);
+    let out = f.sub(&args);
+    assert_eq!(outcome_of(&out, "repo.actionlint"), "pass", "{out:?}");
+    let log = std::fs::read_to_string(f.stubs.dir().join("mise.log")).unwrap();
+    let call = log
+        .lines()
+        .find(|line| line.contains("-- actionlint -oneline"))
+        .unwrap_or_else(|| panic!("actionlint did not run: {log}"));
+    let words: Vec<&str> = call.split(' ').collect();
+    assert_eq!(words[..2], ["1", "exec"], "{call}");
+    assert!(words[2].starts_with("aqua:rhysd/actionlint@"), "{call}");
+    assert!(words[3].starts_with("aqua:koalaman/shellcheck@"), "{call}");
+    assert_eq!(
+        words[4..],
+        [
+            "--",
+            "actionlint",
+            "-oneline",
+            "-no-color",
+            "-shellcheck=shellcheck",
+            "-pyflakes="
+        ]
+    );
+
+    // The pinned one cannot be installed, whatever else is on `PATH`.
+    let refuse = "case \"$*\" in *koalaman/shellcheck@*)\n\
+                  echo 'mise ERROR Failed to install aqua:koalaman/shellcheck' >&2; exit 1;;\n\
+                  esac\n";
+    f.stubs.add("mise", &format!("{refuse}{MISE_EXEC_STUB}"));
+    let out = f.sub(&args);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, "repo.actionlint");
+    assert_eq!(result["outcome"], "error", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("koalaman/shellcheck"), "{summary}");
 }
 
 /// A shellcheck stand-in that takes its files as arguments, as the real one
@@ -850,6 +945,7 @@ fn finding_fixture() -> Fixture {
     let config = ZIZMOR_ONLY.replace("[\"zizmor\"]", "[\"actionlint\", \"zizmor\"]");
     let go = "[go]\nlint = \"none\"\ntest = false\nvuln = false\n";
     let mut f = Fixture::new(&(config + go));
+    f.stubs.add("shellcheck", SHELLCHECK_STUB);
     f.stubs.add("go", "echo 'go version go0.0.0-stub'");
     f.stubs.add(
         "gofmt",
