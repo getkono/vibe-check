@@ -70,7 +70,8 @@ pub struct Finding {
     /// Why, when the tool said more than the message holds: a failed test's
     /// panic message and location. Untrusted tool output, bounded by
     /// [`Finding::with_detail`], and outside the [`fingerprint`], so the same
-    /// failure with a different panic text is still the same finding.
+    /// failure with a different panic text is still the same finding. Only a
+    /// failed link's fingerprint is made from its cause as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Whether the same finding exists on the merge base.
