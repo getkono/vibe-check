@@ -3264,6 +3264,70 @@ fn init_writes_a_config_that_plans_and_refuses_to_overwrite() {
     );
 }
 
+/// A run on the default branch, as `actions/checkout` leaves it after a push,
+/// with the arguments the generated workflow passes for that event.
+#[test]
+fn the_generated_workflow_has_a_merge_base_on_the_default_branch() {
+    let config = TYPOS_ONLY.replace("commits = \"none\"", "commits = \"conventional\"");
+    let f = Fixture::new(&config);
+    f.stubs.add("convco", "echo convco-stub; exit 0");
+    f.repo.git(&["branch", "--move", "trunk"]);
+    f.repo
+        .git(&["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+    f.repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/trunk",
+    ]);
+    let out = f.sub(&["init", "--workflow", "--force"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!stdout(&out).contains("note:"), "{}", stdout(&out));
+    let path = f.repo.root().join(".github/workflows/vibe-check.yml");
+    let workflow = std::fs::read_to_string(path).unwrap();
+    assert!(workflow.contains("      - \"trunk\"\n"), "{workflow}");
+    let args: Vec<&str> = workflow
+        .split_once("!= 'pull_request' && '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .expect("arguments for events other than pull_request")
+        .0
+        .split(' ')
+        .collect();
+    assert_eq!(args, ["--base", "origin/trunk"]);
+
+    f.repo.write("vibe-check.toml", &config);
+    let only = ["--no-cache", "--format", "json", "--check", "repo.commits"];
+    let out = f.run_ci(&[&only[..], &args].concat());
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(outcome_of(&out, "repo.commits"), "pass");
+    // What the arguments are for: this branch is not one a run would guess.
+    let out = f.run_ci(&only);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+}
+
+#[test]
+fn init_says_when_it_guessed_the_default_branch_and_refuses_without_one() {
+    let f = Fixture::new(TYPOS_ONLY);
+    let path = f.repo.root().join(".github/workflows/vibe-check.yml");
+    f.repo.git(&["checkout", "--quiet", "--detach"]);
+    f.repo.git(&["branch", "-D", "master"]);
+    let out = f.sub(&["init", "--workflow", "--force"]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(stderr(&out).contains("set-head"), "{}", stderr(&out));
+    let config = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    assert_eq!(config, TYPOS_ONLY, "nothing is written");
+    assert!(!path.exists());
+
+    f.repo.branch("master");
+    let out = f.sub(&["init", "--workflow", "--force"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("note: the workflow takes `master`"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(path.exists());
+}
+
 /// Run `init` in a fresh repository holding `files`, returning its stdout and
 /// the configuration it wrote.
 fn init_in(files: &[(&str, &str)]) -> (String, String) {

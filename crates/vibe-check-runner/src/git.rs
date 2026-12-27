@@ -79,6 +79,57 @@ pub fn resolve(root: &Utf8Path, rev: &str) -> Result<String, GitError> {
         .map_err(|e| GitError::Git(format!("cannot resolve `{rev}`: {e}")))
 }
 
+/// The repository's default branch, as far as this clone can tell.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DefaultBranch {
+    /// Its short name, without the remote.
+    pub name: String,
+    /// Whether `origin/HEAD` records it, rather than it being a guess.
+    pub recorded: bool,
+}
+
+/// The default branch: what `origin/HEAD` points at, else a checked-out `main`
+/// or `master`, else the base branch a run without `--base` compares against,
+/// else the checked-out branch. `None` when none of them names one.
+///
+/// The base branch alone would not do: it is never the checked-out branch, so
+/// on `main` it can be another long-lived branch.
+///
+/// # Errors
+/// [`GitError`] when the repository cannot be read.
+pub fn default_branch(root: &Utf8Path) -> Result<Option<DefaultBranch>, GitError> {
+    // Prints nothing and succeeds when there is no such ref.
+    let args = [
+        "for-each-ref",
+        "--format=%(symref)",
+        "refs/remotes/origin/HEAD",
+    ];
+    let out = run_git(root, &args)?;
+    let target = std::str::from_utf8(&out)
+        .map_err(|_| GitError::Git("the branch origin/HEAD names is not UTF-8".to_owned()))?;
+    if let Some(name) = target.trim_end().strip_prefix("refs/remotes/origin/") {
+        return Ok(Some(DefaultBranch {
+            name: name.to_owned(),
+            recorded: true,
+        }));
+    }
+    let repo = open(root)?;
+    let current = repo
+        .current_branch()
+        .map_err(|e| GitError::Git(format!("reading the checked-out branch: {e}")))?;
+    let name = match current {
+        Some(name) if matches!(name.as_str(), "main" | "master") => Some(name),
+        current => repo
+            .default_base_branch()
+            .map(|base| base.strip_prefix("origin/").unwrap_or(&base).to_owned())
+            .or(current),
+    };
+    Ok(name.map(|name| DefaultBranch {
+        name,
+        recorded: false,
+    }))
+}
+
 /// The merge base of two revisions.
 ///
 /// # Errors
@@ -1401,6 +1452,37 @@ mod tests {
         assert!(merging(&at).unwrap());
         assert!(!merging(repo.root()).unwrap());
         remove_worktree(repo.root(), &at).unwrap();
+    }
+
+    #[test]
+    fn the_default_branch_is_what_origin_records_else_a_guess() {
+        let found = |repo: &TestRepo| {
+            let branch = default_branch(repo.root()).unwrap()?;
+            Some((branch.name, branch.recorded))
+        };
+        let guess = |name: &str| Some((name.to_owned(), false));
+
+        let (repo, base) = diverged();
+        assert_eq!(found(&repo), guess("master"), "from a feature branch");
+        repo.checkout("master");
+        repo.git(&["branch", "develop"]);
+        assert_eq!(found(&repo), guess("master"), "checked out");
+        repo.git(&["checkout", "--quiet", "--detach"]);
+        repo.git(&["branch", "-D", "master", "develop"]);
+        assert_eq!(found(&repo), None, "nothing names one");
+        repo.git(&["update-ref", "refs/remotes/origin/main", &base]);
+        assert_eq!(found(&repo), guess("main"), "only on the remote");
+        repo.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+        repo.checkout("feature");
+        assert_eq!(found(&repo), guess("feature"), "the only branch");
+
+        repo.git(&["update-ref", "refs/remotes/origin/team/trunk", &base]);
+        repo.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/team/trunk",
+        ]);
+        assert_eq!(found(&repo), Some(("team/trunk".to_owned(), true)));
     }
 
     #[test]

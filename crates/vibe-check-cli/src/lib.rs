@@ -562,10 +562,26 @@ fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
             "{workflow_path} already exists; pass --force to overwrite it"
         )));
     }
+    // Before anything is written, so a refusal leaves nothing behind.
+    let workflow = if workflow {
+        let branch = git::default_branch(root)
+            .map_err(internal)?
+            .ok_or_else(|| {
+                Failure::Usage(
+                    "cannot tell which branch is the default one, which the workflow names; run \
+                 `git remote set-head origin --auto`, or check that branch out"
+                        .to_owned(),
+                )
+            })?;
+        let text = init::workflow(&branch.name).map_err(Failure::Usage)?;
+        Some((branch, text))
+    } else {
+        None
+    };
     write_new(&config_path, &text, force)?;
     let mut message = format!("wrote {config_path}");
-    if workflow {
-        write_new(&workflow_path, &init::workflow(), force)?;
+    if let Some((_, text)) = &workflow {
+        write_new(&workflow_path, text, force)?;
         let _ = write!(message, "\nwrote {workflow_path}");
     }
     let found: Vec<String> = detected.roots.keys().map(ToString::to_string).collect();
@@ -591,6 +607,14 @@ fn init(root: &Utf8Path, workflow: bool, force: bool) -> Result<u8, Failure> {
     }
     for note in js.notes.iter().chain(&js.test.note) {
         let _ = write!(message, "\nnote: {note}");
+    }
+    if let Some((branch, _)) = workflow.filter(|(branch, _)| !branch.recorded) {
+        let _ = write!(
+            message,
+            "\nnote: the workflow takes `{}` to be the default branch, because `origin/HEAD` is \
+             not set; correct it in both places if it is another",
+            branch.name
+        );
     }
     print(&message);
     Ok(exit::EXIT_OK)
