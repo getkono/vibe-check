@@ -2393,8 +2393,10 @@ group = "cargo"
 
     #[test]
     fn a_leg_can_turn_the_default_features_off() {
-        let leg =
-            LEG.replace("\"clippy\"", "\"clippy\", \"bench-build\"") + "default-features = false\n";
+        let leg = LEG
+            .replace("\"clippy\"", "\"clippy\", \"bench-build\"")
+            .replace(", \"wal\"", "")
+            + "default-features = false\n";
         let bare = leg.replace("\"a\", \"b\"", "");
         for (leg, features) in [
             (&leg, "--locked --no-default-features --features a,b"),

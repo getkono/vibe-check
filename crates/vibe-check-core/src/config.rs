@@ -273,7 +273,8 @@ pub struct RustLeg {
     /// The leg's name. Its checks' ids are `rust.test#NAME`,
     /// `rust.clippy#NAME` and `rust.bench-build#NAME`.
     pub name: String,
-    /// The workspace members it covers, by package name.
+    /// The workspace members it covers, by package name. One alone where
+    /// `default-features` is `false`.
     pub packages: Vec<String>,
     /// Whether the packages' default features stay on. `false` passes
     /// `--no-default-features`, and then `features` may be empty.
@@ -700,6 +701,12 @@ impl RustConfig {
                 "has an empty `packages`"
             } else if leg.features.is_empty() && leg.default_features {
                 "has an empty `features`, which only `default-features = false` allows"
+            } else if !leg.default_features && leg.packages.len() > 1 {
+                // Cargo builds the selected packages together, so one that
+                // depends on another turns the other's default features on.
+                "names more than one package, which `default-features = false` does not allow: \
+                 one that depends on another would turn its default features back on; give \
+                 each package its own leg"
             } else if leg.checks.is_empty() {
                 "has an empty `checks`"
             } else if twice {
@@ -1706,6 +1713,7 @@ until = 2027-01-15
             leg("x", root),
             leg("x", "default-features = false\n"),
             leg("x", "default-features = false\n").replace("\"f\"", ""),
+            leg("x", "").replace("\"p\"", "\"p\", \"q\""),
             leg("x", "").replace("clippy", "bench-build"),
             format!("{one}{}", leg("x", "")),
             format!("{two}{a}{b}"),
@@ -1725,6 +1733,10 @@ until = 2027-01-15
             (
                 leg("x", "default-features = true\n").replace("\"f\"", ""),
                 "`default-features = false`",
+            ),
+            (
+                leg("x", "default-features = false\n").replace("\"p\"", "\"p\", \"q\""),
+                "its own leg",
             ),
             (
                 leg("x", "").replace("\"test\", \"clippy\"", ""),

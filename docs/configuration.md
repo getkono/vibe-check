@@ -249,7 +249,7 @@ links the benches with those features (`cargo bench --no-run`) and runs none.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `rust.leg.name` | string | required | Ends the ids of the leg's checks. Letters, digits, `-` and `_`, unique in its scope. |
-| `rust.leg.packages` | list of strings | required | The workspace members it covers, by package name (`-p`). |
+| `rust.leg.packages` | list of strings | required | The workspace members it covers, by package name (`-p`). Only one with `default-features = false`. |
 | `rust.leg.default-features` | bool | `true` | `false` turns the packages' default features off (`--no-default-features`). |
 | `rust.leg.features` | list of strings | required | Features turned on (`--features`), besides the default ones unless `default-features = false`. May be empty only with `default-features = false`. A package that does not declare one is built without it. |
 | `rust.leg.checks` | list of `"test"`, `"clippy"`, `"bench-build"` | required | What it runs. `"test"` uses the runner `rust.test` names, so it is an error with `rust.test = "none"`. `"clippy"` runs even with `rust.clippy = false`. `"bench-build"` builds and links what `cargo bench` would run, and runs nothing; cargo leaves out a bench whose `required-features` the leg does not turn on. It runs only in a leg, so its id always has the leg's name. |
@@ -274,6 +274,13 @@ links the benches with those features (`cargo bench --no-run`) and runs none.
   pass with features on that it is there to do without. A workspace without a
   root package uses resolver 1 unless it sets `resolver`, whatever its members'
   edition.
+- A leg with `default-features = false` names one package; naming more exits 2.
+  Cargo builds a leg's packages together, so one that depends on another would
+  turn the other's default features back on. Give each package its own leg.
+  The same happens to a single package when one of its dev-dependencies depends
+  on it with default features. vibe-check does not detect that: in the
+  dev-dependency's manifest, depend on the package with
+  `default-features = false`.
 - `rust.rustflags` and `rust.test-leaks` apply to a leg too, and it takes its
   turn with the other cargo checks.
 - A waiver, baseline or `--check` that names `rust.test` does not cover
