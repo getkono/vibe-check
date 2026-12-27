@@ -209,7 +209,7 @@ use crate::prepare::Prepared;
 use crate::project::{self, ProjectFile};
 use crate::store::ResultCache;
 use crate::tools::{
-    NIGHTLY_TOOL, Provision, Provisioner, RepoFiles, declares_package, error_excerpt,
+    NIGHTLY_TOOL, Provision, Provisioner, RepoFiles, ToolDef, declares_package, error_excerpt,
     installed_bin, package_json, parse_mise_env, provisioning_failure, rust_toolchain_dir, which,
 };
 
@@ -961,6 +961,31 @@ fn version_line(out: &ProcessOutput) -> String {
         .to_owned()
 }
 
+/// The version of the tool `def` in what its version command printed: the
+/// first line, or what follows [`ToolDef::version_prefix`] on the first
+/// stdout line that starts with it.
+///
+/// # Errors
+/// Where no line gives a version after that prefix. Any other line would
+/// key the result cache on text that stays the same when the tool changes.
+fn tool_version(def: &ToolDef, out: &ProcessOutput) -> Result<String, String> {
+    let Some(prefix) = &def.version_prefix else {
+        return Ok(version_line(out));
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!(
+                "`{}` printed no version after `{prefix}`",
+                def.version.join(" ")
+            )
+        })
+}
+
 /// Give the merge-base checkout `base` the head's install for `scope`: its
 /// `node_modules` becomes a link to the one in the head checkout `head`, so
 /// a check routed to the project's own install of its tool runs the same
@@ -1517,7 +1542,9 @@ impl Engine {
             .await?;
         plan.timeout = Duration::from_secs(600);
         match self.exec.run(&plan).await {
-            Ok(out) if out.succeeded() => Ok(version_line(&out)),
+            Ok(out) if out.succeeded() => {
+                tool_version(def, &out).map_err(|e| format!("{e}; {hint}"))
+            }
             Ok(out) => Err(format!(
                 "`{}` is unavailable ({}); {hint}",
                 plan.display(),
@@ -2925,6 +2952,7 @@ pub async fn run_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::ToolMap;
     use vibe_check_core::config::Config;
     use vibe_check_testkit::TestRepo;
 
@@ -2944,6 +2972,99 @@ mod tests {
         }
         repo.commit("chore: base");
         repo
+    }
+
+    /// What each tool-map entry's version command prints, and the version
+    /// in it. Copied from the real tools; none is run here.
+    const VERSION_OUTPUTS: &[(&str, &str, &str)] = &[
+        (
+            "actionlint",
+            "1.7.12\ninstalled by downloading from release page\n",
+            "1.7.12",
+        ),
+        ("biome", "Version: 2.6.10\n", "2.6.10"),
+        ("bun", "1.4.5\n", "1.4.5"),
+        ("cargo", "cargo 1.101.0 (6b5fa4792 2026-12-16)\n", "1.101.0"),
+        ("cargo-deny", "cargo-deny 0.22.3\n", "0.22.3"),
+        ("cargo-hack", "cargo-hack 0.6.48\n", "0.6.48"),
+        ("cargo-llvm-cov", "cargo-llvm-cov 0.9.4\n", "0.9.4"),
+        (
+            "cargo-nextest",
+            "cargo-nextest 0.9.152 (26ebeda79 2026-11-13)\nrelease: 0.9.152\n",
+            "0.9.152",
+        ),
+        (
+            "cargo-nightly",
+            "rustfmt 1.13.0-nightly (087137af98 2026-12-26)\n",
+            "087137af98 2026-12-26",
+        ),
+        (
+            "cargo-semver-checks",
+            "cargo-semver-checks 0.52.0\n",
+            "0.52.0",
+        ),
+        ("cargo-shear", "Version: 1.14.1\n\n", "1.14.1"),
+        ("convco", "convco 0.7.2\n", "0.7.2"),
+        ("dependable", "dependable 0.1.3\n", "0.1.3"),
+        ("git", "git version 2.98.0\n", "2.98.0"),
+        ("go", "go version go1.27.5 linux/amd64\n", "go1.27.5"),
+        (
+            "golangci-lint",
+            "golangci-lint has version 2.16.0 built with go1.27.4 from 4142a21e on \
+             2026-12-09T12:11:09Z\n",
+            "2.16.0",
+        ),
+        ("govulncheck", GOVULNCHECK_VERSION, "govulncheck@v1.11.0"),
+        ("npm", "11.21.3\n", "11.21.3"),
+        ("pnpm", "12.29.0\n", "12.29.0"),
+        ("ruff", "ruff 0.17.7\n", "0.17.7"),
+        ("shellcheck", SHELLCHECK_VERSION, "0.12.0"),
+        ("shfmt", "v3.15.0\n", "3.15.0"),
+        ("taplo", "taplo 0.10.0\n", "0.10.0"),
+        ("typos", "typos-cli 1.53.0\n", "1.53.0"),
+        ("uv", "uv 0.14.0 (x86_64-unknown-linux-gnu)\n", "0.14.0"),
+        ("zizmor", "zizmor 1.33.1\n", "1.33.1"),
+    ];
+
+    const GOVULNCHECK_VERSION: &str = "Go: go1.27.5\nScanner: govulncheck@v1.11.0\n\
+        DB: https://vuln.go.dev\nDB updated: 2026-12-16 21:59:06 +0000 UTC\n\n";
+
+    const SHELLCHECK_VERSION: &str = "ShellCheck - shell script analysis tool\n\
+        version: 0.12.0\nlicense: GNU General Public License, version 3\n\
+        website: https://www.shellcheck.net\n";
+
+    fn printed(stdout: &str) -> ProcessOutput {
+        ProcessOutput {
+            exit_code: Some(0),
+            stdout: stdout.into(),
+            ..ProcessOutput::default()
+        }
+    }
+
+    #[test]
+    fn every_tool_records_its_own_version() {
+        let map = ToolMap::builtin().unwrap();
+        let mapped: Vec<&str> = map.iter().map(|(id, _)| id.as_str()).collect();
+        let listed: Vec<&str> = VERSION_OUTPUTS.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(listed, mapped, "each tool-map entry needs its real output");
+        for (id, output, version) in VERSION_OUTPUTS {
+            let recorded = tool_version(map.get(id).unwrap(), &printed(output)).unwrap();
+            assert!(recorded.contains(version), "{id}: {recorded}");
+        }
+    }
+
+    #[test]
+    fn a_version_missing_after_its_prefix_is_an_error() {
+        let map = ToolMap::builtin().unwrap();
+        let shellcheck = map.get("shellcheck").unwrap();
+        for output in [
+            "",
+            "ShellCheck - shell script analysis tool\n",
+            "version:\n",
+        ] {
+            let error = tool_version(shellcheck, &printed(output)).unwrap_err();
+            assert!(error.contains("`shellcheck --version`"), "{error}");
+        }
     }
 
     #[test]
