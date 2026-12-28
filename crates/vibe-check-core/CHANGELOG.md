@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getkono/vibe-check/compare/v0.2.0...v0.3.0) - 2026-12-28
+
+### Features
+
+- *(cache)* let only the default branch save the dependency cache ([#294](https://github.com/getkono/vibe-check/pull/294))
+- *(rust)* mutation-test the changed lines ([#285](https://github.com/getkono/vibe-check/pull/285))
+- *(rust)* check the workspace for other target triples ([#284](https://github.com/getkono/vibe-check/pull/284))
+- *(rust)* test at the MSRV, with newer toolchains for named features ([#283](https://github.com/getkono/vibe-check/pull/283))
+- *(rust)* limit what `rust.coverage` measures ([#282](https://github.com/getkono/vibe-check/pull/282))
+- *(config)* limit a `[[repo.command]]` to named platforms ([#280](https://github.com/getkono/vibe-check/pull/280))
+- *(config)* give `[[repo.command]]` the merge base ([#279](https://github.com/getkono/vibe-check/pull/279))
+- *(rust)* add no-default-features legs, each-feature and bench builds ([#277](https://github.com/getkono/vibe-check/pull/277))
+- show each check's outcome on stderr as it finishes
+- support local git hooks with commit-msg, run --changed and run --range
+- add rust.leg for feature legs of rust.test and rust.clippy
+- add rust.test-leaks to fail tests that leave scratch paths behind
+- add rust.rustflags to set compiler flags for every Rust check
+- let a repo.command start first in its group and carry a description
+
+### Fixes
+
+- *(cache)* stop serving passes stored under the wrong tool version ([#290](https://github.com/getkono/vibe-check/pull/290))
+- *(rust)* leave earlier runs' profiles out of `rust.coverage` ([#289](https://github.com/getkono/vibe-check/pull/289))
+- *(runner)* run the pinned tools ahead of any earlier on PATH ([#288](https://github.com/getkono/vibe-check/pull/288))
+- *(init)* run the generated workflow on the default branch ([#276](https://github.com/getkono/vibe-check/pull/276))
+- run the pinned shellcheck in repo.actionlint ([#275](https://github.com/getkono/vibe-check/pull/275))
+- run the checks that read a changed submodule under --changed
+- key checks that find their own files on submodules
+- *(runner)* key the result cache on executable bits
+- leave out rust.test's doctest step where there is no library
+- *(runner)* fail a freshness command that leaves an untracked file
+- *(runner)* restore the tree after each freshness command and serialize js.install
+
 ## [0.2.0](https://github.com/getkono/vibe-check/compare/v0.1.0...v0.2.0) - 2026-12-13
 
 ### Features
