@@ -792,6 +792,13 @@ pub const NO_MISE_CONFIG: &str = "/nonexistent/vibe-check/mise-config.toml";
 /// baseline runs in) adds no tools and no `[env]` either: mise reads no
 /// configuration in a ceiling directory or above it.
 ///
+/// `MISE_ACTIVATE_AGGRESSIVE=1` puts the tools mise provides first on `PATH`
+/// (#274). By default mise keeps the directories that come before its shims
+/// ahead of them. It resolves the program it starts to the pinned one all the
+/// same, but not a program that one runs in turn: `cargo nextest` would run a
+/// `cargo-nextest` from an earlier directory, under the version the pinned
+/// one reported.
+///
 /// Provisioning also leaves the tree it checks alone (#172), whatever the
 /// repository's own `[settings]` say, since mise ranks its environment above
 /// every configuration file:
@@ -818,6 +825,7 @@ pub const MISE_ISOLATION: &[(&str, &str)] = &[
     ("MISE_SYSTEM_CONFIG_FILE", NO_MISE_CONFIG),
     ("MISE_LOCKFILE", "false"),
     ("MISE_NO_HOOKS", "1"),
+    ("MISE_ACTIVATE_AGGRESSIVE", "1"),
 ];
 
 /// What mise prints when locked mode is on and lockfiles are off (mise
@@ -2858,6 +2866,11 @@ mod tests {
             plan.env.get("MISE_NO_HOOKS").map(String::as_str),
             Some("1"),
             "provisioning never runs the configuration's hooks"
+        );
+        assert_eq!(
+            plan.env.get("MISE_ACTIVATE_AGGRESSIVE").map(String::as_str),
+            Some("1"),
+            "the tools mise provides come first on PATH"
         );
         assert_eq!(
             plan.env.get("MISE_LOCKED"),

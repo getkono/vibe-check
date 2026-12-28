@@ -1939,10 +1939,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                 // actionlint looks both linters it runs on `run:` scripts up
                 // on `PATH`, and skips the rules of one it does not find. So
                 // the pinned shellcheck is provided beside it, and pyflakes,
-                // which the tool map does not have, is off. By default mise
-                // keeps the directories a shell put before its shims ahead of
-                // the tools it provides, and a shellcheck there would run
-                // instead: the variable makes it put the tools first.
+                // which the tool map does not have, is off.
                 let def = b.add(
                     "repo.actionlint",
                     "actionlint on workflows",
@@ -1957,8 +1954,7 @@ fn build_repo(config: &Config, defs: &mut Vec<CheckDef>) {
                                 "-pyflakes=",
                             ],
                         )
-                        .with("shellcheck")
-                        .env("MISE_ACTIVATE_AGGRESSIVE", "1"),
+                        .with("shellcheck"),
                     ],
                     // Besides the workflows: its `.github/actionlint.yaml`,
                     // the `action.yml` of each local action a workflow uses
@@ -3769,7 +3765,6 @@ group = "cargo"
             def.steps[0].display(),
             "actionlint -oneline -no-color -shellcheck=shellcheck -pyflakes="
         );
-        assert_eq!(def.steps[0].env["MISE_ACTIVATE_AGGRESSIVE"], "1");
     }
 
     #[test]

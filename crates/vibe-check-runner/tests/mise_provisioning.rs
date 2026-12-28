@@ -15,6 +15,10 @@
 //! here rewrites a tracked `hk.pkl`. Like mise, it refuses every install
 //! when the repository turns locked mode on and lockfiles are off.
 //!
+//! The tools `mise exec` provides are the programs in the state directory's
+//! `provided` directory. Like mise, it puts them after the directories already
+//! on `PATH`, or first where `MISE_ACTIVATE_AGGRESSIVE=1`.
+//!
 //! `mise env` installs nothing and prints the state directory's `env` file,
 //! the environment the configuration declares, or fails as mise does for a
 //! configuration it does not trust where there is an `env-fail` file. An
@@ -105,6 +109,12 @@ for file in fail fail-step; do
     cat {state}/exe {state}/footer >&2; exit 1 ;;
   esac
 done
+if [ "$MISE_ACTIVATE_AGGRESSIVE" = 1 ]; then
+  PATH="{state}/provided:$PATH"
+else
+  PATH="$PATH:{state}/provided"
+fi
+export PATH
 exec "$@""#
     )
 }
@@ -410,6 +420,42 @@ fn a_merge_base_with_a_lockfile_runs_its_baseline_locked() {
     for line in in_head.iter().chain(&in_base) {
         assert!(line.contains(" --locked "), "{line}");
     }
+}
+
+#[test]
+fn a_cargo_subcommand_earlier_on_path_never_replaces_the_pinned_one() {
+    let mut f = Fixture::new(MISE_TOML);
+    f.repo.write(
+        "vibe-check.toml",
+        CONFIG.replace("\"cargo\"", "\"nextest\""),
+    );
+    f.repo.commit("chore: nextest");
+    // As cargo does, run the first `cargo-SUBCOMMAND` on `PATH`.
+    f.stubs.add(
+        "cargo",
+        "case \"$1\" in deny|nextest) exec \"cargo-$1\" \"$@\";; esac\n\
+         [ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\"\nexit 0",
+    );
+    // The one mise provides, and another in a directory before it.
+    let state = f.state().to_owned();
+    let provided = state.join("provided");
+    std::fs::create_dir(&provided).unwrap();
+    for bin in ["cargo-deny", "cargo-nextest"] {
+        let stub =
+            |from: &str| format!("echo \"{from} {bin} $*\" >> {state}/ran\necho \"{bin} 1.0.0\"");
+        f.stubs.add(bin, &stub("pinned"));
+        std::fs::rename(f.stubs.dir().join(bin), provided.join(bin)).unwrap();
+        f.stubs.add(bin, &stub("earlier"));
+    }
+    f.run();
+    let ran = std::fs::read_to_string(state.join("ran")).unwrap();
+    for call in ["pinned cargo-deny deny", "pinned cargo-nextest nextest run"] {
+        assert!(
+            ran.lines().any(|line| line.starts_with(call)),
+            "no `{call}`: {ran}"
+        );
+    }
+    assert!(!ran.contains("earlier"), "{ran}");
 }
 
 #[test]
