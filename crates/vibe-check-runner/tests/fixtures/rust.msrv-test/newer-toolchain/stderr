@@ -1,0 +1,6 @@
+info: running `cargo test --locked --features h3` on demo (1/1)
+   Compiling demo v0.1.0 (/repo)
+    Finished `test` profile [unoptimized] target(s) in 7.71s
+     Running unittests src/lib.rs (target/debug/deps/demo-ae7056fa0e7a9240)
+error: test failed, to rerun pass `--lib`
+error: process didn't exit successfully: `/rustup/toolchains/1.88-x86_64-unknown-linux-gnu/bin/cargo test --locked --manifest-path Cargo.toml --features h3` (exit status: 101)

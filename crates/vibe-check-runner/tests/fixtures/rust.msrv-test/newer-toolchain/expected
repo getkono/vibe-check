@@ -1,0 +1,5 @@
+-:- [-] `tests::rounds` failed
+    thread 'tests::rounds' panicked at src/lib.rs:5:9:
+    assertion `left == right` failed
+      left: 0.30000000000000004
+     right: 0.3
