@@ -797,7 +797,9 @@ pub const NO_MISE_CONFIG: &str = "/nonexistent/vibe-check/mise-config.toml";
 /// ahead of them. It resolves the program it starts to the pinned one all the
 /// same, but not a program that one runs in turn: `cargo nextest` would run a
 /// `cargo-nextest` from an earlier directory, under the version the pinned
-/// one reported.
+/// one reported. That alone does not hold for cargo, which looks in its home's
+/// `bin` before all of `PATH` where `PATH` lacks that directory, so the engine
+/// adds it last (#287, [`ProcessPlan::path_last`]).
 ///
 /// Provisioning also leaves the tree it checks alone (#172), whatever the
 /// repository's own `[settings]` say, since mise ranks its environment above

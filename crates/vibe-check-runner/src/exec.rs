@@ -403,6 +403,9 @@ pub struct ProcessPlan {
     pub cwd: Utf8PathBuf,
     /// Variables set explicitly, after the allowlist.
     pub env: BTreeMap<String, String>,
+    /// A directory added at the end of the child's `PATH`, where `PATH` does
+    /// not hold it already.
+    pub path_last: Option<Utf8PathBuf>,
     /// Wall-clock limit.
     pub timeout: Duration,
     /// Standard input; `None` is an empty one.
@@ -424,6 +427,7 @@ impl ProcessPlan {
             args,
             cwd,
             env,
+            path_last: None,
             timeout: Duration::from_secs(3600),
             stdin: None,
         }
@@ -614,6 +618,23 @@ pub fn child_env(
     env
 }
 
+/// `path`, a `PATH` value, with `dir` as its last directory where it does not
+/// hold it already.
+///
+/// # Errors
+/// Where `dir` holds the character that separates directories in `PATH`.
+fn path_ending_in(path: Option<&str>, dir: &Utf8Path) -> Result<String, String> {
+    if let Some(path) = path
+        && std::env::split_paths(path).any(|held| held == dir.as_std_path())
+    {
+        return Ok(path.to_owned());
+    }
+    // Joined alone, so that an error is about `dir` and `path` stays as it is.
+    std::env::join_paths([dir]).map_err(|e| format!("`{dir}` cannot be put on `PATH`: {e}"))?;
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    Ok(path.map_or_else(|| dir.to_string(), |path| format!("{path}{separator}{dir}")))
+}
+
 /// How long git may take to say whether the host signs.
 const SIGNING_PROBE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -714,7 +735,15 @@ impl SystemExec {
         plan: &ProcessPlan,
         temp: &OsStr,
     ) -> Result<ProcessOutput, ExecError> {
-        let env = child_env(std::env::vars(), &plan.env);
+        let mut env = child_env(std::env::vars(), &plan.env);
+        if let Some(dir) = &plan.path_last {
+            let path = env.get("PATH").map(String::as_str);
+            let path = path_ending_in(path, dir).map_err(|detail| ExecError::Spawn {
+                program: plan.program.clone(),
+                detail,
+            })?;
+            env.insert("PATH".to_owned(), path);
+        }
         // Held until the child is done: dropping it removes the file.
         let git_config = if host_signs(&plan.cwd, &env, SIGNING_PROBE_LIMIT).await {
             let file = write_unsigned_global_config(temp, &plan.cwd, &env).map_err(|e| {
@@ -961,6 +990,24 @@ mod tests {
         assert_eq!(cargo_home(&[user.clone(), set("")]), of_user);
         assert_eq!(cargo_home(&[user]), of_user);
         assert_eq!(cargo_home(&[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_is_added_last_to_a_path_that_lacks_it() {
+        for (path, expected) in [
+            (Some("/a:/b"), "/a:/b:/c/bin"),
+            // Where it is there, its place is the caller's choice.
+            (Some("/c/bin:/a"), "/c/bin:/a"),
+            (Some("/c/bin/:/a"), "/c/bin/:/a"),
+            (Some("/c/bin2"), "/c/bin2:/c/bin"),
+            (None, "/c/bin"),
+        ] {
+            let ending = path_ending_in(path, Utf8Path::new("/c/bin"));
+            assert_eq!(ending.as_deref(), Ok(expected), "{path:?}");
+        }
+        let refused = path_ending_in(Some("/a"), Utf8Path::new("/c:d/bin"));
+        assert!(refused.unwrap_err().contains("`/c:d/bin`"));
     }
 
     #[test]

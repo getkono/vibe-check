@@ -759,6 +759,8 @@ struct MiseEnvs {
     /// Set on `mise env` itself: a configuration can require or interpolate
     /// a variable `[env]` passes through.
     passed: BTreeMap<String, String>,
+    /// The environment vibe-check was given, which says where cargo's home is.
+    host: BTreeMap<String, String>,
     #[allow(
         clippy::type_complexity,
         reason = "one cell per checkout and directory"
@@ -864,10 +866,19 @@ impl MiseEnvs {
         }
     }
 
+    /// Cargo's home directory where mise declares `declared`, which it sets
+    /// over what vibe-check was given.
+    fn cargo_home(&self, declared: &BTreeMap<String, String>) -> Option<Utf8PathBuf> {
+        let mut env = self.host.clone();
+        env.extend(declared.clone());
+        cargo_home(&env.into_iter().collect::<Vec<_>>())
+    }
+
     /// Set the environment on `plan`, a command run in `dir` of `tree`,
     /// leaving every variable it already sets. `via_mise` is whether
-    /// vibe-check routed it through mise, which then applies it. A
-    /// repository's command that is itself `mise` does too.
+    /// vibe-check routed it through mise, which then applies it: such a plan
+    /// gets its [`ProcessPlan::path_last`] here instead. A repository's
+    /// command that is itself `mise` applies it too, and is left alone.
     async fn apply(
         &self,
         run: (&Provisioner, &dyn Exec),
@@ -875,7 +886,21 @@ impl MiseEnvs {
         via_mise: bool,
         plan: &mut ProcessPlan,
     ) -> Result<(), String> {
-        if via_mise || Utf8Path::new(&plan.program).file_stem() == Some("mise") {
+        if via_mise {
+            // Cargo looks for a subcommand in its home's `bin` before all of
+            // `PATH`, unless `PATH` holds that directory (#287). Last, it is
+            // after the tools mise provides, and no program that `PATH`
+            // already finds changes. A relative home is relative to where
+            // cargo runs.
+            let declared = self.get(run, root, tree, dir).await?;
+            plan.path_last = self.cargo_home(&declared).map(|home| {
+                let bin = plan.cwd.join(home).join("bin");
+                // Without the `.` a root scope leaves in the middle.
+                bin.components().collect()
+            });
+            return Ok(());
+        }
+        if Utf8Path::new(&plan.program).file_stem() == Some("mise") {
             return Ok(());
         }
         for (name, value) in self.get(run, root, tree, dir).await? {
@@ -909,8 +934,6 @@ struct Engine {
     /// plan: read once with [`Self::key_env`], so a check sees the values it
     /// is keyed on.
     passed: BTreeMap<String, String>,
-    /// Cargo's home directory in the inherited environment, where known.
-    cargo_home: Option<Utf8PathBuf>,
     /// The environment of the repository's mise configuration.
     mise_envs: MiseEnvs,
     /// Results to store in the cache once the run is over, each under its
@@ -1546,10 +1569,7 @@ impl Engine {
         if let Some(name) = self.mise_envs.unset(run, at, &TEMP_VARS).await? {
             return refused(&format!("{mise} unsets `{name}`"));
         }
-        let home = declared
-            .get("CARGO_HOME")
-            .map(Utf8PathBuf::from)
-            .or_else(|| self.cargo_home.clone());
+        let home = self.mise_envs.cargo_home(declared);
         if let Some((file, name)) = cargo_forced_temp(&tree.join(scope), home.as_deref())? {
             return refused(&format!("the `[env]` of {file} forces `{name}`"));
         }
@@ -3035,6 +3055,7 @@ pub async fn run_observed(
     notices.extend(replaced_rustflags(&prepared.planned, &host));
     let mise_envs = MiseEnvs {
         passed: passed.clone(),
+        host: host.iter().cloned().collect(),
         ..MiseEnvs::default()
     };
     let (toolchain_errors, provisioning) = provision_rust_toolchains(
@@ -3050,7 +3071,6 @@ pub async fn run_observed(
         guard.observe("provisioning the Rust toolchains", "").await;
     }
     let engine = Arc::new(Engine {
-        cargo_home: cargo_home(&host),
         key_env: keyed_env(host, &pass),
         passed,
         mise_envs,
