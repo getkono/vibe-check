@@ -181,8 +181,10 @@ fn range_start(
 }
 
 /// Refuse a `[[rust.leg]]` that names a package or feature its scope does not
-/// have, or that cargo would run without its features, and a `rust.coverage`
-/// that names a package its scope does not have, whichever checks were
+/// have, or that cargo would run without its features, a `[rust.msrv-test]`
+/// that names a feature its scope does not have, or that turns on one with a
+/// newer toolchain, and a `rust.coverage` that names a package its scope does
+/// not have, whichever checks were
 /// selected: like a waiver that names nothing, it is a mistake in the file.
 fn check_rust_packages(root: &Utf8Path, config: &Config) -> Result<(), PrepareError> {
     let Some(rust) = &config.rust else {
@@ -194,10 +196,20 @@ fn check_rust_packages(root: &Utf8Path, config: &Config) -> Result<(), PrepareEr
     } else {
         listed
     };
+    let defs = if rust.msrv_test.is_some() {
+        catalogue::build(config)
+    } else {
+        Vec::new()
+    };
     let coverage = rust.coverage.as_ref().and_then(|c| c.packages.as_deref());
     for scope in scopes {
         let dir = root.join(scope);
+        let steps = defs.iter().filter(|d| d.scope == scope);
+        let selects = steps
+            .flat_map(|d| &d.steps)
+            .filter_map(catalogue::Step::members);
         cargo_workspace::check_legs(&dir, rust.legs_in(scope))
+            .and_then(|()| cargo_workspace::check_members(&dir, selects))
             .and_then(|()| cargo_workspace::check_coverage(&dir, coverage.unwrap_or_default()))
             .map_err(|e| match e {
                 SelectionError::Unknown(why) | SelectionError::Unapplied(why) => {
@@ -207,8 +219,8 @@ fn check_rust_packages(root: &Utf8Path, config: &Config) -> Result<(), PrepareEr
                     ))
                 }
                 SelectionError::Unreadable(why) => PrepareError::Failure(format!(
-                    "cannot check the packages and features rust.leg and rust.coverage name in \
-                     scope `{scope}`: {why}"
+                    "cannot check the packages and features rust.leg, rust.msrv-test and \
+                     rust.coverage name in scope `{scope}`: {why}"
                 )),
             })?;
     }
@@ -242,7 +254,7 @@ fn with_directories(
 /// [`PrepareError::Usage`] for a missing or invalid configuration, an
 /// unconfigured ecosystem, an unknown selector, a `[[rust.leg]]` naming an
 /// unknown package or feature, or one cargo would run without its features, a
-/// `rust.coverage` naming an unknown package, or
+/// `[rust.msrv-test]` naming an unknown feature, a `rust.coverage` naming an unknown package, or
 /// `--skip` or `--changed` in CI, or a `--range` that does not resolve, does
 /// not end at `HEAD`, or whose ends share no history;
 /// [`PrepareError::Failure`] when the repository cannot be read.

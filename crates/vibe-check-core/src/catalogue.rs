@@ -17,9 +17,9 @@ use serde::Serialize;
 
 use crate::config::{
     ActionsTool, CommandGroup, CommandOrder, Commits, Config, DepsTool, Features, GoLint, JsCheck,
-    JsTest, JsTypecheck, LegCheck, PackageManager, Platform, Powerset, PythonCheck, PythonTest,
-    PythonTypecheck, RepoConfig, RustCoverage, RustFmt, RustLeg, RustTest, Scope, ShellTool,
-    TomlTool,
+    JsTest, JsTypecheck, LegCheck, MsrvTest, PackageManager, Platform, Powerset, PythonCheck,
+    PythonTest, PythonTypecheck, RepoConfig, RustCoverage, RustFmt, RustLeg, RustTest, Scope,
+    ShellTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
 
@@ -42,6 +42,11 @@ pub enum Arg {
     /// runner fails the step when a manifest cannot be read, or when no
     /// member declares one, since there would be nothing left to check.
     ExcludeWithoutRustVersion,
+    /// `-p NAME` and the features to turn on, for the members of the scope's
+    /// Cargo workspace that declare a `rust-version`. Members that need
+    /// different features take a run of the step each, so the runner runs it
+    /// once per set of features, from what `cargo metadata` lists.
+    Members(MemberFeatures),
     /// The file of [`CheckDef::project_files`] the runner found for the
     /// scope, as a path relative to the scope (`tsconfig.json`, or
     /// `../tsconfig.json` for one in a directory above it). For a tool that
@@ -58,8 +63,45 @@ impl fmt::Display for Arg {
             Self::Range => f.write_str("{base}..{head}"),
             Self::Files => f.write_str("{files}"),
             Self::ExcludeWithoutRustVersion => f.write_str("{exclude-without-rust-version}"),
+            Self::Members(select) => select.fmt(f),
             Self::ProjectFile => f.write_str("{project-file}"),
         }
+    }
+}
+
+/// The features [`Arg::Members`] turns on in each member.
+///
+/// Feature names say nothing about their package, so one name means that
+/// feature in every member that declares it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct MemberFeatures {
+    /// The features on besides the default ones; `None` for every feature.
+    pub on: Option<Vec<String>>,
+    /// The features that stay off, and with each of them every feature of the
+    /// same member that turns it on. Where `default` is one, the features it
+    /// turns on that are not are named instead.
+    pub off: Vec<String>,
+    /// Whether to leave out the members that declare none of `on`.
+    pub declaring: bool,
+}
+
+impl fmt::Display for MemberFeatures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.declaring {
+            "{members with these: "
+        } else {
+            "{members: "
+        })?;
+        match &self.on {
+            None => f.write_str("all features")?,
+            Some(on) if on.is_empty() => f.write_str("default features")?,
+            Some(on) => write!(f, "default features and {}", on.join(","))?,
+        }
+        if !self.off.is_empty() {
+            write!(f, ", without {}", self.off.join(","))?;
+        }
+        f.write_str("}")
     }
 }
 
@@ -158,6 +200,41 @@ impl Step {
             .as_deref()
             .into_iter()
             .chain(self.with.iter().map(String::as_str))
+    }
+
+    /// What [`Arg::Members`] selects, for a step that has it.
+    #[must_use]
+    pub fn members(&self) -> Option<&MemberFeatures> {
+        self.args.iter().find_map(|arg| match arg {
+            Arg::Members(select) => Some(select),
+            _ => None,
+        })
+    }
+
+    /// This step with `args` in the place of [`Arg::Members`].
+    #[must_use]
+    pub fn with_members(&self, args: &[String]) -> Self {
+        let mut step = self.clone();
+        step.args = self
+            .args
+            .iter()
+            .flat_map(|arg| match arg {
+                Arg::Members(_) => args.iter().cloned().map(Arg::Lit).collect(),
+                other => vec![other.clone()],
+            })
+            .collect();
+        step
+    }
+
+    /// The Rust version the step asks rustup's `cargo` for, as `+VERSION`.
+    #[must_use]
+    pub fn rust_version(&self) -> Option<&str> {
+        match self.args.first() {
+            Some(Arg::Lit(arg)) => arg
+                .strip_prefix('+')
+                .filter(|v| v.starts_with(|c: char| c.is_ascii_digit())),
+            _ => None,
+        }
     }
 
     /// The step as a command line, for display.
@@ -921,6 +998,51 @@ fn add_tests(
     def.exclusive = Some("cargo".to_owned());
 }
 
+/// `rust.msrv-test`, and one check for each toolchain newer than the
+/// `rust-version` that features need.
+///
+/// They run cargo's own test runner whatever `rust.test` names: cargo-nextest
+/// takes its cargo from the environment, where cargo-hack leaves the one it was
+/// started with, so only rustc would be the old one. cargo-hack selects
+/// packages one at a time, which is also what makes cargo apply `--features`
+/// to a member other than the root package under feature resolver 1.
+fn add_msrv_tests(b: &mut Builder, test: &MsrvTest, features: Features) {
+    let mut add = |id: &str, summary: &str, args: &[&str], select: MemberFeatures| {
+        let steps = vec![Step::cargo("cargo-hack", args).arg(Arg::Members(select))];
+        let def = b.add(id, summary, steps, all_files());
+        def.output = OutputFormat::RustTests;
+        def.exclusive = Some("cargo".to_owned());
+    };
+    add(
+        "rust.msrv-test",
+        "tests at the declared rust-version",
+        &["hack", "test", "--rust-version"],
+        MemberFeatures {
+            on: test.features.clone().or(match features {
+                Features::All => None,
+                Features::Default => Some(Vec::new()),
+            }),
+            off: test.assigned(),
+            declaring: false,
+        },
+    );
+    for toolchain in &test.toolchain {
+        let version = &toolchain.version;
+        // The version is in the id, so a waiver or baseline for one says
+        // nothing about another, and a raised one is a check that is gone.
+        add(
+            &format!("rust.msrv-test#{version}"),
+            &format!("tests of the features that need Rust {version}"),
+            &[&format!("+{version}"), "hack", "test"],
+            MemberFeatures {
+                on: Some(toolchain.features.clone()),
+                off: test.assigned_after(toolchain),
+                declaring: true,
+            },
+        );
+    }
+}
+
 fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(rust) = &config.rust else { return };
     let features: &[&str] = match rust.features {
@@ -1031,7 +1153,23 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.output = OutputFormat::CargoDeny;
             def.baseline_default = true;
         }
+        // A feature `rust.msrv-test` gives a newer toolchain does not build at
+        // the rust-version, so these builds leave it out too.
+        let newer = rust.msrv_test.as_ref().map(MsrvTest::assigned);
+        let newer = newer.unwrap_or_default();
         let msrv_build = || {
+            if !newer.is_empty() {
+                return Step::cargo("cargo-hack", &["hack", "check", "--rust-version"])
+                    .arg(Arg::Members(MemberFeatures {
+                        on: match rust.features {
+                            Features::All => None,
+                            Features::Default => Some(Vec::new()),
+                        },
+                        off: newer.clone(),
+                        declaring: false,
+                    }))
+                    .lits(&["--message-format=json"]);
+            }
             Step::cargo(
                 "cargo-hack",
                 &["hack", "check", "--rust-version", "--workspace"],
@@ -1096,6 +1234,9 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             // MSRV toolchain `rust.msrv` would otherwise install alongside.
             def.exclusive = Some("cargo".to_owned());
             def.isolated = true;
+        }
+        if let Some(test) = &rust.msrv_test {
+            add_msrv_tests(&mut b, test, rust.features);
         }
         if rust.semver {
             // cargo-semver-checks has no `--locked`, and resolves the
@@ -1857,7 +1998,9 @@ pub fn build(config: &Config) -> Vec<CheckDef> {
 /// `vibe-check tools`.
 #[must_use]
 pub fn every_variant() -> Vec<CheckDef> {
-    use crate::config::{GoConfig, JsConfig, Msrv, PythonConfig, PythonManager, RustConfig};
+    use crate::config::{
+        GoConfig, JsConfig, Msrv, MsrvToolchain, PythonConfig, PythonManager, RustConfig,
+    };
     // A check only a leg can run, so its id always holds a leg's name.
     let bench_build = RustLeg {
         name: "<leg>".to_owned(),
@@ -1876,6 +2019,13 @@ pub fn every_variant() -> Vec<CheckDef> {
         deny: true,
         advisories: true,
         msrv: Msrv::Both,
+        msrv_test: Some(MsrvTest {
+            features: None,
+            toolchain: vec![MsrvToolchain {
+                version: "<version>".to_owned(),
+                features: Vec::new(),
+            }],
+        }),
         semver: true,
         powerset,
         coverage: Some(RustCoverage {
@@ -1986,6 +2136,7 @@ pub fn known_check_ids() -> Vec<&'static str> {
         "rust.fmt",
         "rust.msrv",
         "rust.msrv-fresh",
+        "rust.msrv-test",
         "rust.powerset",
         "rust.semver",
         "rust.test",
@@ -2008,6 +2159,7 @@ semver = true
 powerset = true
 coverage = 80
 unused-deps = true
+[rust.msrv-test]
 [js]
 [python]
 typecheck = "mypy"

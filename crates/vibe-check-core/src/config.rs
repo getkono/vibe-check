@@ -720,6 +720,64 @@ fn bracket_is_plain(set: &str) -> bool {
     !set.is_empty()
 }
 
+/// `[rust.msrv-test]`: tests at the declared `rust-version`, a stronger promise
+/// than `rust.msrv`, which builds what a crate's users build and no test.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MsrvTest {
+    /// The features on at each package's `rust-version`, besides the default
+    /// ones. Default: what `rust.features` turns on, without those a
+    /// `toolchain` has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
+    /// Features that need a newer toolchain, and that toolchain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolchain: Vec<MsrvToolchain>,
+}
+
+/// `[[rust.msrv-test.toolchain]]`: features with a floor of their own.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct MsrvToolchain {
+    /// The Rust version they need, such as `"1.88"` or `"1.88.0"`. The check's
+    /// id is `rust.msrv-test#VERSION`.
+    pub version: String,
+    /// The features turned on there, besides the default ones, and nowhere at
+    /// the `rust-version`.
+    pub features: Vec<String>,
+}
+
+impl MsrvToolchain {
+    /// The numbers of the version, to order it by; `None` where it is not two
+    /// or three plain numbers. A name such as `stable` moves, so a cached pass
+    /// or a waiver could not say what it was for.
+    fn numbers(&self) -> Option<Vec<u64>> {
+        let number = |part: &str| part.parse().ok().filter(|n: &u64| n.to_string() == part);
+        let numbers: Option<Vec<u64>> = self.version.split('.').map(number).collect();
+        numbers.filter(|n| matches!(n.len(), 2 | 3))
+    }
+}
+
+impl MsrvTest {
+    /// Every feature a `toolchain` has.
+    #[must_use]
+    pub fn assigned(&self) -> Vec<String> {
+        let lists = self.toolchain.iter().map(|t| t.features.as_slice());
+        lists.collect::<Vec<_>>().concat()
+    }
+
+    /// The features of the toolchains newer than `than`.
+    #[must_use]
+    pub fn assigned_after(&self, than: &MsrvToolchain) -> Vec<String> {
+        let newer = self
+            .toolchain
+            .iter()
+            .filter(|t| t.numbers() > than.numbers());
+        let lists = newer.map(|t| t.features.as_slice());
+        lists.collect::<Vec<_>>().concat()
+    }
+}
+
 /// `[rust]`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -750,6 +808,10 @@ pub struct RustConfig {
     /// lockfile, a fresh MSRV-aware resolution, or both.
     #[serde(default)]
     pub msrv: Msrv,
+    /// Opt-in: tests at the declared `rust-version`, and at newer toolchains
+    /// for the features that need one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msrv_test: Option<MsrvTest>,
     /// Opt-in: `cargo semver-checks` against the merge base.
     #[serde(default)]
     pub semver: bool,
@@ -871,6 +933,48 @@ impl RustConfig {
         Err(ConfigError::Invalid(format!("rust.coverage {why}")))
     }
 
+    fn validate_msrv_test(&self) -> Result<(), ConfigError> {
+        let Some(test) = &self.msrv_test else {
+            return Ok(());
+        };
+        let named = test.features.iter().flatten();
+        let named: Vec<&String> = named
+            .chain(test.toolchain.iter().flat_map(|t| &t.features))
+            .collect();
+        let mut versions = BTreeSet::new();
+        for toolchain in &test.toolchain {
+            let version = &toolchain.version;
+            let why = if toolchain.numbers().is_none() {
+                "is not a version such as `\"1.88\"` or `\"1.88.0\"`"
+            } else if !versions.insert(version) {
+                "is there twice"
+            } else if toolchain.features.is_empty() {
+                "has an empty `features`"
+            } else {
+                continue;
+            };
+            return Err(ConfigError::Invalid(format!(
+                "rust.msrv-test.toolchain {version:?} {why}"
+            )));
+        }
+        let twice = (1..named.len()).find(|&i| named[..i].contains(&named[i]));
+        if let Some(i) = twice {
+            return Err(ConfigError::Invalid(format!(
+                "rust.msrv-test names the feature {:?} twice: it is tested at the rust-version \
+                 or on one toolchain",
+                named[i]
+            )));
+        }
+        if !named.is_empty() && self.listed_scopes().len() > 1 {
+            return Err(ConfigError::Invalid(
+                "rust.msrv-test names features, which cannot say which rust.scope they are in, \
+                 and there is more than one"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_legs(&self) -> Result<(), ConfigError> {
         let mut scopes = self.listed_scopes();
         if scopes.is_empty() {
@@ -917,6 +1021,7 @@ impl RustConfig {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.validate_coverage()?;
+        self.validate_msrv_test()?;
         // Cargo splits `RUSTFLAGS` at spaces, so an entry holding one would
         // reach rustc as something other than what the file says.
         for flag in self.rustflags.iter().flatten() {
@@ -2293,6 +2398,67 @@ until = 2027-01-15
         assert!(!Msrv::Fresh.locked() && Msrv::Fresh.fresh());
         assert!(Msrv::Both.locked() && Msrv::Both.fresh());
         assert!(!Msrv::Off.locked() && !Msrv::Off.fresh());
+    }
+
+    #[test]
+    fn msrv_test_names_each_feature_once_and_each_toolchain_by_number() {
+        let parse = |body: &str| {
+            Config::parse(&format!("version = 1\n[rust]\n{body}"))
+                .map(|c| c.rust.unwrap().msrv_test)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(parse("msrv = true\n"), Ok(None));
+        assert_eq!(
+            parse("[rust.msrv-test]\n"),
+            Ok(Some(MsrvTest::default())),
+            "the section alone turns it on"
+        );
+        let toolchain = |version: &str, features: &str| {
+            format!(
+                "[[rust.msrv-test.toolchain]]\nversion = \"{version}\"\nfeatures = [{features}]\n"
+            )
+        };
+        let test = parse(&format!(
+            "[rust.msrv-test]\nfeatures = [\"wkt\"]\n{}{}{}",
+            toolchain("1.100", "\"h3\""),
+            toolchain("1.88", "\"geojson\""),
+            toolchain("1.88.1", "\"x\"")
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(test.assigned(), ["h3", "geojson", "x"]);
+        let after = |i: usize| test.assigned_after(&test.toolchain[i]);
+        assert!(after(0).is_empty(), "1.100 is newer than 1.88");
+        assert_eq!(after(1), ["h3", "x"]);
+        assert_eq!(after(2), ["h3"]);
+
+        let h3 = toolchain("1.94", "\"h3\"");
+        let scopes = "[[rust.scope]]\npath = \"a\"\n[[rust.scope]]\npath = \"b\"\n";
+        for (bad, why) in [
+            (toolchain("stable", "\"h3\""), "is not a version"),
+            (toolchain("1", "\"h3\""), "is not a version"),
+            (toolchain("1.+8", "\"h3\""), "is not a version"),
+            (toolchain("1.8.0.1", "\"h3\""), "is not a version"),
+            (toolchain("1.94", ""), "has an empty `features`"),
+            (
+                format!("{h3}{}", toolchain("1.94", "\"x\"")),
+                "is there twice",
+            ),
+            (
+                format!("{h3}{}", toolchain("1.95", "\"h3\"")),
+                "\"h3\" twice",
+            ),
+            (
+                format!("[rust.msrv-test]\nfeatures = [\"h3\"]\n{h3}"),
+                "\"h3\" twice",
+            ),
+            (format!("{h3}{scopes}"), "more than one"),
+            ("msrv-test = true\n".to_owned(), "invalid type"),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        assert!(parse(&format!("[rust.msrv-test]\n{scopes}")).is_ok());
     }
 
     #[test]

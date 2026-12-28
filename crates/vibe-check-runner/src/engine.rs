@@ -95,8 +95,8 @@
 //! 10. A blocking result with a live waiver → waived.
 //!
 //! Before any check starts, the Rust toolchain each planned Rust check's
-//! toolchain file names (or rustup's nightly, for `[rust] fmt = "nightly"`)
-//! is installed once, serially: left to the first use of
+//! toolchain file names (or rustup's nightly, for `[rust] fmt = "nightly"`),
+//! and each a `[[rust.msrv-test.toolchain]]` names, is installed once, serially: left to the first use of
 //! `cargo` in each check, rustup's component installs race one another on a
 //! fresh machine.
 //!
@@ -1684,6 +1684,8 @@ impl Engine {
                 Arg::ExcludeWithoutRustVersion => args.extend(
                     cargo_workspace::exclude_without_rust_version(&tree.join(&def.scope))?,
                 ),
+                // `resolve_members` replaced it before the step got here.
+                Arg::Members(_) => return Err("its packages were not resolved".to_owned()),
                 Arg::ProjectFile => {
                     args.push(project.ok_or("no project file")?.relative.to_string());
                 }
@@ -1823,6 +1825,52 @@ impl Engine {
         }
     }
 
+    /// `steps`, each with its place among them, and one with
+    /// [`Arg::Members`] repeated for each set of features its packages need.
+    ///
+    /// # Errors
+    /// Where cargo does not list the workspace's members, or the features
+    /// cannot be selected in them.
+    async fn resolve_members(
+        &self,
+        def: &CheckDef,
+        steps: &[Step],
+        tree: &Utf8Path,
+        temp: Option<&Utf8Path>,
+    ) -> Result<Vec<(usize, Step)>, String> {
+        let mut out = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let Some(select) = step.members() else {
+                out.push((index, step.clone()));
+                continue;
+            };
+            let unread = |why: String| {
+                format!(
+                    "cannot build `{}`: `cargo metadata` {why}, so the workspace's members are \
+                     not known",
+                    step.display()
+                )
+            };
+            let args = cargo_workspace::METADATA.map(ToOwned::to_owned);
+            let (plan, _) = self.step_plan(def, step, &args, tree, temp).await?;
+            let listed = match self.exec.run(&plan).await {
+                Ok(listed) if listed.succeeded() && !listed.truncated => listed,
+                Ok(listed) if listed.truncated => {
+                    return Err(unread("printed more than is read".to_owned()));
+                }
+                Ok(listed) => {
+                    let why = error_excerpt(&tail(&listed, OutputFormat::ExitCode));
+                    return Err(unread(format!("failed: {why}")));
+                }
+                Err(e) => return Err(unread(format!("did not run: {e}"))),
+            };
+            let runs = cargo_workspace::member_runs(&listed.stdout, select)
+                .map_err(|e| format!("cannot build `{}`: {e}", step.display()))?;
+            out.extend(runs.iter().map(|args| (index, step.with_members(args))));
+        }
+        Ok(out)
+    }
+
     /// [`Self::run_steps`], with `temp` as every step's temporary directory,
     /// or the caller's where there is none. The steps are the check's
     /// solution steps where the project file found in `tree` is a
@@ -1846,10 +1894,14 @@ impl Engine {
         } else {
             &def.steps
         };
+        let steps = match self.resolve_members(def, steps, tree, temp).await {
+            Ok(steps) => steps,
+            Err(e) => return StepsOutcome::error(e, String::new()),
+        };
         let base = self.prepared.merge_base.as_deref();
         let mut last: Option<ProcessOutput> = None;
         let mut passed = "passed".to_owned();
-        for (index, step) in steps.iter().enumerate() {
+        for (index, step) in &steps {
             if let Some(packages) = &step.doctests_of
                 && self.has_no_doctests(def, step, packages, tree, temp).await
             {
@@ -1942,7 +1994,7 @@ impl Engine {
                     incomplete: output.truncated || findings.len() >= parse::MAX_FINDINGS,
                     findings,
                     log: tail(&output, def.output),
-                    failed_at: Some((index, output.exit_code)),
+                    failed_at: Some((*index, output.exit_code)),
                 };
             }
             last = Some(output);
@@ -1968,7 +2020,9 @@ impl Engine {
             return StepsOutcome::error(
                 format!(
                     "`{}` exited 0, but its output was {}, so whether it found anything is unknown",
-                    steps.last().map_or_else(String::new, Step::display),
+                    steps
+                        .last()
+                        .map_or_else(String::new, |(_, step)| step.display()),
                     if output.truncated {
                         "cut off at the output cap"
                     } else {
@@ -2588,20 +2642,23 @@ enum RustToolchain {
     File(Utf8PathBuf),
     /// rustup's nightly, for a step run on [`NIGHTLY_TOOL`].
     Nightly,
+    /// The one of this version, for a step that runs `cargo +VERSION`
+    /// ([`Step::rust_version`]).
+    Version(String),
 }
 
 /// Install the Rust toolchain every planned Rust check runs on, once per
 /// toolchain and one at a time, before any check starts: the one its
 /// scope's toolchain file names, or rustup's nightly for a check whose steps
 /// run on [`NIGHTLY_TOOL`] (`[rust] fmt = "nightly"`), which never reads the
-/// file. Returns, per Rust check instance id, why its toolchain could not be
+/// file, and any version a step names (`rust.msrv-test#VERSION`). Returns, per Rust check instance id, why its toolchain could not be
 /// provisioned, and one notice per failed install.
 ///
 /// A scope no tracked toolchain file covers uses the default toolchain, and
 /// a `rustup` that is not installed means the toolchain is not rustup's to
 /// manage: neither is provisioned here, and the `cargo` probe reports a
-/// toolchain that does not work. Nightly is different: `cargo +nightly` is
-/// rustup's syntax, so without rustup the check cannot run, and says so.
+/// toolchain that does not work. Nightly and a named version are different:
+/// `cargo +nightly` is rustup's syntax, so without rustup the check cannot run, and says so.
 async fn provision_rust_toolchains(
     prepared: &Prepared,
     provisioner: &Provisioner,
@@ -2618,34 +2675,43 @@ async fn provision_rust_toolchains(
         if def.ecosystem != Ecosystem::Rust || prepared.skipped(def).is_some() {
             continue;
         }
-        let toolchain = if def.tools().contains(&NIGHTLY_TOOL) {
-            RustToolchain::Nightly
+        let mut toolchains = Vec::new();
+        if def.tools().contains(&NIGHTLY_TOOL) {
+            toolchains.push(RustToolchain::Nightly);
         } else if let Some(dir) = rust_toolchain_dir(&tracked, &def.scope) {
-            RustToolchain::File(dir)
-        } else {
-            continue;
-        };
-        let result = if let Some(known) = installed.get(&toolchain) {
-            known.clone()
-        } else {
-            let result =
-                install_rust_toolchain(prepared, provisioner, exec, mise_envs, timeout, &toolchain)
-                    .await;
-            if let Err(e) = &result {
-                notices.push(e.clone());
+            toolchains.push(RustToolchain::File(dir));
+        }
+        let versions = def.steps.iter().filter_map(Step::rust_version);
+        toolchains.extend(versions.map(|v| RustToolchain::Version(v.to_owned())));
+        for toolchain in toolchains {
+            let result = if let Some(known) = installed.get(&toolchain) {
+                known.clone()
+            } else {
+                let result = install_rust_toolchain(
+                    prepared,
+                    provisioner,
+                    exec,
+                    mise_envs,
+                    timeout,
+                    &toolchain,
+                )
+                .await;
+                if let Err(e) = &result {
+                    notices.push(e.clone());
+                }
+                installed.insert(toolchain, result.clone());
+                result
+            };
+            if let Err(e) = result {
+                errors.entry(def.instance_id()).or_insert(e);
             }
-            installed.insert(toolchain, result.clone());
-            result
-        };
-        if let Err(e) = result {
-            errors.insert(def.instance_id(), e);
         }
     }
     (errors, notices)
 }
 
-/// `rustup toolchain install`: in the toolchain file's directory, or for
-/// nightly with rustfmt at the repository root.
+/// `rustup toolchain install`: in the toolchain file's directory, or at the
+/// repository root for nightly with rustfmt and for a named version.
 async fn install_rust_toolchain(
     prepared: &Prepared,
     provisioner: &Provisioner,
@@ -2660,6 +2726,11 @@ async fn install_rust_toolchain(
         RustToolchain::Nightly => (
             NIGHTLY_TOOL,
             provisioner.rust_nightly_install(),
+            Utf8Path::new(""),
+        ),
+        RustToolchain::Version(version) => (
+            "cargo",
+            provisioner.rust_version_install(version),
             Utf8Path::new(""),
         ),
     };
@@ -2701,6 +2772,12 @@ async fn install_rust_toolchain(
             "did not start: rustup is not installed, and `[rust] fmt = \"nightly\"` runs \
              `cargo +nightly`, which needs it",
         )),
+        Err(ExecError::NotFound { .. }) if matches!(toolchain, RustToolchain::Version(_)) => {
+            Err(failed(
+                "did not start: rustup is not installed, and `[[rust.msrv-test.toolchain]]` runs \
+                 `cargo +VERSION`, which needs it",
+            ))
+        }
         Err(ExecError::NotFound { .. }) => {
             tracing::debug!("rustup is not installed; the Rust toolchain is not provisioned");
             Ok(())

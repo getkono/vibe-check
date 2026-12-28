@@ -1,6 +1,7 @@
 //! What the members of a Cargo workspace declare: a `rust-version`, for
-//! `rust.msrv`, their features, for a `[[rust.leg]]` ([`check_legs`]), and
-//! their names, for `rust.coverage` ([`check_coverage`]).
+//! `rust.msrv`, their features, for a `[[rust.leg]]` ([`check_legs`]) and
+//! `[rust.msrv-test]` ([`check_members`]), and their names, for
+//! `rust.coverage` ([`check_coverage`]).
 //!
 //! `rust.msrv` builds every member at the `rust-version` it declares, and
 //! cargo-hack refuses `--rust-version` outright on a member that declares
@@ -27,14 +28,15 @@
 //! Whether any member can have doctests ([`no_doctests`]) is not read from
 //! the manifests. There a member this reading misses would be a library whose
 //! doctests are dropped without a word, so cargo is asked for its own list of
-//! members and targets.
+//! members and targets. So it is for the packages `rust.msrv-test` names one by
+//! one ([`member_runs`]), where a missed member would go untested.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
-use vibe_check_core::catalogue::Packages;
+use vibe_check_core::catalogue::{MemberFeatures, Packages};
 use vibe_check_core::config::RustLeg;
 
 /// The largest manifest read; a larger one is an error.
@@ -112,7 +114,199 @@ pub fn no_doctests(metadata: &[u8], packages: &Packages) -> bool {
 struct Member {
     name: String,
     has_rust_version: bool,
-    features: BTreeSet<String>,
+    /// Each feature it declares, with what that feature turns on.
+    features: BTreeMap<String, Vec<String>>,
+}
+
+/// The part of `cargo metadata`'s output [`member_runs`] reads.
+#[derive(Deserialize)]
+struct Listed {
+    packages: Vec<ListedPackage>,
+}
+
+#[derive(Deserialize)]
+struct ListedPackage {
+    name: String,
+    /// `null` for a package that declares none.
+    #[serde(default)]
+    rust_version: Option<String>,
+    features: BTreeMap<String, Vec<String>>,
+}
+
+/// The features of `declared` that turn on one of `off`, those themselves
+/// included. What they turn on in another package (`other/feature`) is not
+/// followed: a feature name here stands for one of the package's own.
+fn turning_on<'a>(
+    declared: &'a BTreeMap<String, Vec<String>>,
+    off: &[String],
+) -> BTreeSet<&'a str> {
+    let mut found: BTreeSet<&str> = declared
+        .keys()
+        .filter(|f| off.contains(f))
+        .map(String::as_str)
+        .collect();
+    loop {
+        let before = found.len();
+        for (feature, on) in declared {
+            if on.iter().any(|e| own(e).is_some_and(|e| found.contains(e))) {
+                found.insert(feature);
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+/// The feature of the same package that `entry`, in a feature's list, turns
+/// on: `dependency/feature` also turns on the one an optional dependency
+/// has, and `dependency?/feature` and `dep:dependency` do not.
+fn own(entry: &str) -> Option<&str> {
+    match entry.split_once('/') {
+        Some((dependency, _)) => (!dependency.ends_with('?')).then_some(dependency),
+        None => (!entry.starts_with("dep:")).then_some(entry),
+    }
+}
+
+/// The arguments that turn on in `member` what `select` says.
+///
+/// # Errors
+/// Where a feature `select` names turns on one that must stay off.
+fn feature_args(member: &Member, select: &MemberFeatures) -> Result<Vec<String>, String> {
+    let declared = &member.features;
+    let off = turning_on(declared, &select.off);
+    let Some(on) = &select.on else {
+        if off.is_empty() {
+            return Ok(vec!["--all-features".to_owned()]);
+        }
+        let kept = declared.keys().filter(|f| !off.contains(f.as_str()));
+        return Ok(alone(kept.map(String::as_str).collect()));
+    };
+    let on: Vec<&str> = on
+        .iter()
+        .filter(|f| declared.contains_key(*f))
+        .map(String::as_str)
+        .collect();
+    if let Some(feature) = on.iter().find(|f| off.contains(*f)) {
+        return Err(format!(
+            "the feature `{feature}` of `{}` turns on one that rust.msrv-test gives a newer \
+             toolchain ({}); list it for that toolchain too",
+            member.name,
+            select.off.join(", ")
+        ));
+    }
+    if !off.contains("default") {
+        return Ok(if on.is_empty() {
+            Vec::new()
+        } else {
+            vec!["--features".to_owned(), on.join(",")]
+        });
+    }
+    // `default` itself has to go, so what it turns on is named instead.
+    let mut kept: BTreeSet<&str> = on.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut open = vec!["default"];
+    while let Some(feature) = open.pop() {
+        if !off.contains(feature) {
+            kept.insert(feature);
+        } else if seen.insert(feature) {
+            let entries = declared.get(feature).into_iter().flatten();
+            open.extend(
+                entries
+                    .filter_map(|e| own(e))
+                    .filter(|e| declared.contains_key(*e)),
+            );
+        }
+    }
+    Ok(alone(kept))
+}
+
+/// The arguments that turn on `features` and nothing else.
+fn alone(features: BTreeSet<&str>) -> Vec<String> {
+    let mut args = vec!["--no-default-features".to_owned()];
+    if !features.is_empty() {
+        let features: Vec<&str> = features.into_iter().collect();
+        args.extend(["--features".to_owned(), features.join(",")]);
+    }
+    args
+}
+
+/// The arguments of each run `select` takes: `-p NAME` for the members of the
+/// workspace that need the same features, then those features. `metadata` is
+/// what cargo prints for [`METADATA`], so no member cargo has is missed.
+///
+/// # Errors
+///
+/// Output that cannot be read, no member that declares a `rust-version` and is
+/// selected, or a named feature that turns on one that must stay off.
+pub fn member_runs(metadata: &[u8], select: &MemberFeatures) -> Result<Vec<Vec<String>>, String> {
+    let listed: Listed = serde_json::from_slice(metadata)
+        .map_err(|e| format!("cannot read what `cargo metadata` printed: {e}"))?;
+    let mut runs: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
+    for package in listed.packages {
+        let member = Member {
+            name: package.name,
+            has_rust_version: package.rust_version.is_some(),
+            features: package.features,
+        };
+        let mut on = select.on.iter().flatten();
+        let left_out = select.declaring && !on.any(|f| member.features.contains_key(f));
+        if member.has_rust_version && !left_out {
+            let features = feature_args(&member, select)?;
+            runs.entry(features).or_default().insert(member.name);
+        }
+    }
+    if runs.is_empty() {
+        return Err(if select.declaring {
+            "no workspace member that declares a rust-version has these features".to_owned()
+        } else {
+            "no workspace member declares a rust-version, so nothing would run".to_owned()
+        });
+    }
+    Ok(runs
+        .into_iter()
+        .map(|(features, names)| {
+            let packages = names.into_iter().flat_map(|n| ["-p".to_owned(), n]);
+            packages.chain(features).collect()
+        })
+        .collect())
+}
+
+/// Check that each feature `selects`, those of `[rust.msrv-test]`, name is
+/// declared by a member of the workspace rooted at `root` with a
+/// `rust-version`, on the terms of [`check_legs`], and turns on none that must
+/// stay off.
+///
+/// # Errors
+///
+/// [`SelectionError::Unknown`] for a feature that is not there,
+/// [`SelectionError::Unapplied`] for one that cannot be on by itself, and
+/// [`SelectionError::Unreadable`] where the members cannot be read.
+pub fn check_members<'a>(
+    root: &Utf8Path,
+    selects: impl Iterator<Item = &'a MemberFeatures>,
+) -> Result<(), SelectionError> {
+    let named = |s: &&MemberFeatures| s.on.as_ref().is_some_and(|on| !on.is_empty());
+    let mut selects = selects.filter(named).peekable();
+    if selects.peek().is_none() {
+        return Ok(());
+    }
+    let mut members = members(root).map_err(SelectionError::Unreadable)?;
+    members.retain(|m| m.has_rust_version);
+    for select in selects {
+        for feature in select.on.iter().flatten() {
+            if !members.iter().any(|m| m.features.contains_key(feature)) {
+                return Err(SelectionError::Unknown(format!(
+                    "rust.msrv-test names the feature `{feature}`, which no package that \
+                     declares a rust-version has"
+                )));
+            }
+        }
+        for member in &members {
+            feature_args(member, select).map_err(SelectionError::Unapplied)?;
+        }
+    }
+    Ok(())
 }
 
 /// `--exclude NAME` for each member of the workspace rooted at `root` that
@@ -225,7 +419,7 @@ pub fn check_legs<'a>(
         let mut declared = BTreeSet::new();
         for package in &leg.packages {
             let member = named(&members, &format!("rust.leg `{}`", leg.name), package)?;
-            declared.extend(&member.features);
+            declared.extend(member.features.keys());
         }
         if let Some(feature) = leg.features.iter().find(|f| !declared.contains(f)) {
             return Err(SelectionError::Unknown(format!(
@@ -307,10 +501,10 @@ fn resolver(root: &Utf8Path) -> Result<Resolver, String> {
     })
 }
 
-/// The features a manifest declares: its `[features]`, and one for each
-/// optional dependency no feature names as `dep:NAME`. A part of the wrong
-/// shape declares nothing; cargo refuses it.
-fn features(manifest: &toml::Table) -> BTreeSet<String> {
+/// The features a manifest declares, each with what it turns on: its
+/// `[features]`, and one for each optional dependency no feature names as
+/// `dep:NAME`. A part of the wrong shape declares nothing; cargo refuses it.
+fn features(manifest: &toml::Table) -> BTreeMap<String, Vec<String>> {
     let table = |parent: &toml::Table, key: &str| {
         parent
             .get(key)
@@ -336,8 +530,15 @@ fn features(manifest: &toml::Table) -> BTreeSet<String> {
             dep.get("optional").and_then(toml::Value::as_bool) == Some(true)
                 && !hidden.contains(name.as_str())
         })
-        .map(|(name, _)| name);
-    implicit.chain(explicit.keys().cloned()).collect()
+        .map(|(name, _)| (name, Vec::new()));
+    let explicit = explicit.iter().map(|(name, on)| {
+        let on = on.as_array().into_iter().flatten();
+        let on = on.filter_map(|v| v.as_str().map(ToOwned::to_owned));
+        (name.clone(), on.collect())
+    });
+    // One a feature list and an optional dependency both declare keeps the
+    // list.
+    implicit.chain(explicit).collect()
 }
 
 /// Every member of the workspace rooted at `root`: the root package, if
