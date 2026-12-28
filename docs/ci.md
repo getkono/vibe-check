@@ -119,6 +119,8 @@ treats as its own.
 
 A run saves the dependency cache only when all of these hold:
 
+- [`cache.save-dependencies`](configuration.md#cache) allows it: `"always"`,
+  the default, or `"default-branch"` on a run of the default branch.
 - vibe-check exited 0 or 1. Exit 2 means the configuration was rejected and
   nothing ran.
 - No check ended in ERROR, waived or not. A check that could not run built
@@ -135,7 +137,8 @@ So each set of inputs normally gets one entry per selection, written by the
 first run of it that meets them; a matrix split into N jobs keeps N entries.
 Concurrent first runs can each save one, and a pull request whose inputs
 differ from its base branch saves its own entry, which only that pull request
-and its later runs can restore. GitHub caps each repository's caches at 10 GB
+and its later runs can restore, unless `cache.save-dependencies` is
+`"default-branch"`. GitHub caps each repository's caches at 10 GB
 and evicts the least recently used entries beyond that, and any entry not
 read for 7 days. Entries for superseded lockfiles stop being restored once a
 newer one exists, so eviction takes them first. An entry saved before this
@@ -226,6 +229,7 @@ and their keys as JSON:
 ```json
 {
   "version": 1,
+  "save-dependencies": "always",
   "entries": [
     { "name": "...", "paths": ["..."], "key": "...", "restore-keys": ["..."] }
   ]
@@ -237,6 +241,8 @@ Restore each entry before the run (exact `key` first, then each of
 but not when one ended in ERROR (`--format json` reports each outcome): such a
 run built nothing worth restoring. A key that never changes keeps the first
 entry saved under it, so prefer the run-scoped scheme the action uses.
+`save-dependencies` repeats the configuration's `cache.save-dependencies`, for
+you to apply to every entry but `results`.
 Keys hash lockfiles, toolchain pins and the tool map, never the time. Set
 `VIBE_CHECK_CACHE_DIR` to the same directory for `ci cache-spec` and for `run`
 so the result cache lands where you cache it.

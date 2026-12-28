@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Serialize;
-use vibe_check_core::config::{Config, PackageManager};
+use vibe_check_core::config::{Config, PackageManager, SaveDependencies};
 
 use crate::tools::TOOLS_TOML;
 
@@ -30,9 +30,13 @@ pub struct CacheEntry {
 
 /// The whole specification.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct CacheSpec {
     /// Format version.
     pub version: u32,
+    /// Which runs may save every entry but `results`, from
+    /// `cache.save-dependencies`.
+    pub save_dependencies: SaveDependencies,
     /// Every cache, sorted by name.
     pub entries: Vec<CacheEntry>,
 }
@@ -207,6 +211,7 @@ pub fn spec(request: &SpecRequest<'_>) -> CacheSpec {
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     CacheSpec {
         version: 1,
+        save_dependencies: config.save_dependencies(),
         entries,
     }
 }
@@ -263,6 +268,19 @@ mod tests {
             js("version = 1\n[js]\n[[js.scope]]\npath = \"a\"\npackage-manager = \"npm\"\n").key,
             all_npm.key,
             "an override that leaves one manager keys like the section value"
+        );
+    }
+
+    #[test]
+    fn the_spec_carries_who_may_save_dependencies() {
+        let save = |config: &str| {
+            serde_json::to_value(build(config, "a")).unwrap()["save-dependencies"].clone()
+        };
+        assert_eq!(save("version = 1\n"), "always");
+        assert_eq!(save("version = 1\n[cache]\n"), "always");
+        assert_eq!(
+            save("version = 1\n[cache]\nsave-dependencies = \"default-branch\"\n"),
+            "default-branch"
         );
     }
 

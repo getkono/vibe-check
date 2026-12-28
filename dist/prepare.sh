@@ -83,6 +83,8 @@ if [ "$(printf '%s' "$deps" | jq 'length')" -gt 0 ]; then
   warm="${prefix}${digest}-${selection}-run"
   out "deps-key=${warm}${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
   out "deps-warm-prefix=${warm}"
+  # `cache.save-dependencies`: dist/save-decision.sh applies it.
+  out "deps-save=$(printf '%s' "$spec" | jq -r '.["save-dependencies"]')"
   out_lines deps-restore-keys "${warm}
 ${prefix}${digest}-
 ${prefix}"

@@ -22,6 +22,11 @@
 #   of the same checks that passed every rule above, so saving again would
 #   only spend budget on a duplicate.
 #
+# - `cache.save-dependencies` allows this ref: `always`, or `default-branch`
+#   on the default branch itself. A pull request's entry is one that only it
+#   can restore, so a repository short of budget may keep only the default
+#   branch's.
+#
 # Anything missing or unreadable is "do not save": a cache entry is never
 # written on a guess. That costs a cold next run, never a poisoned one. The
 # decision does not change the job's result, so this script always exits 0.
@@ -31,6 +36,9 @@
 #   EXIT_CODE          the binary's exit code, empty when it never ran.
 #   ERRORED, EXECUTED  the counts the binary appended to GITHUB_OUTPUT.
 #   MATCHED_KEY        the key the restore matched, empty on a miss.
+#   SAVE_POLICY        `cache.save-dependencies`, from the cache spec.
+#   REF                the ref this run is on (`refs/heads/master`).
+#   DEFAULT_BRANCH     the repository's default branch (`master`).
 #   WARM_PREFIX        the `<inputs>-<selection>-run` prefix prepare.sh resolved.
 # Output: `deps=true` or `deps=false` in GITHUB_OUTPUT.
 set -uo pipefail
@@ -40,6 +48,23 @@ decide() {
     echo "no dependency cache is configured"
     return 1
   fi
+  case "${SAVE_POLICY:-}" in
+    always) ;;
+    default-branch)
+      if [ -z "${DEFAULT_BRANCH:-}" ]; then
+        echo "cache.save-dependencies is default-branch, and the event names no default branch"
+        return 1
+      fi
+      if [ "${REF:-}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+        echo "cache.save-dependencies is default-branch, and this run is on ${REF:-no ref}, not ${DEFAULT_BRANCH}"
+        return 1
+      fi
+      ;;
+    *)
+      echo "the cache spec named no readable save policy ('${SAVE_POLICY:-}')"
+      return 1
+      ;;
+  esac
   case "${EXIT_CODE:-}" in
     0 | 1) ;;
     '')
