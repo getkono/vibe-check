@@ -2299,6 +2299,7 @@ group = "cargo"
         ids.dedup();
         let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
         known.push("rust.bench-build#<leg>".to_owned());
+        known.push("rust.msrv-test#<version>".to_owned());
         known.sort();
         assert_eq!(ids, known);
         // Each package manager and type checker contributes its own variant.
@@ -2594,7 +2595,12 @@ group = "cargo"
 
     /// The checks of `[rust]` with `keys`, by instance id.
     fn rust(keys: &str) -> BTreeMap<String, CheckDef> {
-        let text = format!("version = 1\n[rust]\nfeatures = \"default\"\n{keys}");
+        rust_with("default", keys)
+    }
+
+    /// [`rust`], with `rust.features` set to `features`.
+    fn rust_with(features: &str, keys: &str) -> BTreeMap<String, CheckDef> {
+        let text = format!("version = 1\n[rust]\nfeatures = \"{features}\"\n{keys}");
         build(&Config::parse(&text).unwrap())
             .into_iter()
             .map(|d| (d.instance_id(), d))
@@ -2635,6 +2641,88 @@ group = "cargo"
         let ids: Vec<&String> = defs.keys().filter(|id| !id.starts_with("repo")).collect();
         assert!(ids.contains(&&"rust.clippy#fault".to_owned()), "{ids:?}");
         assert!(!ids.iter().any(|id| id.starts_with("rust.test")), "{ids:?}");
+    }
+
+    /// `[rust.msrv-test]` with two newer toolchains.
+    const MSRV_TEST: &str = "[rust.msrv-test]\nfeatures = [\"wkt\", \"gpx\"]\n\
+        [[rust.msrv-test.toolchain]]\nversion = \"1.88\"\nfeatures = [\"geojson\"]\n\
+        [[rust.msrv-test.toolchain]]\nversion = \"1.94\"\nfeatures = [\"h3\"]\n";
+
+    #[test]
+    fn msrv_test_adds_a_check_for_each_toolchain() {
+        for runner in ["nextest", "cargo", "none"] {
+            let keys = format!("test = \"{runner}\"\ntest-leaks = [\"a-*\"]\n");
+            let without = rust(&keys);
+            let mut with = rust(&format!("{keys}{MSRV_TEST}"));
+            for (id, line, version) in [
+                (
+                    "rust.msrv-test",
+                    "cargo hack test --rust-version --locked \
+                     {members: default features and wkt,gpx, without geojson,h3}",
+                    None,
+                ),
+                (
+                    "rust.msrv-test#1.88",
+                    "cargo +1.88 hack test --locked \
+                     {members with these: default features and geojson, without h3}",
+                    Some("1.88"),
+                ),
+                (
+                    "rust.msrv-test#1.94",
+                    "cargo +1.94 hack test --locked \
+                     {members with these: default features and h3}",
+                    Some("1.94"),
+                ),
+            ] {
+                let def = with.remove(id).unwrap();
+                assert_eq!(def.steps.len(), 1);
+                assert_eq!(def.steps[0].display(), line);
+                assert_eq!(def.steps[0].rust_version(), version);
+                assert_eq!(def.output, OutputFormat::RustTests);
+                assert_eq!(def.exclusive.as_deref(), Some("cargo"));
+                assert_eq!(def.inputs, Inputs::Repository);
+                assert!(def.private_temp);
+                assert_eq!(def.test_leaks, ["a-*"]);
+            }
+            assert_eq!(with, without, "it changes no other check");
+        }
+    }
+
+    #[test]
+    fn msrv_test_without_features_takes_those_of_the_section() {
+        for (features, shown) in [("all", "all features"), ("default", "default features")] {
+            let defs = rust_with(features, "[rust.msrv-test]\n");
+            assert_eq!(
+                defs["rust.msrv-test"].steps[0].display(),
+                format!("cargo hack test --rust-version --locked {{members: {shown}}}")
+            );
+        }
+    }
+
+    #[test]
+    fn the_msrv_builds_leave_out_only_what_a_newer_toolchain_has() {
+        let msrv = |features: &str, keys: &str| {
+            let mut defs = rust_with(features, &format!("msrv = \"both\"\n{keys}"));
+            let fresh = defs.remove("rust.msrv-fresh").unwrap();
+            let locked = defs.remove("rust.msrv").unwrap();
+            assert_eq!(fresh.steps.last(), locked.steps.last());
+            locked
+        };
+        let plain = msrv("all", "");
+        assert_eq!(
+            msrv("all", "[rust.msrv-test]\nfeatures = [\"wkt\"]\n"),
+            plain
+        );
+        for (features, shown) in [("all", "all features"), ("default", "default features")] {
+            let def = msrv(features, MSRV_TEST);
+            assert_eq!(
+                def.steps[0].display(),
+                format!(
+                    "cargo hack check --rust-version --locked \
+                     {{members: {shown}, without geojson,h3}} --message-format=json"
+                )
+            );
+        }
     }
 
     #[test]

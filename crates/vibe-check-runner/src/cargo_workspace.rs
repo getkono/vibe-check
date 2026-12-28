@@ -1486,6 +1486,121 @@ mod tests {
         }
     }
 
+    fn select(on: Option<&[&str]>, off: &[&str], declaring: bool) -> MemberFeatures {
+        let owned = |list: &[&str]| list.iter().map(|&f| f.to_owned()).collect();
+        MemberFeatures {
+            on: on.map(owned),
+            off: owned(off),
+            declaring,
+        }
+    }
+
+    #[test]
+    fn each_member_runs_with_its_own_features_and_never_one_that_is_off() {
+        let metadata = serde_json::json!({ "packages": [
+            { "name": "geo", "rust_version": "1.85", "features": {
+                "default": ["std", "full", "serde?/std"], "std": [], "wkt": [],
+                "full": ["geojson", "kml"], "kml": ["dep:kml"],
+                "geojson": ["dep:geojson"], "deep": ["geojson/x"], "weak": ["geojson?/x"],
+            } },
+            { "name": "a", "rust_version": "1.80", "features": { "std": [], "wkt": [] } },
+            { "name": "b", "rust_version": "1.80", "features": {} },
+            { "name": "ffi", "rust_version": null, "features": { "geojson": [] } },
+        ] });
+        let metadata = serde_json::to_vec(&metadata).unwrap();
+        let runs = |select: &MemberFeatures| {
+            member_runs(&metadata, select).map(|runs| {
+                let runs = runs.iter().map(|args| args.join(" "));
+                runs.collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            runs(&select(None, &[], false)).unwrap(),
+            ["-p a -p b -p geo --all-features"]
+        );
+        assert_eq!(
+            runs(&select(None, &["geojson"], false)).unwrap(),
+            [
+                "-p a -p b --all-features",
+                "-p geo --no-default-features --features kml,std,weak,wkt"
+            ]
+        );
+        // The default features stay on where they turn on nothing that is off.
+        assert_eq!(
+            runs(&select(Some(&["wkt"]), &["deep"], false)).unwrap(),
+            ["-p b", "-p a -p geo --features wkt"]
+        );
+        assert_eq!(
+            runs(&select(Some(&["wkt"]), &["geojson"], false)).unwrap(),
+            [
+                "-p b",
+                "-p a --features wkt",
+                "-p geo --no-default-features --features kml,std,wkt"
+            ]
+        );
+        assert_eq!(
+            runs(&select(Some(&["geojson"]), &[], true)).unwrap(),
+            ["-p geo --features geojson"]
+        );
+        for named in ["geojson", "full", "deep"] {
+            let err = runs(&select(Some(&[named]), &["geojson"], false)).unwrap_err();
+            assert!(
+                err.contains(&format!("the feature `{named}` of `geo`")),
+                "{err}"
+            );
+        }
+        let err = runs(&select(Some(&["nope"]), &[], true)).unwrap_err();
+        assert!(err.contains("has these features"), "{err}");
+
+        // What cargo did not say is not taken for an empty workspace.
+        for text in [
+            "",
+            "{}",
+            "{\"packages\":[{\"name\":\"a\"}]}",
+            "{\"packages\":[]}",
+        ] {
+            assert!(member_runs(text.as_bytes(), &select(None, &[], false)).is_err());
+        }
+    }
+
+    #[test]
+    fn features_named_for_the_msrv_are_checked_against_the_manifests() {
+        let dir = tree(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"a\", \"ffi\"]\n"),
+            (
+                "a/Cargo.toml",
+                "[package]\nname = \"a\"\nrust-version = \"1.80\"\n[features]\n\
+                 wkt = []\nfull = [\"h3\"]\n[dependencies]\nh3 = { version = \"1\", optional = true }\n",
+            ),
+            (
+                "ffi/Cargo.toml",
+                "[package]\nname = \"ffi\"\n[features]\nraw = []\n",
+            ),
+        ]);
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let check = |s: MemberFeatures| check_members(root, [s].iter());
+        assert_eq!(check(select(Some(&["wkt"]), &["h3"], false)), Ok(()));
+        assert_eq!(check(select(Some(&["h3"]), &[], true)), Ok(()));
+        // `raw` is declared, but only where no rust-version is.
+        for unknown in ["nope", "raw", "a/wkt"] {
+            let err = check(select(Some(&[unknown]), &[], false)).unwrap_err();
+            assert!(
+                matches!(&err, SelectionError::Unknown(why) if why.contains(unknown)),
+                "{err:?}"
+            );
+        }
+        let err = check(select(Some(&["full"]), &["h3"], false)).unwrap_err();
+        assert!(matches!(err, SelectionError::Unapplied(_)), "{err:?}");
+        // Nothing named, nothing read.
+        let nowhere = Utf8Path::new("/nonexistent");
+        assert_eq!(
+            check_members(nowhere, [select(None, &[], false)].iter()),
+            Ok(())
+        );
+        let err = check_members(nowhere, [select(Some(&["x"]), &[], false)].iter());
+        assert!(matches!(err, Err(SelectionError::Unreadable(_))), "{err:?}");
+    }
+
     #[test]
     fn wildcards_match_within_a_name() {
         assert!(wildcard("*", "anything"));

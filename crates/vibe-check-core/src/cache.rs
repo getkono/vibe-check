@@ -156,6 +156,28 @@ mod tests {
         assert_ne!(Some(base), key(&narrower, &inputs("a")));
     }
 
+    #[test]
+    fn the_key_moves_with_the_msrv_toolchains_and_features() {
+        let config = "version = 1\n[rust]\nmsrv = true\n[rust.msrv-test]\n\
+                      features = [\"wkt\"]\n[[rust.msrv-test.toolchain]]\n\
+                      version = \"1.88\"\nfeatures = [\"geojson\"]\n";
+        let keyed = |id: &str, config: &str| key(&def(id, config), &inputs("a")).unwrap();
+        for (id, from, to) in [
+            ("rust.msrv-test", "\"wkt\"", "\"wkt\", \"gpx\""),
+            ("rust.msrv-test", "\"geojson\"", "\"h3\""),
+            ("rust.msrv", "\"geojson\"", "\"h3\""),
+            ("rust.msrv-test#1.88", "\"geojson\"", "\"h3\""),
+        ] {
+            let changed = config.replace(from, to);
+            assert_ne!(keyed(id, config), keyed(id, &changed), "{id}: {to}");
+        }
+        let raised = config.replace("1.88", "1.89");
+        assert_ne!(
+            keyed("rust.msrv-test#1.88", config),
+            keyed("rust.msrv-test#1.89", &raised)
+        );
+    }
+
     /// The key over a tracked tree, with its files selected the way the
     /// engine selects them: every tracked path the check's inputs match.
     fn key_over(def: &CheckDef, tree: &[(&str, &str)]) -> Option<String> {

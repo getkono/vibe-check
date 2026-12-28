@@ -273,3 +273,29 @@ fn a_fresh_baseline_resolves_in_a_copy_of_the_merge_base() {
         assert!(dir.contains("/tree with "), "{dir}");
     }
 }
+
+#[test]
+fn members_cargo_cannot_list_block_without_running() {
+    let toolchain = "true\n[[rust.msrv-test.toolchain]]\nversion = \"1.88\"\n\
+                     features = [\"core\"]";
+    for check in ["rust.msrv", "rust.msrv-test"] {
+        let mut f = Fixture::with(toolchain, check, &[("core", Some("1.80"))]);
+        f.repo.write(
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\nrust-version = \"1.80\"\n\
+             [features]\ncore = []\n",
+        );
+        f.repo.commit("feat: a feature");
+        // The stub prints nothing for `cargo metadata`.
+        let result = f.run();
+        assert_eq!(result.outcome, Outcome::Error, "{result:#?}");
+        assert!(
+            result
+                .summary
+                .contains("cannot read what `cargo metadata` printed"),
+            "{}",
+            result.summary
+        );
+        assert_eq!(f.hack_runs(), Vec::<String>::new());
+    }
+}

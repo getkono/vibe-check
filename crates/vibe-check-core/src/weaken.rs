@@ -458,6 +458,39 @@ mod tests {
     }
 
     #[test]
+    fn testing_less_at_the_msrv_is_surfaced() {
+        let toolchain = "[[rust.msrv-test.toolchain]]\nversion = \"1.88\"\n\
+                         features = [\"geojson\", \"kml\"]\n";
+        let off = "version = 1\n[rust]\nmsrv = true\n";
+        let base = format!("{off}[rust.msrv-test]\nfeatures = [\"wkt\", \"gpx\"]\n");
+        let on = format!("{base}{toolchain}");
+
+        // The whole section, or the toolchain and its features.
+        assert_eq!(kinds(&base, off), ["check-disabled"]);
+        assert!(kinds(off, &base).is_empty());
+        let gone = (
+            "check-disabled".to_owned(),
+            "`rust.msrv-test#1.88` runs on the merge base and not here".to_owned(),
+        );
+        assert_eq!(details(&on, &base)[0], gone);
+        // Raised: the features are no longer tested at the version they had.
+        assert_eq!(details(&on, &on.replace("1.88", "1.94")), [gone]);
+        // A feature no longer tested.
+        assert_eq!(kinds(&on, &on.replace(", \"gpx\"", "")), ["check-changed"]);
+        // One the toolchain no longer has, which the rust-version builds then
+        // turn on, so they change too.
+        let dropped = kinds(&on, &on.replace(", \"kml\"", ""));
+        assert_eq!(dropped, ["check-changed"; 3]);
+        // One moved from the rust-version to a newer toolchain.
+        let moved = on
+            .replace(", \"gpx\"", "")
+            .replace("\"kml\"", "\"kml\", \"gpx\"");
+        assert_eq!(kinds(&on, &moved), ["check-changed"; 3]);
+        // `rust.msrv` builds less once a toolchain has a feature.
+        assert_eq!(kinds(off, &on), ["check-changed"]);
+    }
+
+    #[test]
     fn passing_a_host_variable_is_surfaced_and_its_value_is_not() {
         let base = "version = 1\n[env]\npass = [\"FFMPEG_DIR\"]\n";
         let head = "version = 1\n[env]\npass = [\"FFMPEG_DIR\", \"PKG_CONFIG_PATH\"]\n\

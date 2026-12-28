@@ -837,7 +837,7 @@ pub struct RustConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustflags: Option<Vec<String>>,
     /// Names a test must not leave in its temporary directory, as patterns
-    /// (`*` any text, `?` one character): `rust.test` and `rust.coverage` fail
+    /// (`*` any text, `?` one character): the checks that run tests fail
     /// on a top-level entry one matches, after their tests passed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_leaks: Vec<String>,

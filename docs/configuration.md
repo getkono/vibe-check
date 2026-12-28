@@ -109,9 +109,10 @@ until = 2027-01-15
 - **Weakening is reported.** The file is read from the pull request's head, so
   a pull request can change its own checks. Every check disabled, waiver added,
   baseline widened, ecosystem ignored, compiler flag or leftover pattern
-  dropped, coverage measured over fewer packages or other files, repository
-  command limited to fewer platforms, or host variable passed through relative
-  to the merge base is listed in the report.
+  dropped, coverage measured over fewer packages or other files, feature or
+  toolchain changed in the tests at the MSRV, repository command limited to
+  fewer platforms, or host variable passed through relative to the merge base
+  is listed in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
@@ -177,7 +178,8 @@ Every key is optional once the section exists.
 | `rust.docs` | bool | `true` | `rust.docs`: rustdoc with warnings denied. |
 | `rust.deny` | bool | `true` | `rust.deny`: `cargo deny --workspace check bans licenses sources`. |
 | `rust.advisories` | bool | `true` | `rust.advisories`: `cargo deny --workspace check advisories`. Baselined by default. |
-| `rust.msrv` | `false`, `"locked"`, `"fresh"`, `"both"` (`true` = `"locked"`) | `false` | Builds each member's library and binaries, with `rust.features`, at the `rust-version` it declares (`cargo hack check --rust-version`). Tests, benches and examples are not built. A member that declares no `rust-version` (directly or as `rust-version.workspace = true`) is skipped; a scope where no member declares one, or whose member manifests cannot be read, is an error. `"locked"` runs `rust.msrv`, against the committed `Cargo.lock`. `"fresh"` runs `rust.msrv-fresh`, against what a downstream user of a published crate resolves: in a throwaway copy of the tree (tracked files with uncommitted edits, and untracked files that are not ignored), `cargo generate-lockfile` resolves afresh with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` (MSRV-aware, cargo 1.84 or later), then builds against that lockfile. The committed `Cargo.lock` is never touched, a failed resolution blocks, and since the registry moves under an unchanged tree a pass is never cached. `"both"` runs both checks. |
+| `rust.msrv` | `false`, `"locked"`, `"fresh"`, `"both"` (`true` = `"locked"`) | `false` | Builds each member's library and binaries, with `rust.features`, at the `rust-version` it declares (`cargo hack check --rust-version`). Tests, benches and examples are not built; [`rust.msrv-test`](#tests-at-the-msrv) runs the tests, and features it gives a newer toolchain are left out here. A member that declares no `rust-version` (directly or as `rust-version.workspace = true`) is skipped; a scope where no member declares one, or whose member manifests cannot be read, is an error. `"locked"` runs `rust.msrv`, against the committed `Cargo.lock`. `"fresh"` runs `rust.msrv-fresh`, against what a downstream user of a published crate resolves: in a throwaway copy of the tree (tracked files with uncommitted edits, and untracked files that are not ignored), `cargo generate-lockfile` resolves afresh with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` (MSRV-aware, cargo 1.84 or later), then builds against that lockfile. The committed `Cargo.lock` is never touched, a failed resolution blocks, and since the registry moves under an unchanged tree a pass is never cached. `"both"` runs both checks. |
+| `rust.msrv-test` | table | absent | `rust.msrv-test`: runs the tests at the `rust-version` each package declares, and features that need a newer toolchain on that toolchain; see [Tests at the MSRV](#tests-at-the-msrv). |
 | `rust.semver` | bool | `false` | `rust.semver`: `cargo semver-checks` against the merge base. |
 | `rust.powerset` | bool or `"each-feature"` | `false` | `rust.powerset`: every feature combination builds (`cargo hack check --feature-powerset`), libraries and binaries only. `"each-feature"` instead builds with no features, with each feature alone, and with all of them (`cargo hack check --each-feature`). The full powerset doubles with every feature, and this grows by one build for each. Dev-dependencies stay in resolution (no `--no-dev-deps`, which rewrites `Cargo.toml` while the check runs); under feature resolver 2, the default from edition 2021, they enable no feature in these builds. |
 | `rust.coverage` | integer 0–100, or a table | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. The table form measures chosen packages or leaves files out; see [Coverage](#coverage). |
@@ -203,6 +205,72 @@ so a check never rewrites `Cargo.lock`. A lockfile that does not match the
 manifests fails the check, and so does a missing one: run
 `cargo update --workspace` (`cargo generate-lockfile` where there is none) and
 commit `Cargo.lock`, for a library too. The failing check's summary says so.
+
+### Tests at the MSRV
+
+`rust.msrv` builds what a crate's users build, and no tests, because tests and
+dev-dependencies may need a newer toolchain. A repository that promises its
+tests pass at the `rust-version` too can run them there:
+
+```toml
+[rust]
+msrv = true
+
+[rust.msrv-test]
+features = ["serde", "wkt"]
+
+[[rust.msrv-test.toolchain]]
+version = "1.88"
+features = ["geojson"]
+```
+
+This adds `rust.msrv-test`, which runs `cargo test` for each package at its own
+`rust-version` with its default features, `serde` and `wkt`, and
+`rust.msrv-test#1.88`, which runs it on Rust 1.88 with the default features and
+`geojson`, for the packages that declare `geojson`. The section alone, with no
+keys, is enough to turn the check on, whatever `rust.msrv` is.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `rust.msrv-test.features` | list of strings | what `rust.features` turns on, without those a `toolchain` has | The features on at the `rust-version`, besides the default ones. A package that does not declare one is tested without it. |
+| `rust.msrv-test.toolchain` | array of tables | `[]` | Features that need a newer toolchain. |
+| `rust.msrv-test.toolchain.version` | string | required | The toolchain, by number: `"1.88"` or `"1.88.0"`. Ends the check's id. |
+| `rust.msrv-test.toolchain.features` | list of strings | required | The features turned on there, besides the default ones. |
+
+- A feature with a newer toolchain is off at the `rust-version`, in
+  `rust.msrv-test` and in the `rust.msrv` and `rust.msrv-fresh` builds. So is
+  each feature of the same package that turns it on. Where `default` is one of
+  those, the package runs with `--no-default-features` and the other features
+  `default` turns on; what `default` turns on in a dependency directly
+  (`dep:name`, `name/feature`) is then off. A toolchain leaves out the features
+  of the toolchains newer than itself in the same way.
+- What a feature turns on in another package of the workspace is not followed:
+  if `app` has `maps = ["geo/geojson"]`, list `maps` for the toolchain too. The
+  same goes for a package that depends on another with such a feature on.
+- The tests run with cargo's own runner, unit tests, integration tests and
+  doctests alike, even with `rust.test = "nextest"` or `"none"`: cargo-nextest
+  would build with the current cargo and only the older rustc.
+- vibe-check installs each `toolchain` with rustup before checks start
+  (`rustup toolchain install VERSION --profile minimal`). One that cannot be
+  installed, or a missing rustup, is an error for its check. cargo-hack installs
+  the `rust-version` ones when the check runs.
+- vibe-check exits 2 when a named feature is declared by no package that
+  declares a `rust-version`, when one is named twice, when one turns on a
+  feature that has a newer toolchain than the one it is named for, or when
+  features are named beside more than one `rust.scope`. As for a
+  [leg](#feature-legs), a member cargo adds by itself has to be listed in
+  `workspace.members` before its features can be named.
+- Packages that declare no `rust-version` are skipped, and a scope where none
+  declares one is an error. Packages that need different features run one after
+  another, and the first failure ends the check.
+- `rust.rustflags` and `rust.test-leaks` apply. A waiver or baseline for
+  `rust.msrv-test` does not cover `rust.msrv-test#1.88`; name each.
+- Versions and features are part of the result-cache keys.
+
+Removing the section, a toolchain or a feature, or raising a toolchain's
+version, relative to the merge base is reported as [weakening](#rules). So is
+any other change to a check's features or version, whether or not it tests more.
+Raising a package's `rust-version` in `Cargo.toml` is not.
 
 ### Coverage
 
@@ -339,7 +407,7 @@ Removing a leg, a package, feature or check from one, or its
 
 ### Temporary files
 
-`rust.test` and `rust.coverage` each run with a temporary directory of their
+`rust.test`, `rust.msrv-test` and `rust.coverage` each run with a temporary directory of their
 own: vibe-check creates it inside the caller's, points `TMPDIR`, `TMP` and
 `TEMP` at it, and removes it when the check ends, whether it passed or not. So
 what a test forgets to delete does not pile up on the machine.
@@ -370,8 +438,8 @@ machine cannot fail it.
 - A pattern matches a whole name, case included: `*` is any text and `?` is one
   character. An empty pattern, or one holding `/`, `\`, `[`, `]`, `{` or `}`, is
   an error. `*` also matches what cargo and other tools leave there.
-- The patterns apply to `rust.test` with either runner and to `rust.coverage`,
-  in every scope, and are part of their result-cache key.
+- The patterns apply to `rust.test` with either runner, to `rust.msrv-test` and
+  to `rust.coverage`, in every scope, and are part of their result-cache key.
 - Tests that failed are reported as they are, without looking for leftovers.
 - Beside the key, it is an error to set or unset (`TMPDIR = false`) `TMPDIR`,
   `TMP` or `TEMP` in mise's `[env]`, or to set one with `force = true` in the

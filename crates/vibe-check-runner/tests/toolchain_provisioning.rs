@@ -65,11 +65,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(toolchain_file: bool) -> Self {
+        Self::with(toolchain_file, CONFIG)
+    }
+
+    fn with(toolchain_file: bool, config: &str) -> Self {
         let mut repo = TestRepo::init();
-        repo.write("vibe-check.toml", CONFIG);
+        repo.write("vibe-check.toml", config);
         repo.write(
             "Cargo.toml",
-            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             rust-version = \"1.85\"\n[features]\nh3 = []\n",
         );
         repo.write("src/lib.rs", "pub fn f() {}\n");
         if toolchain_file {
@@ -227,4 +232,73 @@ exit 0"#,
         "no toolchain file, nothing provisioned: {:#?}",
         f.log()
     );
+}
+
+/// Tests of a feature that needs a newer toolchain, beside the default checks.
+fn newer() -> String {
+    format!("{CONFIG}[[rust.msrv-test.toolchain]]\nversion = \"1.94\"\nfeatures = [\"h3\"]\n")
+}
+
+/// The checks of [`newer`], over a cargo that lists the fixture's package.
+fn newer_fixture() -> Fixture {
+    let f = Fixture::with(true, &newer());
+    f.stubs.add("cargo-hack", "echo \"cargo-hack 0.0.0-stub\"");
+    let metadata = r#"{"packages":[{"name":"a","rust_version":"1.85","features":{"h3":[]}}]}"#;
+    f.stubs.add(
+        "cargo",
+        &format!(
+            "[ \"$1\" = metadata ] && echo '{metadata}' && exit 0\n{}",
+            cargo(f.state())
+        ),
+    );
+    f
+}
+
+#[test]
+fn a_newer_toolchain_for_a_feature_is_installed_before_any_check_starts() {
+    let f = newer_fixture();
+    let report = f.run();
+    for (id, outcome) in outcomes(&report) {
+        assert_eq!(outcome, Outcome::Pass, "{id}: {report:#?}");
+    }
+    let log = f.log();
+    let install = "rustup toolchain install 1.94 --profile minimal --no-self-update";
+    let installs: Vec<&String> = log.iter().filter(|l| l.starts_with("rustup ")).collect();
+    assert_eq!(
+        installs,
+        ["rustup toolchain install --no-self-update", install],
+        "{log:#?}"
+    );
+    assert!(log[1] == install, "installed first: {log:#?}");
+    let run = "cargo +1.94 hack test --locked -p a --features h3".to_owned();
+    assert!(log.contains(&run), "{log:#?}");
+}
+
+#[test]
+fn a_newer_toolchain_that_cannot_be_installed_blocks_its_own_check_alone() {
+    for (rustup, why) in [
+        (
+            Some("[ \"$3\" = 1.94 ] && exit 1\nexit 0"),
+            "failed (exit 1)",
+        ),
+        (None, "rustup is not installed"),
+    ] {
+        let f = newer_fixture();
+        // The toolchain file's install is stubbed as done.
+        std::fs::write(f.state().join("installed"), "").unwrap();
+        match rustup {
+            Some(body) => f.stubs.add("rustup", body),
+            None => std::fs::remove_file(f.stubs.dir().join("rustup")).unwrap(),
+        }
+        let report = f.run();
+        for result in &report.results {
+            let expected = if result.id == "rust.msrv-test#1.94" {
+                assert!(result.summary.contains(why), "{}", result.summary);
+                Outcome::Error
+            } else {
+                Outcome::Pass
+            };
+            assert_eq!(result.outcome, expected, "{}: {report:#?}", result.id);
+        }
+    }
 }

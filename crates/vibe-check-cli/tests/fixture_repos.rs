@@ -4021,3 +4021,138 @@ fn schema_tools_and_cache_spec_print_json() {
         );
     }
 }
+
+/// The Rust checks of the MSRV fixture, before its `[rust.msrv-test]`.
+fn msrv_config(test: &str) -> String {
+    format!(
+        "{TYPOS_ONLY}[rust]\nfmt = false\nclippy = false\ntest = \"none\"\ndocs = false\n\
+         deny = false\nadvisories = false\nmsrv = true\n{test}"
+    )
+}
+
+/// A `toolchain` entry giving `h3` Rust 1.94.
+const H3_TOOLCHAIN: &str =
+    "[[rust.msrv-test.toolchain]]\nversion = \"1.94\"\nfeatures = [\"h3\"]\n";
+
+/// A crate whose `rust-version` is 1.85 and whose `h3` needs 1.94, with a
+/// cargo that runs the real one as if it were each version: `new_api` exists
+/// only on 1.94 or later.
+fn msrv_fixture(test: &str) -> Fixture {
+    let mut f = Fixture::new(&msrv_config(test));
+    f.repo.write(".gitignore", "target\n");
+    f.repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         rust-version = \"1.85\"\n\n[features]\ndefault = [\"std\"]\nstd = []\nwkt = []\n\
+         h3 = []\n\n[workspace]\n",
+    );
+    f.repo
+        .write("Cargo.lock", STALE_LOCK.replace("0.0.9", "0.1.0"));
+    f.repo.write(
+        "src/lib.rs",
+        "#![allow(unexpected_cfgs)]\n#[cfg(rust_1_94)]\npub fn new_api() {}\n\
+         #[cfg(feature = \"h3\")]\npub fn h3() { new_api() }\n\
+         #[cfg(all(test, feature = \"wkt\"))]\n#[test]\nfn wkt() {}\n",
+    );
+    f.repo.commit("feat: a crate with a floor");
+    f.stubs.add(
+        "cargo",
+        &format!(
+            "echo \"$*\" >> \"$(dirname \"$0\")/cargo.log\"\n\
+             case \"$1\" in\n\
+             +1.94) RUSTFLAGS='--cfg rust_1_94' ; export RUSTFLAGS ; shift ;;\n\
+             esac\n\
+             if [ \"$1\" = hack ]; then\n\
+             shift\n\
+             verb=$1 ; shift\n\
+             [ \"$1\" = --rust-version ] && shift\n\
+             if [ \"$1\" = --workspace ]; then shift ; fi\n\
+             set -- \"$verb\" \"$@\"\n\
+             fi\n\
+             PATH=\"{}:$PATH\" exec {} \"$@\"",
+            Utf8Path::new(env!("CARGO")).parent().unwrap(),
+            env!("CARGO"),
+        ),
+    );
+    f.stubs.add("cargo-hack", "echo 'cargo-hack 0.0.0-stub'");
+    f.stubs.add("rustup", "exit 0");
+    f
+}
+
+/// Adds a test that uses the newer API to `f`.
+fn test_the_newer_api(f: &mut Fixture) {
+    f.repo
+        .write("tests/new.rs", "#[test]\nfn new() { fixture::new_api() }\n");
+    f.repo.commit("test: the new API");
+}
+
+fn run_msrv(f: &Fixture) -> Output {
+    let env = [("CARGO_NET_OFFLINE", "true")];
+    f.run_with(&["--format", "json", "--check", "rust"], &env)
+}
+
+#[test]
+fn a_test_that_needs_more_than_the_msrv_fails_only_where_tests_run_there() {
+    let features = "[rust.msrv-test]\nfeatures = [\"wkt\"]\n";
+    let on = format!("{features}{H3_TOOLCHAIN}");
+    // Without a toolchain for it, `rust.msrv` would build `h3` at the
+    // rust-version, so this one builds the default features.
+    let mut off = msrv_fixture("features = \"default\"\n");
+    test_the_newer_api(&mut off);
+    let out = run_msrv(&off);
+    assert_eq!(outcome_of(&out, "rust.msrv"), "pass", "{}", stdout(&out));
+
+    let mut f = msrv_fixture(&on);
+    let out = run_msrv(&f);
+    for id in ["rust.msrv", "rust.msrv-test", "rust.msrv-test#1.94"] {
+        assert_eq!(outcome_of(&out, id), "pass", "{id}: {}", stdout(&out));
+    }
+    let log = std::fs::read_to_string(f.stubs.dir().join("cargo.log")).unwrap();
+    for line in [
+        "hack check --rust-version --locked -p fixture --no-default-features \
+         --features default,std,wkt --message-format=json",
+        "hack test --rust-version --locked -p fixture --features wkt",
+        "+1.94 hack test --locked -p fixture --features h3",
+    ] {
+        assert!(log.lines().any(|l| l == line), "{line}: {log}");
+    }
+
+    test_the_newer_api(&mut f);
+    let out = run_msrv(&f);
+    assert_eq!(outcome_of(&out, "rust.msrv"), "pass", "{}", stdout(&out));
+    let result = result_of(&out, "rust.msrv-test");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    assert!(
+        result["log"].as_str().unwrap().contains("new_api"),
+        "{result}"
+    );
+    assert_eq!(
+        outcome_of(&out, "rust.msrv-test#1.94"),
+        "pass",
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_feature_msrv_test_names_must_exist_and_need_no_newer_toolchain() {
+    let entry = |feature: &str| H3_TOOLCHAIN.replace("h3", feature);
+    for (test, why) in [
+        (
+            "[rust.msrv-test]\nfeatures = [\"nope\"]\n".to_owned(),
+            "names the feature `nope`",
+        ),
+        (entry("nope"), "names the feature `nope`"),
+        (
+            format!(
+                "[rust.msrv-test]\nfeatures = [\"default\"]\n{}",
+                entry("std")
+            ),
+            "the feature `default` of `fixture` turns on one",
+        ),
+    ] {
+        let out = run_msrv(&msrv_fixture(&test));
+        assert_eq!(code(&out), 2, "{test}: {}", stdout(&out));
+        assert!(stderr(&out).contains(why), "{test}: {}", stderr(&out));
+    }
+}

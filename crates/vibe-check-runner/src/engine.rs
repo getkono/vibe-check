@@ -74,10 +74,10 @@
 //!    in a throwaway copy of the tree instead, removed when it finishes; a
 //!    copy that cannot be made is an error. Its baseline run gets its own
 //!    copy of the merge-base checkout, which later baseline runs share.
-//!    A check that runs a test suite (`rust.test`, `rust.coverage`) gets a
-//!    temporary directory of its own, shared by its steps and removed when
-//!    they end ([`PrivateTemp`]); one that cannot be made or removed is an
-//!    error. A repository whose mise `[env]` names the temporary directory
+//!    A check that runs a test suite (`rust.test`, `rust.msrv-test`,
+//!    `rust.coverage`) gets a temporary directory of its own, shared by its
+//!    steps and removed when they end ([`PrivateTemp`]); one that cannot be
+//!    made or removed is an error. A repository whose mise `[env]` names the temporary directory
 //!    chose one itself, and the check uses that. Under `rust.test-leaks`,
 //!    a suite that passed fails when it left a matching entry there, and a
 //!    directory that cannot be listed is an error; so is a mise `[env]` that
@@ -96,9 +96,9 @@
 //!
 //! Before any check starts, the Rust toolchain each planned Rust check's
 //! toolchain file names (or rustup's nightly, for `[rust] fmt = "nightly"`),
-//! and each a `[[rust.msrv-test.toolchain]]` names, is installed once, serially: left to the first use of
-//! `cargo` in each check, rustup's component installs race one another on a
-//! fresh machine.
+//! and each a `[[rust.msrv-test.toolchain]]` names, is installed once,
+//! serially: left to the first use of `cargo` in each check, rustup's
+//! component installs race one another on a fresh machine.
 //!
 //! Checks run concurrently up to `jobs`, except that checks sharing an
 //! exclusive resource (cargo's `target/`, the `node_modules` of a JS
@@ -2651,8 +2651,9 @@ enum RustToolchain {
 /// toolchain and one at a time, before any check starts: the one its
 /// scope's toolchain file names, or rustup's nightly for a check whose steps
 /// run on [`NIGHTLY_TOOL`] (`[rust] fmt = "nightly"`), which never reads the
-/// file, and any version a step names (`rust.msrv-test#VERSION`). Returns, per Rust check instance id, why its toolchain could not be
-/// provisioned, and one notice per failed install.
+/// file, and any version a step names (`rust.msrv-test#VERSION`). Returns, per
+/// Rust check instance id, why its toolchain could not be provisioned, and one
+/// notice per failed install.
 ///
 /// A scope no tracked toolchain file covers uses the default toolchain, and
 /// a `rustup` that is not installed means the toolchain is not rustup's to

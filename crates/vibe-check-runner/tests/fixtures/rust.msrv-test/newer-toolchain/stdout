@@ -1,0 +1,20 @@
+
+running 1 test
+test tests::rounds ... FAILED
+
+failures:
+
+---- tests::rounds stdout ----
+
+thread 'tests::rounds' panicked at src/lib.rs:5:9:
+assertion `left == right` failed
+  left: 0.30000000000000004
+ right: 0.3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::rounds
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
