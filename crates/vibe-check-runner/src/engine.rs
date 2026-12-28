@@ -3285,6 +3285,17 @@ mod tests {
         };
         assert_eq!(envs.cargo_home(&BTreeMap::new()), Some("/given".into()));
         assert_eq!(envs.cargo_home(&set("/declared")), Some("/declared".into()));
+
+        // The user's home counts the same way where nothing names cargo's.
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let user = |dir: &str| BTreeMap::from([(home.to_owned(), dir.to_owned())]);
+        assert_eq!(envs.cargo_home(&user("/user")), Some("/given".into()));
+        let envs = MiseEnvs {
+            host: user("/given"),
+            ..MiseEnvs::default()
+        };
+        let of_user = Some(Utf8Path::new("/declared").join(".cargo"));
+        assert_eq!(envs.cargo_home(&user("/declared")), of_user);
     }
 
     /// What each tool-map entry's version command prints, and the version
