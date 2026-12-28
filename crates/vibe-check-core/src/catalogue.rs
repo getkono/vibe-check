@@ -1472,9 +1472,19 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                     &[&["llvm-cov", "--no-report"], packages.as_slice()].concat(),
                 ),
             };
+            // The reports merge every profile in `target/llvm-cov-target`,
+            // and with `--no-report` the tests do not remove those an
+            // earlier run left, whose lines would still count as covered.
+            // `clean --workspace` removes them and what was built of the
+            // members, and keeps the dependencies' builds. That is what
+            // cargo-llvm-cov does itself without `--no-report`.
+            // `--profraw-only` would keep the members' builds too, but a
+            // procedural macro is covered while the compiler runs it: with
+            // nothing to compile, a second run would count it as uncovered.
+            let clean = Step::cargo("cargo-llvm-cov", &["llvm-cov", "clean", "--workspace"]);
             // The tests run with `--no-report`, and two `report` steps
-            // read the profiles they left. A failing test fails the first
-            // step, so neither report runs.
+            // read the profiles they left. A failing test fails its step,
+            // so neither report runs.
             //
             // The first report is the lcov file, kept for CI to upload at a
             // path relative to the scope: `target/` exists once
@@ -1506,6 +1516,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 "rust.coverage",
                 "line coverage threshold",
                 vec![
+                    clean,
                     test.lits(features),
                     report(&["--lcov", "--output-path", COVERAGE_LCOV]),
                     report(&["--fail-under-lines", &coverage.lines.to_string()]),
@@ -3855,8 +3866,10 @@ group = "cargo"
 
     #[test]
     fn coverage_runs_the_tests_with_the_configured_test_runner() {
-        // Every form writes the lcov report, then prints the summary and
-        // applies the threshold last.
+        // Every form first removes what an earlier run left, and after the
+        // tests writes the lcov report, then prints the summary and applies
+        // the threshold last.
+        let clean = "cargo llvm-cov clean --workspace --locked";
         let reports = [
             "cargo llvm-cov report --workspace --locked --failure-mode all --lcov \
              --output-path target/lcov.info",
@@ -3870,13 +3883,14 @@ group = "cargo"
         assert_eq!(
             lines(&def),
             [
+                clean,
                 "cargo llvm-cov nextest --no-report --workspace --no-tests=pass --locked \
                  --all-features",
                 reports[0],
                 reports[1],
             ]
         );
-        assert_eq!(def.steps[0].with, ["cargo-nextest"]);
+        assert_eq!(def.steps[1].with, ["cargo-nextest"]);
         assert_eq!(def.tools(), ["cargo-llvm-cov", "cargo-nextest"]);
 
         for test in ["cargo", "none"] {
@@ -3887,6 +3901,7 @@ group = "cargo"
             assert_eq!(
                 lines(&def),
                 [
+                    clean,
                     "cargo llvm-cov --no-report --workspace --locked",
                     reports[0],
                     reports[1],
@@ -3914,6 +3929,7 @@ group = "cargo"
                     "cargo llvm-cov report {packages} --locked --failure-mode all{ignored}"
                 );
                 [
+                    "cargo llvm-cov clean --workspace --locked".to_owned(),
                     format!("cargo llvm-cov {test} --locked --all-features"),
                     format!("{report} --lcov --output-path target/lcov.info"),
                     format!("{report} --fail-under-lines 80"),
@@ -3942,14 +3958,18 @@ group = "cargo"
         for (features, flag) in [("all", Some("--all-features")), ("default", None)] {
             for test in ["nextest", "cargo"] {
                 let rust = format!("test = \"{test}\"\nfeatures = \"{features}\"\ncoverage = 80\n");
-                let flags = |check: &str| -> bool {
-                    rust_def(check, &rust).steps[0]
+                let flags = |check: &str, step: usize| -> bool {
+                    rust_def(check, &rust).steps[step]
                         .display()
                         .split(' ')
                         .any(|a| Some(a) == flag)
                 };
-                assert_eq!(flags("rust.test"), flag.is_some(), "{test} {features}");
-                assert_eq!(flags("rust.coverage"), flag.is_some(), "{test} {features}");
+                assert_eq!(flags("rust.test", 0), flag.is_some(), "{test} {features}");
+                assert_eq!(
+                    flags("rust.coverage", 1),
+                    flag.is_some(),
+                    "{test} {features}"
+                );
             }
         }
     }
