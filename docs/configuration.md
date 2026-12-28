@@ -82,7 +82,8 @@ until = 2027-01-15
   mise's shims on your `PATH`. vibe-check sets `MISE_ACTIVATE_AGGRESSIVE=1` on
   the mise commands it runs, `mise env` included. cargo looks for a subcommand
   in `$CARGO_HOME/bin` before all of `PATH`, unless that directory is on `PATH`,
-  so vibe-check adds it at the end for the commands it runs through mise.
+  so vibe-check adds it at the end for the commands it runs through mise. A
+  `CARGO_HOME` that your mise `[env]` sets or unsets counts.
 - **mise's `[env]` reaches every check.** With mise on PATH, every command a
   check runs sees the environment your mise configuration declares for the
   directory it runs in, the files `MISE_ENV` selects included. A toolchain you

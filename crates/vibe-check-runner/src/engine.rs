@@ -766,6 +766,13 @@ struct MiseEnvs {
         reason = "one cell per checkout and directory"
     )]
     read: Mutex<BTreeMap<Utf8PathBuf, Arc<OnceCell<Result<BTreeMap<String, String>, String>>>>>,
+    /// Whether `CARGO_HOME` is unset, for each checkout and directory asked
+    /// about.
+    #[allow(
+        clippy::type_complexity,
+        reason = "one cell per checkout and directory"
+    )]
+    no_cargo_home: Mutex<BTreeMap<Utf8PathBuf, Arc<OnceCell<Result<bool, String>>>>>,
 }
 
 impl MiseEnvs {
@@ -866,12 +873,42 @@ impl MiseEnvs {
         }
     }
 
-    /// Cargo's home directory where mise declares `declared`, which it sets
-    /// over what vibe-check was given.
-    fn cargo_home(&self, declared: &BTreeMap<String, String>) -> Option<Utf8PathBuf> {
+    /// Cargo's home directory for commands run in `dir` of `tree`, where mise
+    /// declares `declared`: it sets that over what vibe-check was given, and
+    /// can unset the `CARGO_HOME` given. Only where one was given and none is
+    /// declared is mise asked about that.
+    ///
+    /// # Errors
+    /// As [`Self::get`].
+    async fn cargo_home(
+        &self,
+        run: (&Provisioner, &dyn Exec),
+        (root, tree, dir): (&Utf8Path, &Utf8Path, &Utf8Path),
+        declared: &BTreeMap<String, String>,
+    ) -> Result<Option<Utf8PathBuf>, String> {
+        let name = "CARGO_HOME";
         let mut env = self.host.clone();
+        if env.contains_key(name) && !declared.contains_key(name) {
+            let cell = Arc::clone(
+                self.no_cargo_home
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .entry(tree.join(dir))
+                    .or_default(),
+            );
+            let unset = cell
+                .get_or_init(|| async {
+                    let unset = self.unset(run, (root, tree, dir), &[name]).await?;
+                    Ok(unset.is_some())
+                })
+                .await
+                .clone()?;
+            if unset {
+                env.remove(name);
+            }
+        }
         env.extend(declared.clone());
-        cargo_home(&env.into_iter().collect::<Vec<_>>())
+        Ok(cargo_home(&env.into_iter().collect::<Vec<_>>()))
     }
 
     /// Set the environment on `plan`, a command run in `dir` of `tree`,
@@ -893,7 +930,8 @@ impl MiseEnvs {
             // already finds changes. A relative home is relative to where
             // cargo runs.
             let declared = self.get(run, root, tree, dir).await?;
-            plan.path_last = self.cargo_home(&declared).map(|home| {
+            let home = self.cargo_home(run, (root, tree, dir), &declared).await?;
+            plan.path_last = home.map(|home| {
                 let bin = plan.cwd.join(home).join("bin");
                 // Without the `.` a root scope leaves in the middle.
                 bin.components().collect()
@@ -1569,7 +1607,7 @@ impl Engine {
         if let Some(name) = self.mise_envs.unset(run, at, &TEMP_VARS).await? {
             return refused(&format!("{mise} unsets `{name}`"));
         }
-        let home = self.mise_envs.cargo_home(declared);
+        let home = self.mise_envs.cargo_home(run, at, declared).await?;
         if let Some((file, name)) = cargo_forced_temp(&tree.join(scope), home.as_deref())? {
             return refused(&format!("the `[env]` of {file} forces `{name}`"));
         }
@@ -3276,26 +3314,87 @@ mod tests {
         repo
     }
 
-    #[test]
-    fn cargos_home_is_the_declared_one_over_the_one_given() {
-        let set = |home: &str| BTreeMap::from([("CARGO_HOME".to_owned(), home.to_owned())]);
-        let envs = MiseEnvs {
-            host: set("/given"),
-            ..MiseEnvs::default()
-        };
-        assert_eq!(envs.cargo_home(&BTreeMap::new()), Some("/given".into()));
-        assert_eq!(envs.cargo_home(&set("/declared")), Some("/declared".into()));
+    /// A `mise` that prints this script for a shell, or fails without one,
+    /// and counts its calls.
+    struct Mise(Option<&'static str>, std::sync::atomic::AtomicUsize);
 
-        // The user's home counts the same way where nothing names cargo's.
-        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let user = |dir: &str| BTreeMap::from([(home.to_owned(), dir.to_owned())]);
-        assert_eq!(envs.cargo_home(&user("/user")), Some("/given".into()));
+    #[async_trait::async_trait]
+    impl Exec for Mise {
+        async fn run(&self, plan: &ProcessPlan) -> Result<ProcessOutput, ExecError> {
+            assert_eq!(plan.display(), "mise env --shell bash");
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(ProcessOutput {
+                exit_code: Some(i32::from(self.0.is_none())),
+                stdout: self.0.unwrap_or_default().into(),
+                ..ProcessOutput::default()
+            })
+        }
+    }
+
+    /// Cargo's home, asked for twice, where vibe-check was given `host` and
+    /// mise declares `declared` and prints `script`; and the calls to mise.
+    async fn home_of(
+        host: &[(&str, &str)],
+        declared: &[(&str, &str)],
+        script: Option<&'static str>,
+    ) -> (Result<Option<Utf8PathBuf>, String>, usize) {
+        let map = |vars: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let owned = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+            owned.collect()
+        };
+        let repo = committed(&["mise.toml"]);
+        let root = repo.root();
+        let tools = ToolMap::builtin().unwrap();
+        let provisioner = Provisioner::new(Provision::Mise, tools, BTreeMap::new(), root).unwrap();
         let envs = MiseEnvs {
-            host: user("/given"),
+            host: map(host),
             ..MiseEnvs::default()
         };
-        let of_user = Some(Utf8Path::new("/declared").join(".cargo"));
-        assert_eq!(envs.cargo_home(&user("/declared")), of_user);
+        let mise = Mise(script, 0.into());
+        let (declared, at) = (map(declared), (root, root, Utf8Path::new("")));
+        let home = envs.cargo_home((&provisioner, &mise), at, &declared).await;
+        let again = envs.cargo_home((&provisioner, &mise), at, &declared).await;
+        assert_eq!(home, again);
+        (home, mise.1.into_inner())
+    }
+
+    const USER_HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
+    #[tokio::test]
+    async fn cargos_home_is_the_declared_one_over_the_one_given() {
+        let given = [("CARGO_HOME", "/given"), (USER_HOME, "/user")];
+        let named = |home: &str| Ok(Some(Utf8PathBuf::from(home)));
+        let in_home = |home: &str| Ok(Some(Utf8Path::new(home).join(".cargo")));
+
+        let declared = [("CARGO_HOME", "/declared")];
+        assert_eq!(
+            home_of(&given, &declared, None).await,
+            (named("/declared"), 0)
+        );
+        // The user's home counts the same way where nothing names cargo's.
+        let declared = [(USER_HOME, "/declared")];
+        let other = Some("export A=b\nunset OTHER\n");
+        assert_eq!(
+            home_of(&given, &declared, other).await,
+            (named("/given"), 1)
+        );
+        let user = [(USER_HOME, "/user")];
+        assert_eq!(
+            home_of(&user, &declared, None).await,
+            (in_home("/declared"), 0)
+        );
+        assert_eq!(home_of(&user, &[], None).await, (in_home("/user"), 0));
+    }
+
+    #[tokio::test]
+    async fn a_cargo_home_mise_unsets_is_not_cargos() {
+        let given = [("CARGO_HOME", "/given"), (USER_HOME, "/user")];
+        let (home, calls) = home_of(&given, &[], Some("unset CARGO_HOME\n")).await;
+        assert_eq!(home, Ok(Some(Utf8Path::new("/user").join(".cargo"))));
+        assert_eq!(calls, 1, "asked once per checkout and directory");
+        // Not knowing is an error, not the one given.
+        let (home, _) = home_of(&given, &[], None).await;
+        assert!(home.unwrap_err().contains("mise configuration is unknown"));
     }
 
     /// What each tool-map entry's version command prints, and the version
