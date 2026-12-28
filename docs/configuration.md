@@ -171,6 +171,7 @@ not include it.
 | `baseline` | table of check id to bool | `{}` | Per-check baseline override; see [Baselines](#baselines). |
 | `waive` | array of tables | `[]` | Time-limited waivers; see [Waivers](#waivers). |
 | `env` | table | absent | Host environment variables passed through to checks; see [`[env]`](#env). |
+| `cache` | table | absent | What the GitHub Action saves for later runs; see [`[cache]`](#cache). |
 | `trigger` | table of check id to list of strings | `{}` | The files `run --changed` runs a check for, replacing its built-in ones; see [Triggers](#triggers). |
 
 ## `[rust]`
@@ -1020,6 +1021,26 @@ runs that code as the same user, so it can read its parent's environment
 anyway (through `/proc` on Linux, for example). Keep secrets out of the
 environment of the job that runs vibe-check altogether; `env.pass-secrets` is
 for a credential the checks are meant to use, not a way to hide one.
+
+## `[cache]`
+
+What the GitHub Action saves for later runs. It never changes which checks run
+or what they report.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `cache.save-dependencies` | `"always"`, `"default-branch"` | `"always"` | Which runs may save the dependency cache (build and tool directories, often gigabytes). `"default-branch"` lets only a run on the repository's default branch save it. |
+
+GitHub gives a repository 10 GB of cache and evicts the least recently used
+entries beyond that. A pull request that changes a lockfile saves an entry only
+it can restore, which can push out the default branch's entries that every pull
+request restores. With `"default-branch"` such a pull request restores the
+closest default-branch entry on every run and rebuilds what differs. The
+workflow must also run on pushes to the default branch, or nothing is ever
+saved.
+
+The result cache is not affected: it is small, and every run saves it.
+[How the action caches](ci.md#how-the-action-caches) has the other rules.
 
 ## Triggers
 

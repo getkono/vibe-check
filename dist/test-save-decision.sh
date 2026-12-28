@@ -29,7 +29,7 @@ expect() {
   fi
 }
 
-clean=(DEPS_PATHS=target WARM_PREFIX="$prefix" EXIT_CODE=0 ERRORED=0 EXECUTED=3)
+clean=(DEPS_PATHS=target SAVE_POLICY=always WARM_PREFIX="$prefix" EXIT_CODE=0 ERRORED=0 EXECUTED=3)
 
 expect true "a clean run with a cold restore" "${clean[@]}"
 expect true "a clean run that restored older inputs" "${clean[@]}" \
@@ -60,5 +60,21 @@ expect false "no executed count" "${clean[@]}" EXECUTED=
 expect false "a run served from the result cache" "${clean[@]}" EXECUTED=0
 expect false "no dependency cache" "${clean[@]}" DEPS_PATHS=
 expect false "no run-scoped prefix" "${clean[@]}" WARM_PREFIX=
+
+# `cache.save-dependencies = "default-branch"`.
+main_only=("${clean[@]}" SAVE_POLICY=default-branch DEFAULT_BRANCH=main)
+expect true "default-branch, on it" "${main_only[@]}" REF=refs/heads/main
+expect false "default-branch, on a pull request" "${main_only[@]}" REF=refs/pull/7/merge
+expect false "default-branch, on another branch" "${main_only[@]}" REF=refs/heads/feat/main
+expect false "default-branch, on a tag of that name" "${main_only[@]}" REF=refs/tags/main
+expect false "default-branch, in the merge queue" "${main_only[@]}" \
+  REF=refs/heads/gh-readonly-queue/main/pr-7-abc
+expect false "default-branch, with no ref" "${main_only[@]}"
+expect false "default-branch, with no default branch named" "${main_only[@]}" \
+  DEFAULT_BRANCH= REF=refs/heads/
+expect false "default-branch, on it, after an error" "${main_only[@]}" \
+  REF=refs/heads/main ERRORED=1
+expect false "no save policy" "${clean[@]}" SAVE_POLICY=
+expect false "an unknown save policy" "${clean[@]}" SAVE_POLICY=sometimes
 
 exit "$status"

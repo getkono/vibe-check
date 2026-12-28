@@ -74,10 +74,35 @@ pub struct Config {
     /// Host environment variables passed through to checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<EnvConfig>,
+    /// What the GitHub Action saves for later runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheConfig>,
     /// Per-check globs that replace the files `run --changed` runs the check
     /// for. A local convenience: CI refuses `--changed`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub trigger: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// `[cache]`: what the GitHub Action saves for later runs. It never changes
+/// which checks run or what they report.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CacheConfig {
+    /// Which runs may save the dependency cache.
+    #[serde(default)]
+    pub save_dependencies: SaveDependencies,
+}
+
+/// Which runs may save the dependency cache.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SaveDependencies {
+    /// A run on any ref.
+    #[default]
+    Always,
+    /// Only a run on the repository's default branch, whose entries every
+    /// pull request can restore.
+    DefaultBranch,
 }
 
 /// `[env]`: host variables a check may see, beyond the fixed allowlist.
@@ -1932,6 +1957,14 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Which runs may save the dependency cache.
+    #[must_use]
+    pub fn save_dependencies(&self) -> SaveDependencies {
+        self.cache
+            .as_ref()
+            .map_or_else(SaveDependencies::default, |c| c.save_dependencies)
     }
 
     /// `rust.rustflags`, where it is set.
