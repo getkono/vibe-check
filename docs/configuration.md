@@ -254,6 +254,12 @@ keys, is enough to turn the check on, whatever `rust.msrv` is.
   (`rustup toolchain install VERSION --profile minimal`). One that cannot be
   installed, or a missing rustup, is an error for its check. cargo-hack installs
   the `rust-version` ones when the check runs.
+- A `toolchain`'s `version` has to be at least the `rust-version` of every
+  package that declares one of its features. Cargo refuses to build a package on
+  a Rust older than its `rust-version`, so `rust.msrv-test#VERSION` fails
+  otherwise. It does not skip the package, whose feature would then be tested
+  nowhere. Where packages with different `rust-version`s share a feature name,
+  give the feature a version that is enough for all of them.
 - vibe-check exits 2 when a named feature is declared by no package that
   declares a `rust-version`, when one is named twice, when one turns on a
   feature that has a newer toolchain than the one it is named for, or when
