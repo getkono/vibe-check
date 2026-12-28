@@ -76,6 +76,11 @@ until = 2027-01-15
   `\`, `..` or a glob character, with or without mise on PATH. mise
   configuration outside the repository, in your home directory or any
   directory above the repository root, is not applied to checks.
+- **The tools mise provides come first on `PATH`.** Under mise, a program that a
+  check's program runs in turn, such as the `cargo-nextest` that `cargo nextest`
+  runs, is the one mise provides, even if another is in a directory before
+  mise's shims on your `PATH`. vibe-check sets `MISE_ACTIVATE_AGGRESSIVE=1` on
+  the mise commands it runs, `mise env` included.
 - **mise's `[env]` reaches every check.** With mise on PATH, every command a
   check runs sees the environment your mise configuration declares for the
   directory it runs in, the files `MISE_ENV` selects included. A toolchain you
