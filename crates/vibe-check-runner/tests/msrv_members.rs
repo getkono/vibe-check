@@ -37,7 +37,8 @@ impl Fixture {
     /// The cargo stub's `generate-lockfile` logs the directory it ran in,
     /// the resolver setting and the scope's `src/lib.rs` as it found them,
     /// then rewrites `Cargo.lock` there, or fails where a `FAIL_RESOLVE`
-    /// file is in reach.
+    /// file is in reach. `metadata` prints the `METADATA` file, if any, and a
+    /// command for the package `two` fails where there is a `FAIL_TWO` file.
     fn with(msrv: &str, check: &'static str, members: &[(&str, Option<&str>)]) -> Self {
         let mut repo = TestRepo::init();
         repo.write(
@@ -64,6 +65,8 @@ impl Fixture {
             &format!(
                 "echo \"cargo $*\" >> {log}\n\
                  [ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\"\n\
+                 [ \"$1\" = metadata ] && [ -f METADATA ] && cat METADATA\n\
+                 case \"$*\" in *\"-p two\"*) [ -f FAIL_TWO ] && exit 101 ;; esac\n\
                  if [ \"$1\" = generate-lockfile ]; then\n\
                  echo \"resolved in $(pwd) with $CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS\" >> {log}\n\
                  echo \"lib.rs: $(cat crates/core/src/lib.rs)\" >> {log}\n\
@@ -272,6 +275,41 @@ fn a_fresh_baseline_resolves_in_a_copy_of_the_merge_base() {
     for dir in dirs {
         assert!(dir.contains("/tree with "), "{dir}");
     }
+}
+
+#[test]
+fn members_that_need_different_features_each_run() {
+    let mut f = Fixture::with(
+        "false\n[rust.msrv-test]\nfeatures = [\"x\"]",
+        "rust.msrv-test",
+        &[("one", Some("1.80")), ("two", Some("1.80"))],
+    );
+    f.repo.write(
+        "crates/two/Cargo.toml",
+        "[package]\nname = \"two\"\nversion = \"0.1.0\"\nrust-version = \"1.80\"\n\
+         [features]\nx = []\n",
+    );
+    f.repo.write(
+        "METADATA",
+        r#"{"packages": [
+            {"name": "one", "rust_version": "1.80", "features": {}},
+            {"name": "two", "rust_version": "1.80", "features": {"x": []}}
+        ]}"#,
+    );
+    f.repo.commit("feat: a feature only one member has");
+    let runs = [
+        "cargo hack test --rust-version --locked -p one",
+        "cargo hack test --rust-version --locked -p two --features x",
+    ];
+    let result = f.run();
+    assert_eq!(result.outcome, Outcome::Pass, "{result:#?}");
+    assert_eq!(f.hack_runs(), runs);
+
+    // The first run still passes, so the second alone fails the check.
+    f.repo.write("FAIL_TWO", "");
+    let result = f.run();
+    assert_eq!(result.outcome, Outcome::Fail, "{result:#?}");
+    assert_eq!(f.hack_runs(), [runs, runs].concat());
 }
 
 #[test]
