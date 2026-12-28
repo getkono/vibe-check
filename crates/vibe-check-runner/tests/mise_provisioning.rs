@@ -921,7 +921,9 @@ fn a_temporary_directory_the_mise_env_names_is_the_one_tests_use() {
     );
     assert!(!log.exists(), "the tests ran");
 
-    std::fs::write(f.state().join("env-script"), "unset OTHER\n").unwrap();
+    // Nor is it unset by a value with a line that says so.
+    let script = "unset OTHER\nexport A='b\nunset TMPDIR\nc'\n";
+    std::fs::write(f.state().join("env-script"), script).unwrap();
     assert_eq!(outcome(&f.run(), "rust.test"), Outcome::Pass);
     let seen = std::fs::read_to_string(&log).unwrap();
     let named: Vec<&str> = seen.trim_end().split('|').collect();

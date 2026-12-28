@@ -811,12 +811,11 @@ impl MiseEnvs {
 
     /// Which of `names` the environment unsets (`NAME = false`) for commands
     /// run in `dir` of `tree`. `mise env --json` leaves those out; the script
-    /// it prints for a shell has an `unset NAME` line for each. A value that
-    /// spans lines and holds such a line counts too: a needless error rather
-    /// than a missed one.
+    /// it prints for a shell has an `unset NAME` line for each, which
+    /// [`unset_in`] tells from such a line inside a value.
     ///
     /// # Errors
-    /// As [`Self::get`].
+    /// As [`Self::get`], and where the script cannot be read.
     async fn unset<'n>(
         &self,
         run: (&Provisioner, &dyn Exec),
@@ -827,11 +826,8 @@ impl MiseEnvs {
             return Ok(None);
         };
         let script = String::from_utf8_lossy(&script);
-        Ok(names.iter().copied().find(|name| {
-            script
-                .lines()
-                .any(|line| line.trim_end().strip_prefix("unset ") == Some(*name))
-        }))
+        let unset = unset_in(&script).map_err(|e| unknown_mise_env(&e))?;
+        Ok(names.iter().copied().find(|name| unset.contains(name)))
     }
 
     /// What `mise env` prints for `dir` of `tree`: JSON, or the script for
@@ -980,6 +976,43 @@ struct Engine {
     /// Whether a check that rewrites tracked files left the tree changed, or
     /// may have: from then on no pass is stored (module docs).
     tree_left_changed: AtomicBool,
+}
+
+/// The variables `script`, printed by `mise env --shell bash`, unsets.
+///
+/// mise prints a value that spans lines as it is, in single quotes, so a line
+/// in one can read `unset NAME` too: only a line that starts outside quotes
+/// counts. Outside them it escapes a quote or a `!` with a backslash.
+///
+/// # Errors
+/// Where the script quotes in a way mise is not known to, or leaves a quote
+/// open: which lines are inside a value is then not known. The error holds
+/// no text of the script, whose values may be secret.
+fn unset_in(script: &str) -> Result<BTreeSet<&str>, String> {
+    let unread = |what: &str| Err(format!("the script `mise env` printed {what}"));
+    let mut unset = BTreeSet::new();
+    let (mut start, mut quoted) = (0, false);
+    let mut chars = script.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            _ if quoted => {}
+            '\\' => {
+                chars.next();
+            }
+            '"' | '$' | '`' => return unread("quotes a value in an unknown way"),
+            '\n' => {
+                unset.extend(script[start..at].trim_end().strip_prefix("unset "));
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted {
+        return unread("ends inside a quoted value");
+    }
+    unset.extend(script[start..].trim_end().strip_prefix("unset "));
+    Ok(unset)
 }
 
 /// An error saying `why` the repository's mise environment is not known.
@@ -3395,6 +3428,43 @@ mod tests {
         // Not knowing is an error, not the one given.
         let (home, _) = home_of(&given, &[], None).await;
         assert!(home.unwrap_err().contains("mise configuration is unknown"));
+    }
+
+    /// A script in the form mise 2026.12.19 prints for a `[env]` with
+    /// `OTHER = false` and values that hold `unset` lines, quotes, a `$`, a
+    /// `!` and a backslash.
+    const QUOTED_UNSETS: &str = "unset OTHER\nexport BANG='a'\\!'b'\nexport BS='tail\\'\n\
+        export CR='a\r\nunset CARGO_HOME\r\nb'\nexport EMPTY=''\n\
+        export MULTI='a\nunset CARGO_HOME\nit'\\''s \\ \"q\" $HOME `x`\nunset TMPDIR'\n\
+        export PLAIN=a-b\n";
+
+    #[tokio::test]
+    async fn an_unset_line_inside_a_value_does_not_drop_cargos_home() {
+        let given = [("CARGO_HOME", "/given"), (USER_HOME, "/user")];
+        let (home, _) = home_of(&given, &[], Some(QUOTED_UNSETS)).await;
+        assert_eq!(home, Ok(Some(Utf8PathBuf::from("/given"))));
+        // A script that cannot be read is an error, not a guess.
+        let (home, _) = home_of(&given, &[], Some("export A='b\nunset CARGO_HOME\n")).await;
+        assert!(home.unwrap_err().contains("mise configuration is unknown"));
+    }
+
+    #[test]
+    fn only_a_line_outside_quotes_unsets() {
+        let names = |script| unset_in(script).map(|names| names.into_iter().collect::<Vec<_>>());
+        assert_eq!(names(QUOTED_UNSETS), Ok(vec!["OTHER"]));
+        // One after such values still counts, with or without a line end.
+        let after = format!("{QUOTED_UNSETS}unset TMPDIR\r\nunset CARGO_HOME");
+        assert_eq!(names(&after), Ok(vec!["CARGO_HOME", "OTHER", "TMPDIR"]));
+        assert_eq!(names(""), Ok(vec![]));
+        for script in [
+            "export A='secret\nunset B\n",
+            "export A=\"secret\nunset B\n\"\n",
+            "export A=$'secret\\'\nunset B\n'\n",
+            "export A=`secret`\n",
+        ] {
+            let error = names(script).unwrap_err();
+            assert!(!error.contains("secret"), "{error}");
+        }
     }
 
     /// What each tool-map entry's version command prints, and the version
