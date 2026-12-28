@@ -89,8 +89,10 @@ pub fn key(def: &CheckDef, inputs: &KeyInputs) -> Option<String> {
     };
     let mut document = serde_json::json!({
         // Raised when what a field records changes, so that no pass stored
-        // under the older meaning is served. 3: a file's execute bits.
-        "v": 3,
+        // under the older meaning is served. 3: a file's execute bits. 4: a
+        // tool's version, which before could name the pinned tool while an
+        // earlier one on `PATH` had run.
+        "v": 4,
         "def": def,
         "tools": inputs.tool_versions,
         "files": inputs.files,
@@ -177,6 +179,29 @@ mod tests {
             keyed("rust.msrv-test#1.88", config),
             keyed("rust.msrv-test#1.89", &raised)
         );
+    }
+
+    #[test]
+    fn a_pass_stored_under_format_3_is_not_served() {
+        let clippy = def("rust.clippy", "version = 1\n[rust]\n");
+        let inputs = inputs("a");
+        let in_format = |format: u32| {
+            let document = serde_json::json!({
+                "v": format,
+                "def": clippy,
+                "tools": inputs.tool_versions,
+                "files": inputs.files,
+                "range": inputs.range,
+                "env": inputs.env,
+            });
+            let bytes = serde_json::to_vec(&document).unwrap();
+            Some(format!("blake3:{}", blake3::hash(&bytes).to_hex()))
+        };
+        let current = key(&clippy, &inputs);
+        // The document above is the one `key` hashes, so only the format
+        // separates the two keys.
+        assert_eq!(current, in_format(4));
+        assert_ne!(current, in_format(3));
     }
 
     /// The key over a tracked tree, with its files selected the way the
