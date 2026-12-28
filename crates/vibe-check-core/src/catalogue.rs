@@ -535,6 +535,9 @@ pub const WORKTREE_WRITER: &str = "worktree";
 /// The variable `rust.rustflags` sets on each step it applies to.
 pub const RUSTFLAGS: &str = "RUSTFLAGS";
 
+/// The variable that names cargo's target directory.
+pub const CARGO_TARGET_DIR: &str = "CARGO_TARGET_DIR";
+
 /// Give every step of `def` the configured compiler flags, where there are
 /// any. The steps that compile nothing get them too: one without would see
 /// the caller's `RUSTFLAGS`, and the check's cache key would depend on it.
@@ -1101,6 +1104,7 @@ fn add_msrv_tests(b: &mut Builder, test: &MsrvTest, features: Features) {
 ///   often hours, they would wait. A `CARGO_TARGET_DIR` the caller sets would
 ///   undo that, and waiting for another build there could pass for a test that
 ///   hangs, so the step sets its own, which cargo reads relative to the copy.
+///   The engine refuses a mise `[env]` that would replace it.
 /// - `.cargo/mutants.toml` chooses the test runner. cargo-nextest is there for
 ///   it to name where `rust.test` uses it.
 /// - The logs and the diff of each mutant stay in `target/mutants.out`.
@@ -1114,7 +1118,7 @@ fn add_mutants(b: &mut Builder, test: RustTest, features: &[&str]) {
     .lits(&["--cap-lints=true", "--annotations=none", "--no-times"])
     .lits(&["--output", "target"])
     .lits(features)
-    .env("CARGO_TARGET_DIR", "target");
+    .env(CARGO_TARGET_DIR, "target");
     if test == RustTest::Nextest {
         mutate = mutate.with("cargo-nextest");
     }

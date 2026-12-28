@@ -715,6 +715,60 @@ fn a_mise_env_that_would_replace_the_configured_rustflags_is_an_error() {
 }
 
 #[test]
+fn a_mise_env_that_would_replace_the_target_directory_of_mutants_is_an_error() {
+    let mut f = with_selected_env();
+    let base = f.repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    f.repo
+        .write("vibe-check.toml", format!("{CONFIG}mutants = true\n"));
+    f.repo.write("src/lib.rs", "pub fn g() {}\n");
+    f.repo.commit("feat: head");
+    f.select = vec!["rust.mutants".to_owned(), "rust.test".to_owned()];
+    f.stubs
+        .add("cargo-mutants", "echo 'cargo-mutants 0.0.0-stub'");
+    let seen = f.state().join("seen");
+    f.stubs.add(
+        "cargo",
+        &format!(
+            "[ \"$1\" = locate-project ] && echo \"$(pwd -P)/Cargo.toml\" && exit 0\n\
+             echo \"cargo $1 [$CARGO_TARGET_DIR]\" >> {seen}\nexit 0"
+        ),
+    );
+    let mutated = || {
+        let seen = f.seen();
+        seen.into_iter().find(|l| l.starts_with("cargo mutants"))
+    };
+    f.declare_env(r#"{"CARGO_TARGET_DIR": "/shared"}"#);
+    let report = f.run_against(ResultCache::new(None), Some(base.clone()));
+    assert_eq!(
+        outcome(&report, "rust.mutants"),
+        Outcome::Error,
+        "{report:#?}"
+    );
+    let mut results = report.results.iter();
+    let result = results.find(|r| r.id == "rust.mutants").unwrap();
+    assert!(
+        result.summary.contains("sets `CARGO_TARGET_DIR`"),
+        "{}",
+        result.summary
+    );
+    assert_eq!(mutated(), None);
+    // A check that names no target directory of its own builds in that one.
+    assert_eq!(outcome(&report, "rust.test"), Outcome::Pass, "{report:#?}");
+
+    for declared in [r#"{"CARGO_TARGET_DIR": "target"}"#, "{}"] {
+        std::fs::remove_file(&seen).unwrap();
+        f.declare_env(declared);
+        let report = f.run_against(ResultCache::new(None), Some(base.clone()));
+        assert_eq!(
+            outcome(&report, "rust.mutants"),
+            Outcome::Pass,
+            "{declared}: {report:#?}"
+        );
+        assert_eq!(mutated().unwrap(), "cargo mutants [target]", "{declared}");
+    }
+}
+
+#[test]
 fn a_temporary_directory_the_mise_env_names_is_the_one_tests_use() {
     let mut f = with_selected_env();
     f.select = vec!["rust.test".to_owned()];

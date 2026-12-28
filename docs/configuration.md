@@ -393,10 +393,14 @@ It runs [cargo-mutants](https://mutants.rs) over every workspace member with
 line that differs from the merge base. Edits you have not committed and new
 files that are not ignored count too.
 
-- A mutation no test fails for is a finding with the rule `missed`, on its file
+- A mutation that no test run on it fails for is a finding with the rule `missed`, on its file
   and line. One the tests time out on, usually an endless loop, has the rule
   `timeout`. Both fail the check. A mutation that does not compile counts as
   neither.
+- Only the tests of the package a mutation is in run on it, so one that only
+  another member's tests would catch is `missed`. Set `test_workspace = true` in
+  `.cargo/mutants.toml` to run every member's tests on each mutation, which
+  takes longer.
 - With no change to a Rust file in the workspace, the check passes and builds
   nothing. A change inside a submodule is not seen.
 - Without a merge base the check is an error in CI and is skipped locally. The
@@ -423,6 +427,11 @@ files that are not ignored count too.
   [temporary directory](#temporary-files), so that needs room for a build of the
   workspace. The logs and the diff of each mutation are left in
   `target/mutants.out` in the scope. No tracked file is written.
+- Each copy has its own target directory, whatever `CARGO_TARGET_DIR` the caller
+  exports: in a shared one, waiting for another build could pass for a test that
+  hangs. mise's `[env]` would replace it, so the check is an error if that sets
+  `CARGO_TARGET_DIR` to anything but `target`. To move the other checks' builds,
+  set `build.target-dir` in `.cargo/config.toml` instead.
 - cargo-mutants releases builds of itself for x86_64 machines only, so the check
   is an error on Linux on ARM unless the repository's mise configuration
   provides it another way.

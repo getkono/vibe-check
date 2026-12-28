@@ -390,7 +390,7 @@ pub(crate) fn mutants(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
             continue;
         };
         let (rule, why) = match status {
-            "MISSED" => ("missed", "no test fails with this mutation"),
+            "MISSED" => ("missed", "no test that ran fails with this mutation"),
             "TIMEOUT" => ("timeout", "the tests time out with this mutation"),
             _ => continue,
         };
@@ -843,7 +843,7 @@ mod tests {
         assert_eq!(
             found,
             [
-                "src/a b.rs:6 [missed] no test fails with this mutation: replace > with < in f",
+                "src/a b.rs:6 [missed] no test that ran fails with this mutation: replace > with < in f",
                 "src/lib.rs:11 [timeout] the tests time out with this mutation: \
                  replace += with *= in <impl S for T>::h",
             ]

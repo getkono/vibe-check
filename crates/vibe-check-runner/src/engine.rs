@@ -196,8 +196,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::OnceCell;
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
-    Arg, CROSS_TOOL, CheckDef, Inputs, MUTANTS_TOOL, OutputFormat, Packages, PassWhen, ProjectTool,
-    RUSTFLAGS, Step, WORKTREE_WRITER, instance_id,
+    Arg, CARGO_TARGET_DIR, CROSS_TOOL, CheckDef, Inputs, MUTANTS_TOOL, OutputFormat, Packages,
+    PassWhen, ProjectTool, RUSTFLAGS, Step, WORKTREE_WRITER, instance_id,
 };
 use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig, leak_matches};
 use vibe_check_core::ecosystem::Ecosystem;
@@ -1491,6 +1491,34 @@ impl Engine {
         Ok(())
     }
 
+    /// That a command run in `scope` of `tree` builds in `dir`, the target
+    /// directory its step names, which the `[env]` of the repository's mise
+    /// configuration would replace as it would the flags of
+    /// [`Self::keeps_rustflags`].
+    ///
+    /// # Errors
+    /// Where it names another directory, or cannot be read.
+    async fn keeps_target_dir(
+        &self,
+        tree: &Utf8Path,
+        scope: &Utf8Path,
+        dir: &str,
+    ) -> Result<(), String> {
+        let run = (&self.provisioner, self.exec.as_ref());
+        let declared = self
+            .mise_envs
+            .get(run, &self.prepared.root, tree, scope)
+            .await?;
+        if declared.get(CARGO_TARGET_DIR).is_some_and(|set| set != dir) {
+            return Err(format!(
+                "the `[env]` of the repository's mise configuration sets `{CARGO_TARGET_DIR}`, \
+                 and would replace the `{dir}` this check builds in: remove it, or set \
+                 `build.target-dir` in `.cargo/config.toml` instead"
+            ));
+        }
+        Ok(())
+    }
+
     /// That tests run in `scope` of `tree`, where mise declares `declared`,
     /// see the check's own temporary directory, so that what they leave is
     /// found there. The mise `[env]` can set or unset the variables that name
@@ -1819,6 +1847,11 @@ impl Engine {
             .await?;
         if let Some(flags) = step.env.get(RUSTFLAGS) {
             self.keeps_rustflags(tree, scope, flags)
+                .await
+                .map_err(|e| format!("`{}` did not run: {e}", step.display()))?;
+        }
+        if let Some(dir) = step.env.get(CARGO_TARGET_DIR) {
+            self.keeps_target_dir(tree, scope, dir)
                 .await
                 .map_err(|e| format!("`{}` did not run: {e}", step.display()))?;
         }
