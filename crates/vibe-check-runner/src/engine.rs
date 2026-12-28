@@ -3237,6 +3237,7 @@ mod tests {
         ("cargo-deny", "cargo-deny 0.22.3\n", "0.22.3"),
         ("cargo-hack", "cargo-hack 0.6.48\n", "0.6.48"),
         ("cargo-llvm-cov", "cargo-llvm-cov 0.9.4\n", "0.9.4"),
+        ("cargo-mutants", "cargo-mutants 27.1.0\n", "27.1.0"),
         (
             "cargo-nextest",
             "cargo-nextest 0.9.152 (26ebeda79 2026-11-13)\nrelease: 0.9.152\n",

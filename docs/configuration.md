@@ -389,9 +389,9 @@ mutants = true
 ```
 
 It runs [cargo-mutants](https://mutants.rs) over every workspace member with
-`rust.features`. Only mutations on or beside a line that differs from the merge
-base are tested; edits you have not committed and new files that are not ignored
-count too.
+`rust.features`. It tests only a mutation of code that holds, or is next to, a
+line that differs from the merge base. Edits you have not committed and new
+files that are not ignored count too.
 
 - A mutation no test fails for is a finding with the rule `missed`, on its file
   and line. One the tests time out on, usually an endless loop, has the rule
