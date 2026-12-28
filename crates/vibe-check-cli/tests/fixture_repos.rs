@@ -3365,8 +3365,8 @@ fn a_test_suite_runs_in_a_temporary_directory_removed_however_it_ends() {
         assert_eq!(Utf8Path::new(named[0]).parent(), Some(&*caller_temp(&f)));
         dirs.push(named[0]);
     }
-    // nextest and doctests, then coverage and its two reports.
-    assert_eq!(dirs.len(), 5, "{seen}");
+    // nextest and doctests, then coverage's clean, tests and two reports.
+    assert_eq!(dirs.len(), 6, "{seen}");
     dirs.sort_unstable();
     dirs.dedup();
     assert_eq!(dirs.len(), 2, "one directory for each check: {seen}");
@@ -3517,6 +3517,34 @@ fn coverage_leaves_out_an_excluded_file_and_an_unlisted_member() {
         if expected == "fail" {
             let log = result["log"].as_str().unwrap();
             assert!(log.contains(&format!("TOTAL {percent}")), "{keys}: {log}");
+        }
+    }
+}
+
+#[test]
+fn coverage_an_earlier_run_left_is_not_measured() {
+    let f = stub_suite_fixture("test = \"cargo\"\ncoverage = 90\n");
+    // As cargo-llvm-cov does, the tests add to the profiles already there,
+    // and a report merges them all.
+    let covering = |lines: u32| {
+        format!(
+            "profiles=\"$(dirname \"$0\")/profiles\"\n\
+             case \"$1 $2\" in\n\
+             'llvm-cov clean') rm -f \"$profiles\" ;;\n\
+             'llvm-cov --no-report') echo {lines} >> \"$profiles\" ;;\n\
+             'llvm-cov report') echo \"TOTAL $(sort -n \"$profiles\" | tail -n 1)%\"\n\
+             grep -qx 100 \"$profiles\" ;;\n\
+             esac"
+        )
+    };
+    for (lines, expected) in [(100, "pass"), (0, "fail")] {
+        suite(&f, &covering(lines));
+        let out = run_in_temp(&f, &["--no-cache", "--check", "rust.coverage"]);
+        let result = result_of(&out, "rust.coverage");
+        assert_eq!(result["outcome"], expected, "{}", stdout(&out));
+        if expected == "fail" {
+            let log = result["log"].as_str().unwrap();
+            assert!(log.contains("TOTAL 0%"), "{log}");
         }
     }
 }
