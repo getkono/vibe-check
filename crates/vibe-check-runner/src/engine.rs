@@ -71,13 +71,18 @@
 //!    or wrote an untracked one that is not ignored, or the command itself
 //!    failed. It includes cross where cargo built nothing in a container:
 //!    no container engine is running, or cross has no image for the target and
-//!    used the cargo of this machine. A check whose steps rewrite tracked files
+//!    used the cargo of this machine. It includes cargo-mutants where it exited
+//!    before testing the mutants, since the tests fail without one, say. A
+//!    check whose steps rewrite tracked files
 //!    on purpose (`rust.msrv-fresh`'s `cargo generate-lockfile`) runs them
 //!    in a throwaway copy of the tree instead, removed when it finishes; a
 //!    copy that cannot be made is an error. Its baseline run gets its own
 //!    copy of the merge-base checkout, which later baseline runs share.
+//!    A check given the diff from the merge base ([`Arg::Diff`],
+//!    `rust.mutants`) gets it in a temporary file, and passes without running
+//!    a step where no Rust file of its Cargo workspace changed.
 //!    A check that runs a test suite (`rust.test`, `rust.msrv-test`,
-//!    `rust.coverage`) gets a temporary directory of its own, shared by its
+//!    `rust.coverage`, `rust.mutants`) gets a temporary directory of its own, shared by its
 //!    steps and removed when they end ([`PrivateTemp`]); one that cannot be
 //!    made or removed is an error. A repository whose mise `[env]` names the temporary directory
 //!    chose one itself, and the check uses that. Under `rust.test-leaks`,
@@ -191,8 +196,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::OnceCell;
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
-    Arg, CROSS_TOOL, CheckDef, Inputs, OutputFormat, Packages, PassWhen, ProjectTool, RUSTFLAGS,
-    Step, WORKTREE_WRITER, instance_id,
+    Arg, CARGO_TARGET_DIR, CROSS_TOOL, CheckDef, Inputs, MUTANTS_TOOL, OutputFormat, Packages,
+    PassWhen, ProjectTool, RUSTFLAGS, Step, WORKTREE_WRITER, instance_id,
 };
 use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig, leak_matches};
 use vibe_check_core::ecosystem::Ecosystem;
@@ -725,7 +730,8 @@ pub struct RunOptions {
     pub fix: bool,
     /// Concurrent checks.
     pub jobs: usize,
-    /// Per-step time limit.
+    /// Per-step time limit, but for a check with its own
+    /// ([`CheckDef::time_limit`]).
     pub timeout: Duration,
     /// `PATH`, for locating tools in path mode.
     pub path_var: Option<std::ffi::OsString>,
@@ -1122,6 +1128,17 @@ struct StepsOutcome {
 }
 
 impl StepsOutcome {
+    fn pass(summary: String) -> Self {
+        Self {
+            outcome: Outcome::Pass,
+            summary,
+            findings: Vec::new(),
+            log: String::new(),
+            failed_at: None,
+            incomplete: false,
+        }
+    }
+
     fn error(summary: String, log: String) -> Self {
         Self {
             outcome: Outcome::Error,
@@ -1132,6 +1149,16 @@ impl StepsOutcome {
             incomplete: false,
         }
     }
+}
+
+/// What [`Arg::Diff`] names.
+struct BaseDiff {
+    /// Holds `file`; removed when this drops.
+    _dir: tempfile::TempDir,
+    file: Utf8PathBuf,
+    /// The directory of the Cargo workspace the diff is of, relative to the
+    /// tree: the paths in it, and in what a tool given it prints, start there.
+    workspace: Utf8PathBuf,
 }
 
 /// `ran`, a pass of `def`'s steps, judged by the names they `left` in their
@@ -1464,6 +1491,34 @@ impl Engine {
         Ok(())
     }
 
+    /// That a command run in `scope` of `tree` builds in `dir`, the target
+    /// directory its step names, which the `[env]` of the repository's mise
+    /// configuration would replace as it would the flags of
+    /// [`Self::keeps_rustflags`].
+    ///
+    /// # Errors
+    /// Where it names another directory, or cannot be read.
+    async fn keeps_target_dir(
+        &self,
+        tree: &Utf8Path,
+        scope: &Utf8Path,
+        dir: &str,
+    ) -> Result<(), String> {
+        let run = (&self.provisioner, self.exec.as_ref());
+        let declared = self
+            .mise_envs
+            .get(run, &self.prepared.root, tree, scope)
+            .await?;
+        if declared.get(CARGO_TARGET_DIR).is_some_and(|set| set != dir) {
+            return Err(format!(
+                "the `[env]` of the repository's mise configuration sets `{CARGO_TARGET_DIR}`, \
+                 and would replace the `{dir}` this check builds in: remove it, or set \
+                 `build.target-dir` in `.cargo/config.toml` instead"
+            ));
+        }
+        Ok(())
+    }
+
     /// That tests run in `scope` of `tree`, where mise declares `declared`,
     /// see the check's own temporary directory, so that what they leave is
     /// found there. The mise `[env]` can set or unset the variables that name
@@ -1627,7 +1682,7 @@ impl Engine {
         if let Some(e) = self.provisioner.pin_error(scope, tool) {
             return Err(e.to_owned());
         }
-        let args = self.expand(def, &step, &self.prepared.root, None, &[], None)?;
+        let args = self.expand(def, &step, &self.prepared.root, (None, None), &[], None)?;
         let command = self.provisioner.command(scope, tool, &step.program, &args);
         let mut plan = self
             .provisioner
@@ -1651,13 +1706,14 @@ impl Engine {
     }
 
     /// A step's arguments, with `tree` the checkout it runs in (the
-    /// worktree root, or the merge-base checkout).
+    /// worktree root, or the merge-base checkout), `base` the merge base and
+    /// `diff` the file that holds the diff from it.
     fn expand(
         &self,
         def: &CheckDef,
         step: &Step,
         tree: &Utf8Path,
-        base: Option<&str>,
+        (base, diff): (Option<&str>, Option<&Utf8Path>),
         files: &[Utf8PathBuf],
         project: Option<&ProjectFile>,
     ) -> Result<Vec<String>, String> {
@@ -1676,6 +1732,7 @@ impl Engine {
                         .ok_or("no merge base")?,
                     head.ok_or("no head commit")?
                 )),
+                Arg::Diff => args.push(diff.ok_or("no diff")?.to_string()),
                 Arg::Files => args.extend(files.iter().map(|f| {
                     if def.scope == "." {
                         f.to_string()
@@ -1793,6 +1850,11 @@ impl Engine {
                 .await
                 .map_err(|e| format!("`{}` did not run: {e}", step.display()))?;
         }
+        if let Some(dir) = step.env.get(CARGO_TARGET_DIR) {
+            self.keeps_target_dir(tree, scope, dir)
+                .await
+                .map_err(|e| format!("`{}` did not run: {e}", step.display()))?;
+        }
         // Under everything set above. Validation refused any name the plan or
         // step could set, but not one the mise `[env]` declares: there the
         // `[env]` wins, as it does under `mise exec`.
@@ -1801,8 +1863,69 @@ impl Engine {
                 .entry(name.clone())
                 .or_insert_with(|| value.clone());
         }
-        plan.timeout = self.options.timeout;
+        plan.timeout = def
+            .time_limit
+            .map_or(self.options.timeout, Duration::from_secs);
         Ok((plan, via_mise))
+    }
+
+    /// The diff [`Arg::Diff`] names, for `step` of `def` run in `tree`: of the
+    /// Rust files of the Cargo workspace the scope is in, whose root a tool
+    /// takes its paths from and which can be above the scope. `None` where
+    /// none differs from the merge base.
+    ///
+    /// # Errors
+    /// Where cargo does not say where the workspace is, or it is not in
+    /// `tree`, or the diff cannot be read or written.
+    async fn base_diff(
+        &self,
+        def: &CheckDef,
+        step: &Step,
+        tree: &Utf8Path,
+        temp: Option<&Utf8Path>,
+    ) -> Result<Option<BaseDiff>, String> {
+        let base = self.prepared.merge_base.clone().ok_or("no merge base")?;
+        let args = ["locate-project", "--workspace", "--message-format", "plain"];
+        let args = args.map(ToOwned::to_owned);
+        let (plan, _) = self.step_plan(def, step, &args, tree, temp).await?;
+        let located = self.exec.run(&plan).await.map_err(|e| e.to_string())?;
+        if !located.succeeded() {
+            return Err(format!(
+                "`{}` failed: {}",
+                plan.display(),
+                error_excerpt(&tail(&located, OutputFormat::ExitCode))
+            ));
+        }
+        let manifest = String::from_utf8_lossy(&located.stdout).trim().to_owned();
+        let tree = tree.to_owned();
+        let read = move || {
+            let root = Utf8Path::new(&manifest)
+                .parent()
+                .and_then(|dir| dir.canonicalize_utf8().ok())
+                .ok_or_else(|| format!("cargo names no workspace manifest: `{manifest}`"))?;
+            let tree = tree.canonicalize_utf8().map_err(|e| e.to_string())?;
+            let workspace = root
+                .strip_prefix(&tree)
+                .map_err(|_| format!("its Cargo workspace is {root}, outside the repository"))?;
+            let diff = git::rust_diff(&root, &base).map_err(|e| e.to_string())?;
+            if diff.is_empty() {
+                return Ok(None);
+            }
+            let unwritten = |e: std::io::Error| format!("no temporary file: {e}");
+            let dir = tempfile::tempdir().map_err(unwritten)?;
+            let file = Utf8Path::from_path(dir.path())
+                .ok_or("temporary directory is not UTF-8")?
+                .join("changes.diff");
+            std::fs::write(&file, diff).map_err(unwritten)?;
+            Ok(Some(BaseDiff {
+                _dir: dir,
+                file,
+                workspace: workspace.to_owned(),
+            }))
+        };
+        tokio::task::spawn_blocking(read)
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     /// Whether cargo, run as `step` is, says that no package of `packages`
@@ -1901,7 +2024,33 @@ impl Engine {
             Ok(steps) => steps,
             Err(e) => return StepsOutcome::error(e, String::new()),
         };
-        let base = self.prepared.merge_base.as_deref();
+        let given_diff = steps.iter().find(|(_, s)| s.args.contains(&Arg::Diff));
+        let diff = match given_diff {
+            None => None,
+            Some((_, step)) => match self.base_diff(def, step, tree, temp).await {
+                Ok(Some(diff)) => Some(diff),
+                Ok(None) => {
+                    return StepsOutcome::pass(
+                        "no Rust file changed since the merge base, so nothing was built"
+                            .to_owned(),
+                    );
+                }
+                Err(e) => {
+                    return StepsOutcome::error(
+                        format!("cannot read what changed since the merge base: {e}"),
+                        String::new(),
+                    );
+                }
+            },
+        };
+        // Where the paths a tool prints start.
+        let printed_from = diff
+            .as_ref()
+            .map_or(def.scope.as_path(), |d| d.workspace.as_path());
+        let base = (
+            self.prepared.merge_base.as_deref(),
+            diff.as_ref().map(|d| d.file.as_path()),
+        );
         let mut last: Option<ProcessOutput> = None;
         let mut passed = "passed".to_owned();
         for (index, step) in &steps {
@@ -1946,7 +2095,7 @@ impl Engine {
                     format!(
                         "`{}` timed out after {}s",
                         step.display(),
-                        self.options.timeout.as_secs()
+                        plan.timeout.as_secs()
                     ),
                     tail(&output, def.output),
                 );
@@ -1969,12 +2118,24 @@ impl Engine {
                     tail(&output, def.output),
                 );
             }
+            if step.tool.as_deref() == Some(MUTANTS_TOOL)
+                && let Some(why) = parse::mutants_not_tested(&output)
+            {
+                let excerpt = error_excerpt(&tail(&output, OutputFormat::ExitCode));
+                return StepsOutcome::error(
+                    format!(
+                        "`{}` could not test the mutants: {why} ({excerpt})",
+                        step.display()
+                    ),
+                    tail(&output, def.output),
+                );
+            }
             if !output.succeeded() {
                 let findings = parse::findings(
                     def.output,
                     &def.check,
                     tree,
-                    &def.scope,
+                    printed_from,
                     &output.stdout,
                     &output.stderr,
                 );
@@ -2054,14 +2215,7 @@ impl Engine {
                 failed_at: Some((steps.len(), output.exit_code)),
             };
         }
-        StepsOutcome {
-            outcome: Outcome::Pass,
-            summary: passed,
-            findings: Vec::new(),
-            log: String::new(),
-            failed_at: None,
-            incomplete: false,
-        }
+        StepsOutcome::pass(passed)
     }
 
     /// Run a check that rewrites tracked files ([`WORKTREE_WRITER`]) in the
@@ -3116,6 +3270,7 @@ mod tests {
         ("cargo-deny", "cargo-deny 0.22.3\n", "0.22.3"),
         ("cargo-hack", "cargo-hack 0.6.48\n", "0.6.48"),
         ("cargo-llvm-cov", "cargo-llvm-cov 0.9.4\n", "0.9.4"),
+        ("cargo-mutants", "cargo-mutants 27.1.0\n", "27.1.0"),
         (
             "cargo-nextest",
             "cargo-nextest 0.9.152 (26ebeda79 2026-11-13)\nrelease: 0.9.152\n",

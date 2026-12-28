@@ -418,7 +418,7 @@ pub fn config_for(detected: &Detected, fixtures: &BTreeSet<Utf8PathBuf>, js: &Js
         out.push_str(
             "\n[rust]\nfmt = true\nclippy = true\ntest = \"nextest\"\nfeatures = \"all\"\n\
              docs = true\ndeny = true\nadvisories = true\nmsrv = false\nsemver = false\n\
-             powerset = false\nunused-deps = false\n",
+             powerset = false\nmutants = false\nunused-deps = false\n",
         );
         scopes(&mut out, "rust", detected, Ecosystem::Rust, &no_keys);
     }

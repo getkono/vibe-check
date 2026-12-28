@@ -6,7 +6,8 @@
 //! environment that reaches those tools (build flags such as `RUSTFLAGS`),
 //! and the content and execute bits of every input file, or the commit range
 //! for a commit check, and the merge base for a check that is given it
-//! ([`Arg::Base`](crate::catalogue::Arg::Base)): what it compares against can
+//! ([`Arg::Base`](crate::catalogue::Arg::Base)) or the diff from it
+//! ([`Arg::Diff`](crate::catalogue::Arg::Diff)): what it compares against can
 //! change while every file stays the same. Checks whose result depends on the outside world
 //! (advisory databases) have no key at all and always run.
 //!
@@ -329,9 +330,9 @@ mod tests {
 
     #[test]
     fn a_check_given_the_merge_base_keys_on_it() {
-        let config = "version = 1\n[rust]\nsemver = true\n[repo]\n\
+        let config = "version = 1\n[rust]\nsemver = true\nmutants = true\n[repo]\n\
              [[repo.command]]\nname = \"ratchet\"\ncommand = [\"ratchet\", \"{base}\"]\n";
-        for check in ["repo.command.ratchet", "rust.semver"] {
+        for check in ["repo.command.ratchet", "rust.semver", "rust.mutants"] {
             let def = def(check, config);
             let at = |base: Option<&str>| {
                 let base = base.map(str::to_owned);

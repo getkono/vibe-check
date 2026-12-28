@@ -14,8 +14,8 @@
 //! is the same for every cause.
 //!
 //! Generic line formats live here; tool-specific ones live in `parse/cargo.rs`
-//! (rustc, clippy, rustdoc, nextest, libtest, cargo-deny), `parse/repo.rs`
-//! (taplo, convco, dependable), `parse/js.rs` (biome, tsc),
+//! (rustc, clippy, rustdoc, nextest, libtest, cargo-mutants, cargo-deny),
+//! `parse/repo.rs` (taplo, convco, dependable), `parse/js.rs` (biome, tsc),
 //! `parse/python.rs` (ruff, pyright, pytest) and `parse/go.rs`
 //! (golangci-lint, `go test`, govulncheck).
 
@@ -31,7 +31,7 @@ mod js;
 mod python;
 mod repo;
 
-pub(crate) use cargo::cross_did_not_build;
+pub(crate) use cargo::{cross_did_not_build, mutants_not_tested};
 
 /// Findings kept per check.
 pub const MAX_FINDINGS: usize = 5000;
@@ -255,6 +255,7 @@ pub fn findings(
         OutputFormat::Sarif => sarif(check, root, scope, &stdout, &mut out),
         OutputFormat::CargoJson => out = cargo::diagnostics(&ctx, &stdout),
         OutputFormat::RustTests => out = cargo::failed_tests(&ctx, &stdout, &stderr),
+        OutputFormat::CargoMutants => out = cargo::mutants(&ctx, &stdout),
         OutputFormat::CargoDeny => out = cargo::deny(&ctx, &stdout, &stderr),
         OutputFormat::Taplo => out = repo::taplo(&ctx, &stdout, &stderr),
         OutputFormat::Convco => out = repo::convco(&ctx, &stdout, &stderr),

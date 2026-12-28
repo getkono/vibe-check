@@ -1,0 +1,9 @@
+Found 12 mutants to test
+ok       Unmutated baseline
+MISSED   src/lib.rs:6:5: replace missed -> bool with true
+MISSED   src/lib.rs:6:5: replace missed -> bool with false
+MISSED   src/lib.rs:6:7: replace > with == in missed
+MISSED   src/lib.rs:6:7: replace > with < in missed
+MISSED   src/lib.rs:6:7: replace > with >= in missed
+TIMEOUT  src/lib.rs:11:11: replace += with *= in spin
+12 mutants tested: 5 missed, 6 caught, 1 timeouts

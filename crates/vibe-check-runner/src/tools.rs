@@ -1868,7 +1868,7 @@ mod tests {
     fn every_tool_a_catalogue_check_names_is_in_the_map() {
         let config = Config::parse(
             "version = 1\n[rust]\nmsrv = true\nsemver = true\npowerset = true\ncoverage = 1\n\
-             unused-deps = true\ntargets = [{ triple = \"wasm32-wasip1\", tool = \"cross\" }]\n\
+             mutants = true\nunused-deps = true\ntargets = [{ triple = \"wasm32-wasip1\", tool = \"cross\" }]\n\
              [rust.msrv-test]\n[go]\n[python]\n[repo]\nshell = [\"shellcheck\", \"shfmt\"]\n",
         )
         .unwrap();

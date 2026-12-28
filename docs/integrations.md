@@ -14,11 +14,12 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | [actionlint](https://github.com/rhysd/actionlint) | check | `aqua:rhysd/actionlint` | 1.7.12 | `repo.actionlint` |
 | [biome](https://biomejs.dev) | check | `aqua:biomejs/biome` | 2.6.10 | `js.biome` |
 | [bun](https://bun.sh) | fallback toolchain | `core:bun` | 1.4.5, unless the repository pins it | `js.biome`, `js.install`, `js.test`, `js.typecheck` |
-| [cargo](https://rustup.rs) | toolchain | native installer | repository pin | `rust.bench-build#<leg>`, `rust.clippy`, `rust.docs`, `rust.fmt`, `rust.msrv-fresh`, `rust.semver`, `rust.targets#<triple>`, `rust.test` |
+| [cargo](https://rustup.rs) | toolchain | native installer | repository pin | `rust.bench-build#<leg>`, `rust.clippy`, `rust.docs`, `rust.fmt`, `rust.msrv-fresh`, `rust.mutants`, `rust.semver`, `rust.targets#<triple>`, `rust.test` |
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | check | `aqua:EmbarkStudios/cargo-deny` | 0.22.3 | `rust.advisories`, `rust.deny` |
 | [cargo-hack](https://github.com/taiki-e/cargo-hack) | check | `github:taiki-e/cargo-hack` | 0.6.48 | `rust.msrv`, `rust.msrv-fresh`, `rust.msrv-test`, `rust.msrv-test#<version>`, `rust.powerset` |
 | [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) | check | `github:taiki-e/cargo-llvm-cov` | 0.9.4 | `rust.coverage` |
-| [cargo-nextest](https://nexte.st) | check | `aqua:nextest-rs/nextest/cargo-nextest` | 0.9.152 | `rust.coverage`, `rust.test` |
+| [cargo-mutants](https://mutants.rs) | check | `github:sourcefrog/cargo-mutants` | 27.1.0 | `rust.mutants` |
+| [cargo-nextest](https://nexte.st) | check | `aqua:nextest-rs/nextest/cargo-nextest` | 0.9.152 | `rust.coverage`, `rust.mutants`, `rust.test` |
 | [cargo-nightly](https://rust-lang.github.io/rustup/concepts/channels.html) | toolchain | native installer | floats with rustup's current nightly | `rust.fmt` |
 | [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) | check | `github:obi1kenobi/cargo-semver-checks` | 0.52.0 | `rust.semver` |
 | [cargo-shear](https://github.com/Boshen/cargo-shear) | check | `github:Boshen/cargo-shear` | 1.14.1 | `rust.unused-deps` |
@@ -77,6 +78,7 @@ Check tools are provisioned through mise at the version below, unless the reposi
 | `rust.msrv-fresh` | rust | build the library and binaries at the declared rust-version against a fresh MSRV-aware resolution | `cargo`, `cargo-hack` | `cargo-json` |  |
 | `rust.msrv-test` | rust | tests at the declared rust-version | `cargo-hack` | `rust-tests` |  |
 | `rust.msrv-test#<version>` | rust | tests of the features that need Rust <version> | `cargo-hack` | `rust-tests` |  |
+| `rust.mutants` | rust | a test fails for each mutation of the changed lines | `cargo`, `cargo-mutants`, `cargo-nextest` | `cargo-mutants` |  |
 | `rust.powerset` | rust | every feature combination builds; no features, each feature alone, and all of them build | `cargo-hack` | `cargo-json` |  |
 | `rust.semver` | rust | cargo-semver-checks against the merge base | `cargo`, `cargo-semver-checks` | `exit-code` |  |
 | `rust.targets#<triple>` | rust | the library and binaries compile for <triple>; the library and binaries compile for <triple>, in cross's container | `cargo`, `cross` | `cargo-json` |  |

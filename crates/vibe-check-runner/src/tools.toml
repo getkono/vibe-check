@@ -97,6 +97,15 @@ version     = ["cargo-llvm-cov", "llvm-cov", "--version"]
 description = "Rust coverage"
 url         = "https://github.com/taiki-e/cargo-llvm-cov"
 
+[cargo-mutants]
+kind        = "check"
+mise        = "github:sourcefrog/cargo-mutants"
+pin         = "27.1.0"
+bin         = "cargo-mutants"
+version     = ["cargo-mutants", "mutants", "--version"]
+description = "Rust mutation testing"
+url         = "https://mutants.rs"
+
 [cargo-shear]
 kind        = "check"
 mise        = "github:Boshen/cargo-shear"

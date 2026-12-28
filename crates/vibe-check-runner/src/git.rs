@@ -535,6 +535,56 @@ pub fn untracked_files_and_in_submodules(root: &Utf8Path) -> Result<Vec<Utf8Path
     Ok(files)
 }
 
+/// The diff of the Rust files under `dir` between the commit `base` and the
+/// files on disk, with each path relative to `dir`: what is committed,
+/// staged, edited, or new and not ignored. Empty where none differs.
+///
+/// Every option that a repository's or a user's git configuration, or an
+/// attribute, could use to change the format is given, so that another program
+/// can read it; without `--text`, a `*.rs binary` attribute would leave out
+/// what changed.
+///
+/// # Errors
+/// [`GitError`] when git fails or a path is not UTF-8.
+pub fn rust_diff(dir: &Utf8Path, base: &str) -> Result<Vec<u8>, GitError> {
+    const FORMAT: &[&str] = &[
+        "--no-optional-locks",
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "diff",
+        "--patch",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--text",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    let changed = ["-M", "--ignore-submodules=all", "--relative", base, "--"];
+    let mut diff = run_git(dir, &[FORMAT, &changed, &["*.rs"]].concat())?;
+    // Git's diff leaves out a file it does not track, but the check is run on
+    // it, and its result is served from the cache once it is committed.
+    for file in ls_files(dir, &["--others", "--exclude-standard", "--", "*.rs"])? {
+        let new = ["--no-index", "--", "/dev/null", file.as_str()];
+        let out = git(dir)
+            .args([FORMAT, &new].concat())
+            .output()
+            .map_err(|e| GitError::Git(format!("cannot run git: {e}")))?;
+        // It exits 1 where the two differ, as they do unless reading failed.
+        if out.status.code() != Some(1) {
+            return Err(GitError::Git(format!(
+                "git diff of the untracked {file} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        diff.extend(out.stdout);
+    }
+    Ok(diff)
+}
+
 /// The submodules checked out in `root`: each path with where it is. One whose
 /// `.git` is no repository is an error: git run there would answer for the
 /// repository around it.
@@ -1382,6 +1432,40 @@ mod tests {
             .map(Into::into)
             .collect();
         assert_eq!(files, ["new/clippy.toml"]);
+    }
+
+    #[test]
+    fn the_rust_diff_holds_every_change_to_a_rust_file_under_the_directory() {
+        let mut repo = TestRepo::init();
+        repo.write("a/src/lib.rs", "pub fn one() {}\n");
+        repo.write("a/src/same.rs", "pub fn same() {}\n");
+        repo.write("b/src/lib.rs", "pub fn other() {}\n");
+        repo.write("notes.md", "x\n");
+        // Neither may change what is printed.
+        repo.write(".gitattributes", "*.rs binary\n");
+        repo.git(&["config", "diff.noprefix", "true"]);
+        let base = repo.commit("chore: base");
+        let diff = |dir: &str| {
+            String::from_utf8(rust_diff(&repo.root().join(dir), &base).unwrap()).unwrap()
+        };
+        assert_eq!(diff("a"), "");
+
+        repo.write("notes.md", "y\n");
+        repo.write("b/src/lib.rs", "pub fn changed() {}\n");
+        assert_eq!(diff("a"), "", "another directory's change is not its own");
+
+        repo.write("a/src/lib.rs", "pub fn two() {}\n");
+        repo.write("a/src/new é.rs", "pub fn new() {}\n");
+        let text = diff("a");
+        for part in [
+            "+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn one() {}\n+pub fn two() {}\n",
+            "--- /dev/null\n+++ b/src/new é.rs",
+            "+pub fn new() {}\n",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("changed"), "{text}");
+        assert!(diff(".").contains("+++ b/a/src/lib.rs\n"));
     }
 
     #[test]
