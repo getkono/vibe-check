@@ -80,7 +80,10 @@ until = 2027-01-15
   check's program runs in turn, such as the `cargo-nextest` that `cargo nextest`
   runs, is the one mise provides, even if another is in a directory before
   mise's shims on your `PATH`. vibe-check sets `MISE_ACTIVATE_AGGRESSIVE=1` on
-  the mise commands it runs, `mise env` included.
+  the mise commands it runs, `mise env` included. cargo looks for a subcommand
+  in `$CARGO_HOME/bin` before all of `PATH`, unless that directory is on `PATH`,
+  so vibe-check adds it at the end for the commands it runs through mise. A
+  `CARGO_HOME` that your mise `[env]` sets or unsets counts.
 - **mise's `[env]` reaches every check.** With mise on PATH, every command a
   check runs sees the environment your mise configuration declares for the
   directory it runs in, the files `MISE_ENV` selects included. A toolchain you

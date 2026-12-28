@@ -459,6 +459,60 @@ fn a_cargo_subcommand_earlier_on_path_never_replaces_the_pinned_one() {
 }
 
 #[test]
+fn a_cargo_subcommand_in_cargos_home_never_replaces_the_pinned_one() {
+    let mut f = Fixture::new(MISE_TOML);
+    f.repo.write(
+        "vibe-check.toml",
+        CONFIG.replace("\"cargo\"", "\"nextest\""),
+    );
+    f.repo.commit("chore: nextest");
+    let state = f.state().to_owned();
+    // As cargo does, look for `cargo-SUBCOMMAND` in its home's `bin` first,
+    // unless `PATH` holds that directory. The stub mise sets no `[env]`, so
+    // the home it declares is read from a file.
+    f.stubs.add(
+        "cargo",
+        &format!(
+            "bin=$(cat {state}/home)/bin\n\
+             case \":$PATH:\" in *\":$bin:\"*) ;; *) PATH=\"$bin:$PATH\";; esac\n\
+             case \"$1\" in deny|nextest) exec \"cargo-$1\" \"$@\";; esac\n\
+             [ \"$1\" = \"--version\" ] && echo \"cargo 1.0.0-stub\"\nexit 0"
+        ),
+    );
+    let provided = state.join("provided");
+    std::fs::create_dir(&provided).unwrap();
+    let absolute = state.join("cargo-home");
+    let root = f.repo.root().canonicalize_utf8().unwrap();
+    // The second is relative to the directory cargo runs in.
+    for (declared, home) in [
+        (absolute.clone(), absolute),
+        (".cargo-home".into(), root.join(".cargo-home")),
+    ] {
+        let bins = home.join("bin");
+        std::fs::create_dir_all(&bins).unwrap();
+        std::fs::write(state.join("home"), home.as_str()).unwrap();
+        for bin in ["cargo-deny", "cargo-nextest"] {
+            for (from, dir) in [("pinned", &provided), ("home", &bins)] {
+                let run = format!("echo \"{from} {bin} $*\" >> {state}/ran\necho \"{bin} 1.0.0\"");
+                f.stubs.add(bin, &run);
+                std::fs::rename(f.stubs.dir().join(bin), dir.join(bin)).unwrap();
+            }
+        }
+        f.declare_env(&format!(r#"{{"CARGO_HOME": "{declared}"}}"#));
+        f.run();
+        let ran = std::fs::read_to_string(state.join("ran")).unwrap();
+        for call in ["pinned cargo-deny deny", "pinned cargo-nextest nextest run"] {
+            assert!(
+                ran.lines().any(|line| line.starts_with(call)),
+                "{declared}: no `{call}`: {ran}"
+            );
+        }
+        assert!(!ran.contains("home "), "{declared}: {ran}");
+        std::fs::remove_file(state.join("ran")).unwrap();
+    }
+}
+
+#[test]
 fn a_tool_mise_cannot_provision_is_an_error_carrying_mises_own_error() {
     let f = Fixture::new("[tools]\njava = \"temurin-21.0.12+101.0.LTS\"\n");
     std::fs::write(f.state().join("fail"), "cargo-deny").unwrap();
