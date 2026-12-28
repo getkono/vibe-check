@@ -18,8 +18,8 @@ use serde::Serialize;
 use crate::config::{
     ActionsTool, CommandGroup, CommandOrder, Commits, Config, DepsTool, Features, GoLint, JsCheck,
     JsTest, JsTypecheck, LegCheck, MsrvTest, PackageManager, Platform, Powerset, PythonCheck,
-    PythonTest, PythonTypecheck, RepoConfig, RustCoverage, RustFmt, RustLeg, RustTest, Scope,
-    ShellTool, TomlTool,
+    PythonTest, PythonTypecheck, RepoConfig, RustCoverage, RustFmt, RustLeg, RustTarget, RustTest,
+    Scope, ShellTool, TargetTool, TomlTool,
 };
 use crate::ecosystem::Ecosystem;
 
@@ -233,6 +233,21 @@ impl Step {
             Some(Arg::Lit(arg)) => arg
                 .strip_prefix('+')
                 .filter(|v| v.starts_with(|c: char| c.is_ascii_digit())),
+            _ => None,
+        }
+    }
+
+    /// The target whose standard library the step's cargo needs from rustup:
+    /// its `--target`. None for [`CROSS_TOOL`], which installs what its
+    /// container needs itself.
+    #[must_use]
+    pub fn rustup_target(&self) -> Option<&str> {
+        if self.tool.as_deref() != Some("cargo") {
+            return None;
+        }
+        let flag = |arg: &Arg| matches!(arg, Arg::Lit(a) if a == "--target");
+        match self.args.get(self.args.iter().position(flag)? + 1) {
+            Some(Arg::Lit(triple)) => Some(triple),
             _ => None,
         }
     }
@@ -533,6 +548,9 @@ fn set_rustflags(config: &Config, def: &mut CheckDef) {
 /// is in files the catalogue does not read, and scopes that share none still
 /// share the package manager's global cache, so installs run one at a time.
 pub const JS_INSTALL: &str = "js-install";
+
+/// The tool-map id of cross, which runs cargo in a container.
+pub const CROSS_TOOL: &str = "cross";
 
 /// Where `rust.coverage` writes its lcov report, relative to the scope it
 /// runs in. dist/run.sh reads the same path for the action's output.
@@ -1043,6 +1061,52 @@ fn add_msrv_tests(b: &mut Builder, test: &MsrvTest, features: Features) {
     }
 }
 
+/// `rust.targets#TRIPLE`: `cargo check` of each member's library and binaries
+/// for one other target.
+///
+/// In the release profile, unlike every other build here: what is built for
+/// another target is a release, and code behind `not(debug_assertions)` is
+/// compiled by no other check. Tests, benches and examples are left out, as
+/// no user of that target builds them.
+fn add_target(b: &mut Builder, target: &RustTarget, features: &[&str]) {
+    let triple = target.triple.as_str();
+    let check = ["check", "--workspace", "--release", "--target", triple];
+    let json = "--message-format=json";
+    let (summary, steps) = match target.tool {
+        TargetTool::Cargo => (
+            format!("the library and binaries compile for {triple}"),
+            vec![Step::cargo("cargo", &[&check[..], &[json]].concat()).lits(features)],
+        ),
+        // cross runs `cargo metadata` itself first, without `--locked`, which
+        // rewrites a stale `Cargo.lock` that its own `--locked` build then
+        // accepts. `cargo fetch --locked` fails on one before that.
+        //
+        // Its target directory is the triple's alone. Cargo keeps build
+        // scripts outside the triple's part of a target directory, and one
+        // linked against the libc of this machine, or of another triple's
+        // image, need not run in this one's.
+        TargetTool::Cross => (
+            format!("the library and binaries compile for {triple}, in cross's container"),
+            vec![
+                Step::cargo("cargo", &["fetch"]),
+                Step::new(CROSS_TOOL, "cross", &check)
+                    .lits(&["--target-dir", &format!("target/cross/{triple}")])
+                    .lits(&[json, "--locked"])
+                    .lits(features)
+                    .with("cargo"),
+            ],
+        ),
+    };
+    let def = b.add(
+        &format!("rust.targets#{triple}"),
+        &summary,
+        steps,
+        all_files(),
+    );
+    def.output = OutputFormat::CargoJson;
+    def.exclusive = Some("cargo".to_owned());
+}
+
 fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
     let Some(rust) = &config.rust else { return };
     let features: &[&str] = match rust.features {
@@ -1237,6 +1301,9 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
         }
         if let Some(test) = &rust.msrv_test {
             add_msrv_tests(&mut b, test, rust.features);
+        }
+        for target in rust.targets.iter().flatten() {
+            add_target(&mut b, target, features);
         }
         if rust.semver {
             // cargo-semver-checks has no `--locked`, and resolves the
@@ -2010,7 +2077,7 @@ pub fn every_variant() -> Vec<CheckDef> {
         checks: vec![LegCheck::BenchBuild],
         scope: None,
     };
-    let rust = |fmt, test, powerset| RustConfig {
+    let rust = |fmt, test, powerset, tool| RustConfig {
         fmt,
         clippy: true,
         test,
@@ -2032,6 +2099,10 @@ pub fn every_variant() -> Vec<CheckDef> {
             lines: 80,
             ..RustCoverage::default()
         }),
+        targets: Some(vec![RustTarget {
+            triple: "<triple>".to_owned(),
+            tool,
+        }]),
         unused_deps: true,
         rustflags: None,
         test_leaks: Vec::new(),
@@ -2058,7 +2129,12 @@ pub fn every_variant() -> Vec<CheckDef> {
     };
     let mut configs = vec![Config {
         version: crate::config::VERSION,
-        rust: Some(rust(RustFmt::Toolchain, RustTest::Nextest, Powerset::Full)),
+        rust: Some(rust(
+            RustFmt::Toolchain,
+            RustTest::Nextest,
+            Powerset::Full,
+            TargetTool::Cargo,
+        )),
         js: Some(js(PackageManager::Bun)),
         python: Some(python(PythonTypecheck::Mypy)),
         go: Some(GoConfig {
@@ -2077,6 +2153,7 @@ pub fn every_variant() -> Vec<CheckDef> {
             RustFmt::Nightly,
             RustTest::Cargo,
             Powerset::EachFeature,
+            TargetTool::Cross,
         )),
         js: Some(js(PackageManager::Pnpm)),
         python: Some(python(PythonTypecheck::Pyright)),
@@ -2102,8 +2179,9 @@ pub fn every_variant() -> Vec<CheckDef> {
 
 /// Every check id this build knows, whatever the configuration. Used to
 /// reject a waiver, baseline override or selector that names nothing.
-/// `rust.bench-build` is not one: it only runs in a `[[rust.leg]]`, so without
-/// a leg's name it names nothing.
+/// `rust.bench-build` and `rust.targets` are not among them: a check's id
+/// always goes on to name the `[[rust.leg]]` or the triple, so without that
+/// they name nothing.
 #[must_use]
 pub fn known_check_ids() -> Vec<&'static str> {
     vec![
@@ -2300,6 +2378,7 @@ group = "cargo"
         let mut known: Vec<String> = known_check_ids().into_iter().map(str::to_owned).collect();
         known.push("rust.bench-build#<leg>".to_owned());
         known.push("rust.msrv-test#<version>".to_owned());
+        known.push("rust.targets#<triple>".to_owned());
         known.sort();
         assert_eq!(ids, known);
         // Each package manager and type checker contributes its own variant.
@@ -2726,6 +2805,48 @@ group = "cargo"
     }
 
     #[test]
+    fn each_target_is_a_check_of_its_own() {
+        let keys = "targets = [\"x86_64-apple-darwin\", \
+                    { triple = \"aarch64-unknown-linux-musl\", tool = \"cross\" }]\n";
+        for (features, flag) in [("all", " --all-features"), ("default", "")] {
+            let without = rust_with(features, "");
+            let mut with = rust_with(features, keys);
+            for (id, lines, target) in [
+                (
+                    "rust.targets#x86_64-apple-darwin",
+                    vec![format!(
+                        "cargo check --workspace --release --target x86_64-apple-darwin \
+                         --message-format=json --locked{flag}"
+                    )],
+                    Some("x86_64-apple-darwin"),
+                ),
+                (
+                    "rust.targets#aarch64-unknown-linux-musl",
+                    vec![
+                        "cargo fetch --locked".to_owned(),
+                        format!(
+                            "cross check --workspace --release --target \
+                             aarch64-unknown-linux-musl \
+                             --target-dir target/cross/aarch64-unknown-linux-musl \
+                             --message-format=json --locked{flag}"
+                        ),
+                    ],
+                    None,
+                ),
+            ] {
+                let def = with.remove(id).unwrap();
+                let shown: Vec<String> = def.steps.iter().map(Step::display).collect();
+                assert_eq!(shown, lines);
+                assert_eq!(def.steps.iter().find_map(Step::rustup_target), target);
+                assert_eq!(def.output, OutputFormat::CargoJson);
+                assert_eq!(def.exclusive.as_deref(), Some("cargo"));
+                assert_eq!(def.inputs, Inputs::Repository);
+            }
+            assert_eq!(with, without, "it changes no other check");
+        }
+    }
+
+    #[test]
     fn a_leg_can_build_the_benches_without_running_them() {
         let leg = LEG.replace("\"clippy\"", "\"bench-build\"");
         let def = rust(&leg).remove("rust.bench-build#fault").unwrap();
@@ -2935,7 +3056,8 @@ group = "cargo"
     fn every_rust_check_covers_every_workspace_member() {
         let config = Config::parse(
             "version = 1\n[rust]\nmsrv = true\nsemver = true\npowerset = true\n\
-             coverage = 80\nunused-deps = true\n",
+             coverage = 80\nunused-deps = true\n\
+             targets = [\"wasm32-unknown-unknown\"]\n",
         )
         .unwrap();
         let defs = build(&config);
@@ -2972,7 +3094,9 @@ group = "cargo"
         build(
             &Config::parse(&format!(
                 "version = 1\n[rust]\ntest = \"{test}\"\nmsrv = \"both\"\nsemver = true\n\
-                 powerset = true\ncoverage = 80\nunused-deps = true\n"
+                 powerset = true\ncoverage = 80\nunused-deps = true\n\
+                 targets = [\"wasm32-unknown-unknown\", \
+                 {{ triple = \"aarch64-unknown-linux-musl\", tool = \"cross\" }}]\n"
             ))
             .unwrap(),
         )
@@ -2981,9 +3105,9 @@ group = "cargo"
         .collect()
     }
 
-    /// The tools whose cargo subcommand takes no `--locked`: their check
-    /// runs `cargo fetch --locked` before them instead.
-    const NO_LOCKED_FLAG: [&str; 1] = ["cargo-semver-checks"];
+    /// The tools that can rewrite the lockfile whatever they are given: their
+    /// check runs `cargo fetch --locked` before them.
+    const NO_LOCKED_FLAG: [&str; 2] = ["cargo-semver-checks", CROSS_TOOL];
 
     #[test]
     fn no_cargo_step_can_rewrite_the_lockfile() {
@@ -3001,6 +3125,8 @@ group = "cargo"
                 "rust.semver",
                 "rust.powerset",
                 "rust.coverage",
+                "rust.targets#wasm32-unknown-unknown",
+                "rust.targets#aarch64-unknown-linux-musl",
                 "rust.unused-deps",
             ] {
                 assert!(ids.contains(&check), "{check} is planned under {test}");

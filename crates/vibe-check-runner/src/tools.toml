@@ -65,6 +65,20 @@ version     = ["cargo-hack", "hack", "--version"]
 description = "Rust MSRV and feature powerset builds"
 url         = "https://github.com/taiki-e/cargo-hack"
 
+# Runs cargo in a container that has a C toolchain for the target. The
+# container engine, Docker or Podman, comes from the machine. A release pulls
+# the container images of its own version.
+[cross]
+kind = "check"
+mise = "github:cross-rs/cross"
+pin  = "0.2.5"
+bin  = "cross"
+# Not `cross --version`, which reads the workspace first and so rewrites a stale
+# `Cargo.lock`. Every release and `cargo install cross` provide both programs.
+version     = ["cross-util", "--version"]
+description = "Rust checks for other targets in a container"
+url         = "https://github.com/cross-rs/cross"
+
 [cargo-semver-checks]
 kind        = "check"
 mise        = "github:obi1kenobi/cargo-semver-checks"

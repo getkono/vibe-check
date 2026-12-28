@@ -302,3 +302,128 @@ fn a_newer_toolchain_that_cannot_be_installed_blocks_its_own_check_alone() {
         }
     }
 }
+
+/// The default checks, and one for each of two other targets.
+fn targets() -> String {
+    format!("{CONFIG}targets = [\"wasm32-wasip1\", \"x86_64-unknown-linux-musl\"]\n")
+}
+
+#[test]
+fn a_target_is_installed_into_the_toolchain_before_any_check_starts() {
+    for toolchain_file in [true, false] {
+        let f = Fixture::with(toolchain_file, &targets());
+        let report = f.run();
+        for (id, outcome) in outcomes(&report) {
+            assert_eq!(outcome, Outcome::Pass, "{id}: {report:#?}");
+        }
+        let log = f.log();
+        let mut expected = vec![
+            "rustup target add wasm32-wasip1",
+            "rustup target add x86_64-unknown-linux-musl",
+        ];
+        if toolchain_file {
+            expected.insert(0, "rustup toolchain install --no-self-update");
+        }
+        assert_eq!(log[..expected.len()], expected, "{log:#?}");
+        let run = "cargo check --workspace --release --target wasm32-wasip1 \
+                   --message-format=json --locked --all-features";
+        assert!(log.iter().any(|l| l == run), "{log:#?}");
+    }
+}
+
+#[test]
+fn a_target_is_installed_into_the_toolchain_its_scope_uses() {
+    // The scope's own toolchain file, one above it, and none at all.
+    for (file, dir) in [
+        (Some("crates/app/rust-toolchain.toml"), "crates/app"),
+        (Some("crates/rust-toolchain.toml"), "crates"),
+        (None, "crates/app"),
+    ] {
+        let config = "version = 1\n[rust]\ntest = \"cargo\"\n\
+                      targets = [\"wasm32-wasip1\"]\n[[rust.scope]]\n\
+                      path = \".\"\n[[rust.scope]]\npath = \"crates/app\"\n";
+        let mut f = Fixture::with(false, config);
+        f.repo.write(
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        f.repo.write("crates/app/src/lib.rs", "pub fn f() {}\n");
+        if let Some(file) = file {
+            f.repo.write(file, "[toolchain]\nchannel = \"1.94\"\n");
+        }
+        f.repo.commit("feat: a nested workspace");
+        f.stubs.add(
+            "rustup",
+            &format!(
+                "echo \"$PWD $*\" >> {0}/rustup-log\ntouch {0}/installed",
+                f.state()
+            ),
+        );
+        let report = f.run();
+        for (id, outcome) in outcomes(&report) {
+            assert_eq!(outcome, Outcome::Pass, "{id}: {report:#?}");
+        }
+        let log = std::fs::read_to_string(f.state().join("rustup-log")).unwrap();
+        let root = f.repo.root().canonicalize_utf8().unwrap();
+        let expected =
+            [root.clone(), root.join(dir)].map(|d| format!("{d} target add wasm32-wasip1"));
+        let added: Vec<&str> = log.lines().filter(|l| l.contains(" target ")).collect();
+        assert_eq!(added, expected, "{file:?}: {log}");
+    }
+}
+
+#[test]
+fn a_target_that_cannot_be_installed_blocks_its_own_check_alone() {
+    let f = Fixture::with(true, &targets());
+    std::fs::write(f.state().join("installed"), "").unwrap();
+    f.stubs.add(
+        "rustup",
+        "[ \"$3\" = wasm32-wasip1 ] || exit 0\n\
+         echo \"error: component 'rust-std' for target '$3' is unavailable\" >&2\nexit 1",
+    );
+    let report = f.run();
+    for result in &report.results {
+        let expected = if result.id == "rust.targets#wasm32-wasip1" {
+            let why = "failed (exit 1): error: component 'rust-std'";
+            assert!(result.summary.contains(why), "{}", result.summary);
+            Outcome::Error
+        } else {
+            Outcome::Pass
+        };
+        assert_eq!(result.outcome, expected, "{}: {report:#?}", result.id);
+    }
+}
+
+#[test]
+fn a_target_without_rustup_is_an_error() {
+    // No toolchain file, so nothing but the targets needs rustup.
+    let f = Fixture::with(false, &targets());
+    std::fs::write(f.state().join("installed"), "").unwrap();
+    std::fs::remove_file(f.stubs.dir().join("rustup")).unwrap();
+    let report = f.run();
+    for result in &report.results {
+        let expected = if result.id.starts_with("rust.targets#") {
+            let why = "rustup is not installed";
+            assert!(result.summary.contains(why), "{}", result.summary);
+            Outcome::Error
+        } else {
+            Outcome::Pass
+        };
+        assert_eq!(result.outcome, expected, "{}: {report:#?}", result.id);
+    }
+}
+
+#[test]
+fn a_toolchain_that_cannot_be_installed_is_not_asked_for_a_target() {
+    let f = Fixture::with(true, &targets());
+    f.stubs.add(
+        "rustup",
+        &format!("echo \"rustup $*\" >> {}/log\nexit 1", f.state()),
+    );
+    let report = f.run();
+    for result in &report.results {
+        assert_eq!(result.outcome, Outcome::Error, "{}: {report:#?}", result.id);
+    }
+    let log = f.log();
+    assert_eq!(log, ["rustup toolchain install --no-self-update"]);
+}

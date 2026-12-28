@@ -491,6 +491,31 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_target_or_changing_its_tool_is_surfaced() {
+        let base = "version = 1\n[rust]\ntargets = [\"x86_64-unknown-linux-musl\", \
+                    \"aarch64-apple-darwin\"]\n";
+        let fewer = base.replace(", \"aarch64-apple-darwin\"", "");
+        assert_eq!(
+            details(base, &fewer),
+            [(
+                "check-disabled".to_owned(),
+                "`rust.targets#aarch64-apple-darwin` runs on the merge base and not here"
+                    .to_owned()
+            )]
+        );
+        assert!(kinds(&fewer, base).is_empty(), "a new target checks more");
+        assert_eq!(
+            kinds(base, "version = 1\n[rust]\n"),
+            ["check-disabled", "check-disabled"]
+        );
+        let cross = base.replace(
+            "\"aarch64-apple-darwin\"",
+            "{ triple = \"aarch64-apple-darwin\", tool = \"cross\" }",
+        );
+        assert_eq!(kinds(base, &cross), ["check-changed"]);
+    }
+
+    #[test]
     fn passing_a_host_variable_is_surfaced_and_its_value_is_not() {
         let base = "version = 1\n[env]\npass = [\"FFMPEG_DIR\"]\n";
         let head = "version = 1\n[env]\npass = [\"FFMPEG_DIR\", \"PKG_CONFIG_PATH\"]\n\
