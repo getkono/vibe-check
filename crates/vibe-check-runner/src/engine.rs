@@ -1961,8 +1961,7 @@ impl Engine {
                 );
             }
             if step.tool.as_deref() == Some(CROSS_TOOL)
-                && !output.truncated
-                && let Some(why) = parse::cross_did_not_build(&output.stdout, &output.stderr)
+                && let Some(why) = parse::cross_did_not_build(&output)
             {
                 let excerpt = error_excerpt(&tail(&output, OutputFormat::ExitCode));
                 return StepsOutcome::error(

@@ -313,8 +313,10 @@ run, so a symbol missing at link time is not found.
   Podman, running and reachable. It is an error, never a pass, when cargo did
   not get to build in the container, or when cross has no image for the triple
   (every Apple one) and would use the machine's cargo. Name an image in
-  `Cross.toml` for those, or use `"cargo"`.
-  - cross releases no build of itself for Linux on ARM.
+  `Cross.toml` for those, or use `"cargo"`. A run that exits 0 after printing
+  more than the 8 MiB vibe-check reads of a stream is an error too.
+  - cross releases builds of itself for x86_64 machines only, so `"cross"` is
+    an error on Linux on ARM and on Macs with Apple silicon.
   - An engine found through `DOCKER_HOST`, or chosen with
     `CROSS_CONTAINER_ENGINE`, needs that variable in [`env.pass`](#env).
   - `rust.rustflags` reaches the container. Most other variables do only when

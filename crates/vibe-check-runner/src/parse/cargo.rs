@@ -7,6 +7,7 @@ use serde_json::Value;
 use vibe_check_core::result::{Finding, fingerprint};
 
 use super::{Ctx, Sink, strip_ansi};
+use crate::exec::ProcessOutput;
 
 /// The JSON objects among `text`'s lines; anything else is skipped.
 fn json_lines(text: &str) -> impl Iterator<Item = Value> + '_ {
@@ -175,13 +176,22 @@ const CROSS_FELL_BACK: &str = "Falling back to `cargo` on the host";
 /// in a container, or never got as far as building there. Its exit status
 /// does not tell: a missing container engine is a failure like a compiler
 /// error is, and a build on this machine a pass.
-pub(crate) fn cross_did_not_build(stdout: &[u8], stderr: &[u8]) -> Option<&'static str> {
-    if String::from_utf8_lossy(stderr).contains(CROSS_FELL_BACK) {
+///
+/// Output cut off at the cap may be missing either message, so it cannot
+/// support a pass. A run that failed blocks as it is, and keeps the compiler
+/// errors that were read.
+pub(crate) fn cross_did_not_build(output: &ProcessOutput) -> Option<&'static str> {
+    if String::from_utf8_lossy(&output.stderr).contains(CROSS_FELL_BACK) {
         Some(
             "cross has no container image for this target, and used the cargo of this machine; \
              name an image in `Cross.toml`, or check the target with `tool = \"cargo\"`",
         )
-    } else if build_finished(&String::from_utf8_lossy(stdout)) {
+    } else if output.truncated {
+        output.succeeded().then_some(
+            "its output was cut off at the output cap, so whether cargo built in the container is \
+             unknown",
+        )
+    } else if build_finished(&String::from_utf8_lossy(&output.stdout)) {
         None
     } else {
         Some("cargo did not get to build in the container; cross needs Docker or Podman running")
@@ -787,7 +797,13 @@ mod tests {
             )
         };
         let why = |stdout: &str, stderr: &str| {
-            cross_did_not_build(stdout.as_bytes(), stderr.as_bytes()).unwrap_or("built")
+            let output = ProcessOutput {
+                exit_code: Some(0),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                ..ProcessOutput::default()
+            };
+            cross_did_not_build(&output).unwrap_or("built")
         };
         assert_eq!(
             why(&built(true), "    Finished `release` profile\n"),

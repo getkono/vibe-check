@@ -4246,6 +4246,37 @@ fn a_target_cross_did_not_build_in_a_container_is_an_error() {
 }
 
 #[test]
+fn a_cross_run_whose_output_was_cut_off_never_passes() {
+    let entry = "{ triple = \"wasm32-wasip1\", tool = \"cross\" }";
+    let id = "rust.targets#wasm32-wasip1";
+    let flood = "yes | head -c 9000000";
+    let fell_back = "echo '[cross] note: Falling back to `cargo` on the host.' >&2";
+    let built = "echo '{\"reason\":\"build-finished\",\"success\":true}'";
+    for (cross, why) in [
+        (
+            format!("{fell_back}; {flood}; exit 0"),
+            "no container image for this target",
+        ),
+        // The message that ends cargo's stream is past the cap.
+        (format!("{flood}; {built}; exit 0"), "cut off"),
+        (format!("{built}; {flood} >&2; exit 0"), "cut off"),
+    ] {
+        let out = run_msrv(&target_fixture(entry, &cross));
+        let result = result_of(&out, id);
+        assert_eq!(result["outcome"], "error", "{cross}: {result}");
+        let summary = result["summary"].as_str().unwrap();
+        assert!(summary.contains(why), "{cross}: {summary}");
+    }
+
+    // A failed build still reports the compiler errors that were read.
+    let cross = format!("cargo \"$@\"; {flood}; exit 101");
+    let out = run_msrv(&target_fixture(entry, &cross));
+    let result = result_of(&out, id);
+    assert_eq!(result["outcome"], "fail", "{result}");
+    assert_eq!(result["findings"][0]["rule"], "E0425", "{result}");
+}
+
+#[test]
 fn a_stale_lockfile_fails_before_cross_can_rewrite_it() {
     // Any run of cross can, one that only asks for its version included.
     let entry = "{ triple = \"x86_64-unknown-linux-musl\", tool = \"cross\" }";
