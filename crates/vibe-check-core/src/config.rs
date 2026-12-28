@@ -621,6 +621,122 @@ fn coverage_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
     })
 }
 
+/// What runs `cargo check` for a target of `rust.targets`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TargetTool {
+    /// The scope's own cargo. A build script that compiles C needs a C
+    /// toolchain for the target on this machine.
+    #[default]
+    Cargo,
+    /// [cross](https://github.com/cross-rs/cross), in a container that has
+    /// that C toolchain.
+    Cross,
+}
+
+/// A target of `rust.targets`. A bare triple is one checked with cargo.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RustTarget {
+    /// The target triple. The check's id is `rust.targets#TRIPLE`.
+    pub triple: String,
+    /// What checks it.
+    #[serde(default)]
+    pub tool: TargetTool,
+}
+
+/// `rust.targets`, each entry a triple or a table.
+fn targets<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<RustTarget>>, D::Error> {
+    struct Entry(RustTarget);
+    impl<'de> Deserialize<'de> for Entry {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(Visitor).map(Entry)
+        }
+    }
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = RustTarget;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a target triple, or a table with `triple`")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, triple: &str) -> Result<RustTarget, E> {
+            Ok(RustTarget {
+                triple: triple.to_owned(),
+                tool: TargetTool::default(),
+            })
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<RustTarget, A::Error> {
+            RustTarget::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(Some(entries.into_iter().map(|Entry(t)| t).collect()))
+}
+
+fn targets_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let table = generator.subschema_for::<RustTarget>();
+    schemars::json_schema!({
+        "description": "Opt-in: other target triples to check the workspace for, each a triple or a table.",
+        "type": "array",
+        "minItems": 1,
+        "items": {
+            "anyOf": [
+                { "type": "string", "description": "A target triple, checked with cargo." },
+                table
+            ]
+        }
+    })
+}
+
+/// The triples `rust.targets` accepts: those rustup has a standard library
+/// for, as `rustup target list` prints them for Rust 1.85, 1.88, 1.94, 1.101 and
+/// the nightly after it. A name that is not one is a mistake in the file, and
+/// is refused before anything runs. A toolchain that lacks one of these cannot
+/// install it, which is an error.
+const TRIPLES: &str = "\
+    aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-macabi aarch64-apple-ios-sim \
+    aarch64-apple-tvos aarch64-apple-tvos-sim aarch64-apple-visionos \
+    aarch64-apple-visionos-sim aarch64-apple-watchos aarch64-apple-watchos-sim \
+    aarch64-linux-android aarch64-pc-windows-gnullvm aarch64-pc-windows-msvc \
+    aarch64-unknown-freebsd aarch64-unknown-fuchsia aarch64-unknown-linux-gnu \
+    aarch64-unknown-linux-musl aarch64-unknown-linux-ohos aarch64-unknown-none \
+    aarch64-unknown-none-softfloat aarch64-unknown-uefi arm64ec-pc-windows-msvc \
+    armebv7r-none-eabi armebv7r-none-eabihf arm-linux-androideabi arm-unknown-linux-gnueabi \
+    arm-unknown-linux-gnueabihf arm-unknown-linux-musleabi arm-unknown-linux-musleabihf \
+    armv5te-unknown-linux-gnueabi armv5te-unknown-linux-musleabi armv7a-none-eabi \
+    armv7a-none-eabihf armv7-linux-androideabi armv7r-none-eabi armv7r-none-eabihf \
+    armv7-unknown-linux-gnueabi armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabi \
+    armv7-unknown-linux-musleabihf armv7-unknown-linux-ohos armv8r-none-eabihf \
+    i586-pc-windows-msvc i586-unknown-linux-gnu i586-unknown-linux-musl i686-linux-android \
+    i686-pc-windows-gnu i686-pc-windows-gnullvm i686-pc-windows-msvc i686-unknown-freebsd \
+    i686-unknown-linux-gnu i686-unknown-linux-musl i686-unknown-uefi \
+    loongarch32-unknown-none loongarch32-unknown-none-softfloat \
+    loongarch64-unknown-linux-gnu loongarch64-unknown-linux-musl loongarch64-unknown-none \
+    loongarch64-unknown-none-softfloat nvptx64-nvidia-cuda powerpc64le-unknown-linux-gnu \
+    powerpc64le-unknown-linux-musl powerpc64-unknown-linux-gnu powerpc64-unknown-linux-musl \
+    powerpc-unknown-linux-gnu riscv32imac-unknown-none-elf riscv32imafc-unknown-none-elf \
+    riscv32imc-unknown-none-elf riscv32im-unknown-none-elf riscv32i-unknown-none-elf \
+    riscv64a23-unknown-linux-gnu riscv64gc-unknown-linux-gnu riscv64gc-unknown-linux-musl \
+    riscv64gc-unknown-none-elf riscv64imac-unknown-none-elf s390x-unknown-linux-gnu \
+    sparc64-unknown-linux-gnu sparcv9-sun-solaris thumbv6m-none-eabi thumbv7a-none-eabi \
+    thumbv7a-none-eabihf thumbv7em-none-eabi thumbv7em-none-eabihf thumbv7m-none-eabi \
+    thumbv7neon-linux-androideabi thumbv7neon-unknown-linux-gnueabihf thumbv7r-none-eabi \
+    thumbv7r-none-eabihf thumbv8m.base-none-eabi thumbv8m.main-none-eabi \
+    thumbv8m.main-none-eabihf thumbv8r-none-eabihf wasm32-unknown-emscripten \
+    wasm32-unknown-unknown wasm32v1-none wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2 \
+    wasm32-wasip3 x86_64-apple-darwin x86_64-apple-ios x86_64-apple-ios-macabi \
+    x86_64-fortanix-unknown-sgx x86_64-linux-android x86_64-pc-solaris x86_64-pc-windows-gnu \
+    x86_64-pc-windows-gnullvm x86_64-pc-windows-msvc x86_64-unknown-freebsd \
+    x86_64-unknown-fuchsia x86_64-unknown-illumos x86_64-unknown-linux-gnu \
+    x86_64-unknown-linux-gnuasan x86_64-unknown-linux-gnumsan x86_64-unknown-linux-gnutsan \
+    x86_64-unknown-linux-gnux32 x86_64-unknown-linux-musl x86_64-unknown-linux-ohos \
+    x86_64-unknown-netbsd x86_64-unknown-none x86_64-unknown-redox x86_64-unknown-uefi";
+
 /// Why llvm-cov could not be trusted to apply `pattern`, if so.
 ///
 /// It takes a POSIX extended regular expression, and cargo-llvm-cov joins the
@@ -828,6 +944,15 @@ pub struct RustConfig {
     )]
     #[schemars(schema_with = "coverage_schema")]
     pub coverage: Option<RustCoverage>,
+    /// Opt-in: other target triples to check the workspace for, each a triple
+    /// or a table.
+    #[serde(
+        default,
+        deserialize_with = "targets",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(schema_with = "targets_schema")]
+    pub targets: Option<Vec<RustTarget>>,
     /// Opt-in: unused dependency detection.
     #[serde(default)]
     pub unused_deps: bool,
@@ -975,6 +1100,32 @@ impl RustConfig {
         Ok(())
     }
 
+    fn validate_targets(&self) -> Result<(), ConfigError> {
+        let Some(targets) = &self.targets else {
+            return Ok(());
+        };
+        if targets.is_empty() {
+            return Err(ConfigError::Invalid(
+                "rust.targets is empty; leave it out to check no other target".to_owned(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for RustTarget { triple, .. } in targets {
+            let why = if !TRIPLES.split(' ').any(|known| known == triple) {
+                "is not a target rustup has a standard library for; `rustup target list` prints \
+                 those"
+            } else if !seen.insert(triple) {
+                "is there twice"
+            } else {
+                continue;
+            };
+            return Err(ConfigError::Invalid(format!(
+                "rust.targets entry {triple:?} {why}"
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_legs(&self) -> Result<(), ConfigError> {
         let mut scopes = self.listed_scopes();
         if scopes.is_empty() {
@@ -1022,6 +1173,7 @@ impl RustConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         self.validate_coverage()?;
         self.validate_msrv_test()?;
+        self.validate_targets()?;
         // Cargo splits `RUSTFLAGS` at spaces, so an entry holding one would
         // reach rustc as something other than what the file says.
         for flag in self.rustflags.iter().flatten() {
@@ -2459,6 +2611,54 @@ until = 2027-01-15
             assert!(err.contains(why), "{bad}: {err}");
         }
         assert!(parse(&format!("[rust.msrv-test]\n{scopes}")).is_ok());
+    }
+
+    #[test]
+    fn rust_targets_takes_known_triples_each_once() {
+        let parse = |value: &str| {
+            Config::parse(&format!("version = 1\n[rust]\n{value}"))
+                .map(|c| c.rust.unwrap().targets)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(parse(""), Ok(None));
+        let entry = |triple: &str, tool| RustTarget {
+            triple: triple.to_owned(),
+            tool,
+        };
+        assert_eq!(
+            parse(
+                "targets = [\"aarch64-apple-darwin\", { triple = \"wasm32-wasip1\" }, \
+                 { triple = \"x86_64-unknown-linux-musl\", tool = \"cross\" }]\n"
+            ),
+            Ok(Some(vec![
+                entry("aarch64-apple-darwin", TargetTool::Cargo),
+                entry("wasm32-wasip1", TargetTool::Cargo),
+                entry("x86_64-unknown-linux-musl", TargetTool::Cross),
+            ]))
+        );
+        for (bad, why) in [
+            ("[]", "is empty"),
+            ("[\"\"]", "is not a target rustup has"),
+            ("[\"x86_64-linux-musl\"]", "is not a target rustup has"),
+            (
+                "[\"wasm32-wasip1\", { triple = \"wasm32-wasip1\", tool = \"cross\" }]",
+                "is there twice",
+            ),
+            ("[{ tool = \"cross\" }]", "missing field `triple`"),
+            (
+                "[{ triple = \"wasm32-wasip1\", tool = \"zig\" }]",
+                "unknown variant `zig`",
+            ),
+            (
+                "[{ triple = \"wasm32-wasip1\", release = true }]",
+                "unknown field `release`",
+            ),
+            ("[1]", "a target triple, or a table with `triple`"),
+            ("\"wasm32-wasip1\"", "expected a sequence"),
+        ] {
+            let err = parse(&format!("targets = {bad}\n")).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -4156,3 +4156,118 @@ fn a_feature_msrv_test_names_must_exist_and_need_no_newer_toolchain() {
         assert!(stderr(&out).contains(why), "{test}: {}", stderr(&out));
     }
 }
+
+/// A crate that does not compile for wasm32-wasip1, checked for `targets`. The
+/// stub cargo runs the real one for this machine, as if it were that target,
+/// and the stub cross runs that cargo after `cross`.
+fn target_fixture(targets: &str, cross: &str) -> Fixture {
+    let mut f = Fixture::new(&format!(
+        "{TYPOS_ONLY}[rust]\nfmt = false\nclippy = false\ntest = \"none\"\ndocs = false\n\
+         deny = false\nadvisories = false\ntargets = [{targets}]\n"
+    ));
+    f.repo.write(".gitignore", "target\n");
+    f.repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    f.repo
+        .write("Cargo.lock", STALE_LOCK.replace("0.0.9", "0.1.0"));
+    f.repo.write(
+        "src/lib.rs",
+        "#![allow(unexpected_cfgs)]\n#[cfg(wasi)]\npub fn f() -> u8 { missing() }\n",
+    );
+    f.repo.commit("feat: a crate for two targets");
+    f.stubs.add(
+        "cargo",
+        &format!(
+            "if [ \"$1\" = check ]; then\n\
+             [ \"$5\" = wasm32-wasip1 ] && RUSTFLAGS='--cfg wasi' && export RUSTFLAGS\n\
+             shift 5\n\
+             set -- check --workspace --release \"$@\"\n\
+             fi\n\
+             PATH=\"{}:$PATH\" exec {} \"$@\"",
+            Utf8Path::new(env!("CARGO")).parent().unwrap(),
+            env!("CARGO"),
+        ),
+    );
+    f.stubs.add("cross", &format!("{cross}\nexec cargo \"$@\""));
+    f.stubs.add("cross-util", "echo 'cross 0.0.0-stub'");
+    f.stubs.add("rustup", "exit 0");
+    f
+}
+
+#[test]
+fn each_target_is_reported_alone_with_its_compiler_errors() {
+    for (entry, id) in [
+        ("\"wasm32-wasip1\"", "rust.targets#wasm32-wasip1"),
+        (
+            "{ triple = \"wasm32-wasip1\", tool = \"cross\" }",
+            "rust.targets#wasm32-wasip1",
+        ),
+    ] {
+        let f = target_fixture(&format!("\"x86_64-unknown-linux-musl\", {entry}"), "");
+        let out = run_msrv(&f);
+        assert_eq!(code(&out), 1, "{}", stderr(&out));
+        let musl = outcome_of(&out, "rust.targets#x86_64-unknown-linux-musl");
+        assert_eq!(musl, "pass", "{}", stdout(&out));
+        let result = result_of(&out, id);
+        assert_eq!(result["outcome"], "fail", "{entry}: {result}");
+        let finding = &result["findings"][0];
+        assert_eq!(finding["path"], "src/lib.rs", "{result}");
+        assert_eq!(finding["line"], 3, "{result}");
+        assert_eq!(finding["rule"], "E0425", "{result}");
+    }
+}
+
+#[test]
+fn a_target_cross_did_not_build_in_a_container_is_an_error() {
+    let entry = "{ triple = \"x86_64-unknown-linux-musl\", tool = \"cross\" }";
+    let id = "rust.targets#x86_64-unknown-linux-musl";
+    for (cross, outcome, why) in [
+        ("", "pass", "passed"),
+        (
+            "echo 'Error: no container engine found' >&2 ; exit 1",
+            "error",
+            "no container engine found",
+        ),
+        ("exit 0", "error", "did not get to build"),
+        (
+            "echo '[cross] note: Falling back to `cargo` on the host.' >&2",
+            "error",
+            "no container image for this target",
+        ),
+    ] {
+        let out = run_msrv(&target_fixture(entry, cross));
+        let result = result_of(&out, id);
+        assert_eq!(result["outcome"], outcome, "{cross}: {result}");
+        let summary = result["summary"].as_str().unwrap();
+        assert!(summary.contains(why), "{cross}: {summary}");
+    }
+}
+
+#[test]
+fn a_stale_lockfile_fails_before_cross_can_rewrite_it() {
+    // Any run of cross can, one that only asks for its version included.
+    let entry = "{ triple = \"x86_64-unknown-linux-musl\", tool = \"cross\" }";
+    let mut f = target_fixture(entry, "touch \"$(dirname \"$0\")/cross-ran\"");
+    f.repo.write("Cargo.lock", STALE_LOCK);
+    f.repo.commit("chore: a stale lockfile");
+    let out = run_msrv(&f);
+    let result = result_of(&out, "rust.targets#x86_64-unknown-linux-musl");
+    assert_eq!(result["outcome"], "fail", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("Cargo.lock is missing or"), "{summary}");
+    assert!(!f.stubs.dir().join("cross-ran").exists());
+}
+
+#[test]
+fn a_target_that_is_not_one_is_a_usage_error() {
+    for (targets, why) in [
+        ("", "rust.targets is empty"),
+        ("\"x86_64-linux-musl\"", "is not a target rustup has"),
+    ] {
+        let out = run_msrv(&target_fixture(targets, ""));
+        assert_eq!(code(&out), 2, "{targets}: {}", stdout(&out));
+        assert!(stderr(&out).contains(why), "{targets}: {}", stderr(&out));
+    }
+}

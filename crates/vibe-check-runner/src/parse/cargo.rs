@@ -160,6 +160,34 @@ pub(crate) fn diagnostics(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
     sink.into_findings()
 }
 
+/// Whether cargo built, or tried to: the `build-finished` message that ends its
+/// `--message-format=json` stream, whether the build passed or failed. Without
+/// one, cargo stopped before any crate was compiled, or never started.
+fn build_finished(stdout: &str) -> bool {
+    json_lines(stdout).any(|v| v.get("reason").and_then(Value::as_str) == Some("build-finished"))
+}
+
+/// What cross prints when it has no container image for the target, and runs
+/// this machine's cargo instead.
+const CROSS_FELL_BACK: &str = "Falling back to `cargo` on the host";
+
+/// Why a run of cross says nothing about the target, if so: cargo did not run
+/// in a container, or never got as far as building there. Its exit status
+/// does not tell: a missing container engine is a failure like a compiler
+/// error is, and a build on this machine a pass.
+pub(crate) fn cross_did_not_build(stdout: &[u8], stderr: &[u8]) -> Option<&'static str> {
+    if String::from_utf8_lossy(stderr).contains(CROSS_FELL_BACK) {
+        Some(
+            "cross has no container image for this target, and used the cargo of this machine; \
+             name an image in `Cross.toml`, or check the target with `tool = \"cargo\"`",
+        )
+    } else if build_finished(&String::from_utf8_lossy(stdout)) {
+        None
+    } else {
+        Some("cargo did not get to build in the container; cross needs Docker or Podman running")
+    }
+}
+
 /// The diagnostics rustc rendered for humans, in order, without duplicates:
 /// what `cargo` would have printed without `--message-format=json`.
 pub(crate) fn rendered(stdout: &str) -> String {
@@ -748,6 +776,34 @@ mod tests {
             ["Warning: unstable features are only available in nightly channel. (nightly-only)"]
         );
         assert!(rustfmt_ignored("Diff in src/lib.rs at line 1:\n").is_empty());
+    }
+
+    #[test]
+    fn a_cross_run_counts_only_where_cargo_built_in_the_container() {
+        let built = |success: bool| {
+            format!(
+                "{{\"reason\":\"compiler-artifact\"}}\n\
+                 {{\"reason\":\"build-finished\",\"success\":{success}}}\n"
+            )
+        };
+        let why = |stdout: &str, stderr: &str| {
+            cross_did_not_build(stdout.as_bytes(), stderr.as_bytes()).unwrap_or("built")
+        };
+        assert_eq!(
+            why(&built(true), "    Finished `release` profile\n"),
+            "built"
+        );
+        assert_eq!(why(&built(false), "error: could not compile\n"), "built");
+        // cross 0.2.5, with no Docker or Podman on `PATH`.
+        let no_engine = "Error: \n   0: no container engine found\n";
+        assert!(why("", no_engine).contains("needs Docker or Podman"));
+        // cross 0.2.5, for a target it has no image for.
+        let fell_back = "[cross] warning: `cross` does not provide a Docker image for target \
+                         x86_64-apple-darwin, specify a custom image in `Cross.toml`.\n\
+                         [cross] note: Falling back to `cargo` on the host.\n";
+        for success in [true, false] {
+            assert!(why(&built(success), fell_back).contains("no container image"));
+        }
     }
 
     #[test]

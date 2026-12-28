@@ -110,7 +110,7 @@ until = 2027-01-15
   a pull request can change its own checks. Every check disabled, waiver added,
   baseline widened, ecosystem ignored, compiler flag or leftover pattern
   dropped, coverage measured over fewer packages or other files, feature or
-  toolchain changed in the tests at the MSRV, repository command limited to
+  toolchain changed in the tests at the MSRV, target triple dropped, repository command limited to
   fewer platforms, or host variable passed through relative to the merge base
   is listed in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
@@ -183,6 +183,7 @@ Every key is optional once the section exists.
 | `rust.semver` | bool | `false` | `rust.semver`: `cargo semver-checks` against the merge base. |
 | `rust.powerset` | bool or `"each-feature"` | `false` | `rust.powerset`: every feature combination builds (`cargo hack check --feature-powerset`), libraries and binaries only. `"each-feature"` instead builds with no features, with each feature alone, and with all of them (`cargo hack check --each-feature`). The full powerset doubles with every feature, and this grows by one build for each. Dev-dependencies stay in resolution (no `--no-dev-deps`, which rewrites `Cargo.toml` while the check runs); under feature resolver 2, the default from edition 2021, they enable no feature in these builds. |
 | `rust.coverage` | integer 0–100, or a table | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. The table form measures chosen packages or leaves files out; see [Coverage](#coverage). |
+| `rust.targets` | list of strings or tables | unset | `rust.targets#TRIPLE`, for each: the workspace compiles for another target triple (`cargo check --release --target TRIPLE`); see [Other targets](#other-targets). |
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
 | `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
 | `rust.test-leaks` | list of strings | `[]` | Name patterns, such as `["myapp-*"]`, for what tests must not leave in their temporary directory; see [Temporary files](#temporary-files). |
@@ -277,6 +278,59 @@ Removing the section, a toolchain or a feature, or raising a toolchain's
 version, relative to the merge base is reported as [weakening](#rules). So is
 any other change to a check's features or version, whether or not it tests more.
 Raising a package's `rust-version` in `Cargo.toml` is not.
+
+### Other targets
+
+Every other Rust check builds for the machine it runs on, so code that does not
+compile for another target you release for passes. `rust.targets` checks those
+triples too:
+
+```toml
+[rust]
+targets = [
+  "aarch64-apple-darwin",
+  { triple = "aarch64-unknown-linux-musl", tool = "cross" },
+]
+```
+
+Each triple is a check of its own, `rust.targets#aarch64-apple-darwin` here,
+with its own result and findings. It runs `cargo check --release` for every
+member's library and binaries with `rust.features`. Nothing is linked or run,
+so a symbol missing at link time is not found.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `rust.targets.triple` | string | required | The target triple. An entry that is only a string is this key. |
+| `rust.targets.tool` | `"cargo"`, `"cross"` | `"cargo"` | What checks it: the scope's own cargo, or [cross](https://github.com/cross-rs/cross) in a container. |
+
+- **`"cargo"`** needs only the target's standard library, which vibe-check
+  installs with `rustup target add` before checks start, into the toolchain the
+  scope uses. One that cannot be installed, or a missing rustup, is an error for
+  that triple's check. Build scripts run, so a crate that compiles C also needs
+  a C compiler for the target on the machine.
+- **`"cross"`** is for a crate whose build script compiles C. The container has
+  the C compiler. vibe-check provides cross, but the machine needs Docker or
+  Podman, running and reachable. It is an error, never a pass, when cargo did
+  not get to build in the container, or when cross has no image for the triple
+  (every Apple one) and would use the machine's cargo. Name an image in
+  `Cross.toml` for those, or use `"cargo"`.
+  - cross releases no build of itself for Linux on ARM.
+  - An engine found through `DOCKER_HOST`, or chosen with
+    `CROSS_CONTAINER_ENGINE`, needs that variable in [`env.pass`](#env).
+  - `rust.rustflags` reaches the container. Other variables do only when
+    `Cross.toml` passes them through.
+  - cross builds in `target/cross/TRIPLE`, and `cargo fetch --locked` runs first,
+    because cross would otherwise update a stale `Cargo.lock` and pass.
+- The profile is `release`, which is what is shipped for these targets. Code
+  behind `cfg(not(debug_assertions))` is compiled by no other check.
+- vibe-check exits 2 for an empty list, a triple listed twice, and a triple
+  rustup has no standard library for (`rustup target list` prints those it has).
+- Every triple is checked on every machine that runs vibe-check.
+- A waiver or baseline names one triple: `rust.targets#aarch64-apple-darwin`.
+- The triple and tool are part of the result-cache key.
+
+Removing a triple relative to the merge base, or changing its tool, is reported
+as [weakening](#rules).
 
 ### Coverage
 

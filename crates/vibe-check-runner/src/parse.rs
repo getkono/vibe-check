@@ -31,6 +31,8 @@ mod js;
 mod python;
 mod repo;
 
+pub(crate) use cargo::cross_did_not_build;
+
 /// Findings kept per check.
 pub const MAX_FINDINGS: usize = 5000;
 

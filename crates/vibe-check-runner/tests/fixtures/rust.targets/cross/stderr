@@ -1,0 +1,4 @@
+info: syncing channel updates for stable-x86_64-unknown-linux-gnu
+info: checking for self-update (current version: 1.29.4)
+    Checking c-crate v0.1.0 (/project)
+error: could not compile `c-crate` (bin "c-crate") due to 1 previous error

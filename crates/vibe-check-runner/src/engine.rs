@@ -69,7 +69,9 @@
 //!    program is not installed, or is a mise shim that could not start it:
 //!    a freshness failure means the command ran and changed a tracked file
 //!    or wrote an untracked one that is not ignored, or the command itself
-//!    failed. A check whose steps rewrite tracked files
+//!    failed. It includes cross where cargo built nothing in a container:
+//!    no container engine is running, or cross has no image for the target and
+//!    used the cargo of this machine. A check whose steps rewrite tracked files
 //!    on purpose (`rust.msrv-fresh`'s `cargo generate-lockfile`) runs them
 //!    in a throwaway copy of the tree instead, removed when it finishes; a
 //!    copy that cannot be made is an error. Its baseline run gets its own
@@ -96,9 +98,10 @@
 //!
 //! Before any check starts, the Rust toolchain each planned Rust check's
 //! toolchain file names (or rustup's nightly, for `[rust] fmt = "nightly"`),
-//! and each a `[[rust.msrv-test.toolchain]]` names, is installed once,
-//! serially: left to the first use of `cargo` in each check, rustup's
-//! component installs race one another on a fresh machine.
+//! each a `[[rust.msrv-test.toolchain]]` names, and the standard library of each
+//! target `rust.targets` checks with cargo, is installed once, serially: left
+//! to the first use of `cargo` in each check, rustup's component installs race
+//! one another on a fresh machine.
 //!
 //! Checks run concurrently up to `jobs`, except that checks sharing an
 //! exclusive resource (cargo's `target/`, the `node_modules` of a JS
@@ -188,8 +191,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio::sync::OnceCell;
 use vibe_check_core::cache::{self, KeyInputs};
 use vibe_check_core::catalogue::{
-    Arg, CheckDef, Inputs, OutputFormat, Packages, PassWhen, ProjectTool, RUSTFLAGS, Step,
-    WORKTREE_WRITER, instance_id,
+    Arg, CROSS_TOOL, CheckDef, Inputs, OutputFormat, Packages, PassWhen, ProjectTool, RUSTFLAGS,
+    Step, WORKTREE_WRITER, instance_id,
 };
 use vibe_check_core::config::{ENCODED_RUSTFLAGS, EnvConfig, leak_matches};
 use vibe_check_core::ecosystem::Ecosystem;
@@ -1957,6 +1960,16 @@ impl Engine {
                     tail(&output, def.output),
                 );
             }
+            if step.tool.as_deref() == Some(CROSS_TOOL)
+                && !output.truncated
+                && let Some(why) = parse::cross_did_not_build(&output.stdout, &output.stderr)
+            {
+                let excerpt = error_excerpt(&tail(&output, OutputFormat::ExitCode));
+                return StepsOutcome::error(
+                    format!("`{}` could not run: {why} ({excerpt})", step.display()),
+                    tail(&output, def.output),
+                );
+            }
             if !output.succeeded() {
                 let findings = parse::findings(
                     def.output,
@@ -2645,21 +2658,27 @@ enum RustToolchain {
     /// The one of this version, for a step that runs `cargo +VERSION`
     /// ([`Step::rust_version`]).
     Version(String),
+    /// The standard library for `triple`, in the toolchain of the directory
+    /// `dir`, for a step that builds for it ([`Step::rustup_target`]).
+    Target { dir: Utf8PathBuf, triple: String },
 }
 
 /// Install the Rust toolchain every planned Rust check runs on, once per
 /// toolchain and one at a time, before any check starts: the one its
 /// scope's toolchain file names, or rustup's nightly for a check whose steps
 /// run on [`NIGHTLY_TOOL`] (`[rust] fmt = "nightly"`), which never reads the
-/// file, and any version a step names (`rust.msrv-test#VERSION`). Returns, per
-/// Rust check instance id, why its toolchain could not be provisioned, and one
-/// notice per failed install.
+/// file, any version a step names (`rust.msrv-test#VERSION`), and then the
+/// standard library of any target one builds for (`rust.targets#TRIPLE`).
+/// Returns, per Rust check instance id, why its toolchain could not be
+/// provisioned, and one notice per failed install.
 ///
 /// A scope no tracked toolchain file covers uses the default toolchain, and
 /// a `rustup` that is not installed means the toolchain is not rustup's to
 /// manage: neither is provisioned here, and the `cargo` probe reports a
-/// toolchain that does not work. Nightly and a named version are different:
-/// `cargo +nightly` is rustup's syntax, so without rustup the check cannot run, and says so.
+/// toolchain that does not work. Nightly, a named version and a target are
+/// different: `cargo +nightly` is rustup's syntax, and only rustup can say that
+/// a target's standard library is there, so without rustup the check cannot
+/// run, and says so.
 async fn provision_rust_toolchains(
     prepared: &Prepared,
     provisioner: &Provisioner,
@@ -2676,14 +2695,23 @@ async fn provision_rust_toolchains(
         if def.ecosystem != Ecosystem::Rust || prepared.skipped(def).is_some() {
             continue;
         }
+        let file = rust_toolchain_dir(&tracked, &def.scope);
         let mut toolchains = Vec::new();
         if def.tools().contains(&NIGHTLY_TOOL) {
             toolchains.push(RustToolchain::Nightly);
-        } else if let Some(dir) = rust_toolchain_dir(&tracked, &def.scope) {
-            toolchains.push(RustToolchain::File(dir));
+        } else if let Some(dir) = &file {
+            toolchains.push(RustToolchain::File(dir.clone()));
         }
         let versions = def.steps.iter().filter_map(Step::rust_version);
         toolchains.extend(versions.map(|v| RustToolchain::Version(v.to_owned())));
+        let targets = def.steps.iter().filter_map(Step::rustup_target);
+        toolchains.extend(targets.map(|triple| RustToolchain::Target {
+            dir: file.clone().unwrap_or_else(|| match def.scope.as_str() {
+                "." => Utf8PathBuf::new(),
+                _ => def.scope.clone(),
+            }),
+            triple: triple.to_owned(),
+        }));
         for toolchain in toolchains {
             let result = if let Some(known) = installed.get(&toolchain) {
                 known.clone()
@@ -2704,7 +2732,10 @@ async fn provision_rust_toolchains(
                 result
             };
             if let Err(e) = result {
-                errors.entry(def.instance_id()).or_insert(e);
+                // What comes after it goes into it, or is of no use to the
+                // check without it.
+                errors.insert(def.instance_id(), e);
+                break;
             }
         }
     }
@@ -2712,7 +2743,8 @@ async fn provision_rust_toolchains(
 }
 
 /// `rustup toolchain install`: in the toolchain file's directory, or at the
-/// repository root for nightly with rustfmt and for a named version.
+/// repository root for nightly with rustfmt and for a named version. For a
+/// target, `rustup target add` in the directory whose toolchain it is for.
 async fn install_rust_toolchain(
     prepared: &Prepared,
     provisioner: &Provisioner,
@@ -2734,6 +2766,9 @@ async fn install_rust_toolchain(
             provisioner.rust_version_install(version),
             Utf8Path::new(""),
         ),
+        RustToolchain::Target { dir, triple } => {
+            ("cargo", provisioner.rust_target_add(triple), dir.as_path())
+        }
     };
     let mut plan = provisioner
         .plan(&prepared.root, Utf8Path::new("."), Some(tool), command, dir)
@@ -2777,6 +2812,12 @@ async fn install_rust_toolchain(
             Err(failed(
                 "did not start: rustup is not installed, and `[[rust.msrv-test.toolchain]]` runs \
                  `cargo +VERSION`, which needs it",
+            ))
+        }
+        Err(ExecError::NotFound { .. }) if matches!(toolchain, RustToolchain::Target { .. }) => {
+            Err(failed(
+                "did not start: rustup is not installed, and `rust.targets` needs it to install \
+                 the target's standard library",
             ))
         }
         Err(ExecError::NotFound { .. }) => {
@@ -3093,6 +3134,7 @@ mod tests {
         ),
         ("cargo-shear", "Version: 1.14.1\n\n", "1.14.1"),
         ("convco", "convco 0.7.2\n", "0.7.2"),
+        ("cross", "cross 0.2.5\n", "0.2.5"),
         ("dependable", "dependable 0.1.3\n", "0.1.3"),
         ("git", "git version 2.98.0\n", "2.98.0"),
         ("go", "go version go1.27.5 linux/amd64\n", "go1.27.5"),

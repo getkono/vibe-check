@@ -1383,6 +1383,19 @@ impl Provisioner {
         )
     }
 
+    /// The command that installs the standard library for `triple` into the
+    /// toolchain of the directory it runs in, and does nothing where it is
+    /// there. Routed as `cargo` is.
+    #[must_use]
+    pub fn rust_target_add(&self, triple: &str) -> (String, Vec<String>) {
+        self.command(
+            Utf8Path::new("."),
+            Some("cargo"),
+            "rustup",
+            &["target", "add", triple].map(str::to_owned),
+        )
+    }
+
     /// How to install a tool, for an error message.
     #[must_use]
     pub fn install_hint(&self, tool: &str) -> String {
@@ -1855,7 +1868,8 @@ mod tests {
     fn every_tool_a_catalogue_check_names_is_in_the_map() {
         let config = Config::parse(
             "version = 1\n[rust]\nmsrv = true\nsemver = true\npowerset = true\ncoverage = 1\n\
-             unused-deps = true\n[rust.msrv-test]\n[go]\n[python]\n[repo]\nshell = [\"shellcheck\", \"shfmt\"]\n",
+             unused-deps = true\ntargets = [{ triple = \"wasm32-wasip1\", tool = \"cross\" }]\n\
+             [rust.msrv-test]\n[go]\n[python]\n[repo]\nshell = [\"shellcheck\", \"shfmt\"]\n",
         )
         .unwrap();
         let mut configs = vec![config];
