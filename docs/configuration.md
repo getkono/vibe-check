@@ -110,9 +110,9 @@ until = 2027-01-15
   a pull request can change its own checks. Every check disabled, waiver added,
   baseline widened, ecosystem ignored, compiler flag or leftover pattern
   dropped, coverage measured over fewer packages or other files, feature or
-  toolchain changed in the tests at the MSRV, target triple dropped, repository command limited to
-  fewer platforms, or host variable passed through relative to the merge base
-  is listed in the report.
+  toolchain changed in the tests at the MSRV, target triple dropped, repository
+  command limited to fewer platforms, or host variable passed through relative
+  to the merge base is listed in the report.
 - **Checks see a fixed environment.** A check runs with an allowlist of the
   caller's variables, not all of them. The signing agent (`SSH_AUTH_SOCK`,
   `GNUPGHOME`, `GPG_TTY`) is passed only when named in `env.pass-secrets`,
@@ -295,8 +295,8 @@ targets = [
 
 Each triple is a check of its own, `rust.targets#aarch64-apple-darwin` here,
 with its own result and findings. It runs `cargo check --release` for every
-member's library and binaries with `rust.features`. Nothing is linked or run,
-so a symbol missing at link time is not found.
+member's library and binaries with `rust.features`. The result is not linked or
+run, so a symbol missing at link time is not found.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -317,7 +317,7 @@ so a symbol missing at link time is not found.
   - cross releases no build of itself for Linux on ARM.
   - An engine found through `DOCKER_HOST`, or chosen with
     `CROSS_CONTAINER_ENGINE`, needs that variable in [`env.pass`](#env).
-  - `rust.rustflags` reaches the container. Other variables do only when
+  - `rust.rustflags` reaches the container. Most other variables do only when
     `Cross.toml` passes them through.
   - cross builds in `target/cross/TRIPLE`, and `cargo fetch --locked` runs first,
     because cross would otherwise update a stale `Cargo.lock` and pass.
