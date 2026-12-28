@@ -18,7 +18,8 @@ use serde::Serialize;
 use crate::config::{
     ActionsTool, CommandGroup, CommandOrder, Commits, Config, DepsTool, Features, GoLint, JsCheck,
     JsTest, JsTypecheck, LegCheck, PackageManager, Platform, Powerset, PythonCheck, PythonTest,
-    PythonTypecheck, RepoConfig, RustFmt, RustLeg, RustTest, Scope, ShellTool, TomlTool,
+    PythonTypecheck, RepoConfig, RustCoverage, RustFmt, RustLeg, RustTest, Scope, ShellTool,
+    TomlTool,
 };
 use crate::ecosystem::Ecosystem;
 
@@ -1155,7 +1156,18 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             def.output = OutputFormat::CargoJson;
             def.exclusive = Some("cargo".to_owned());
         }
-        if let Some(percent) = rust.coverage {
+        if let Some(coverage) = &rust.coverage {
+            // `-p` on the tests runs those members' alone, and on a report it
+            // leaves out the files of every other member, wherever in the
+            // tree they are.
+            let packages: Vec<&str> = match &coverage.packages {
+                None => vec!["--workspace"],
+                Some(names) => names.iter().flat_map(|p| ["-p", p.as_str()]).collect(),
+            };
+            let ignored: Vec<&str> = match &coverage.ignore_filename_regex {
+                None => Vec::new(),
+                Some(pattern) => vec!["--ignore-filename-regex", pattern],
+            };
             // Coverage runs the tests the way `rust.test` does: a suite that
             // relies on nextest's process per test or its setup scripts
             // fails under libtest's single process, so measuring it with
@@ -1167,17 +1179,16 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 RustTest::Nextest => Step::cargo(
                     "cargo-llvm-cov",
                     &[
-                        "llvm-cov",
-                        "nextest",
-                        "--no-report",
-                        "--workspace",
-                        "--no-tests=pass",
-                    ],
+                        &["llvm-cov", "nextest", "--no-report"],
+                        packages.as_slice(),
+                        &["--no-tests=pass"],
+                    ]
+                    .concat(),
                 )
                 .with("cargo-nextest"),
                 RustTest::Cargo | RustTest::None => Step::cargo(
                     "cargo-llvm-cov",
-                    &["llvm-cov", "--no-report", "--workspace"],
+                    &[&["llvm-cov", "--no-report"], packages.as_slice()].concat(),
                 ),
             };
             // The tests run with `--no-report`, and two `report` steps
@@ -1204,8 +1215,10 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             // default that one profile fails the check after every test
             // passed. It still fails when no profile merges.
             let report = |args: &[&str]| {
-                Step::cargo("cargo-llvm-cov", &["llvm-cov", "report", "--workspace"])
+                let report = [&["llvm-cov", "report"], packages.as_slice()].concat();
+                Step::cargo("cargo-llvm-cov", &report)
                     .lits(&["--failure-mode", "all"])
+                    .lits(&ignored)
                     .lits(args)
             };
             let def = b.add(
@@ -1214,7 +1227,7 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
                 vec![
                     test.lits(features),
                     report(&["--lcov", "--output-path", COVERAGE_LCOV]),
-                    report(&["--fail-under-lines", &percent.to_string()]),
+                    report(&["--fail-under-lines", &coverage.lines.to_string()]),
                 ],
                 all_files(),
             );
@@ -1865,7 +1878,10 @@ pub fn every_variant() -> Vec<CheckDef> {
         msrv: Msrv::Both,
         semver: true,
         powerset,
-        coverage: Some(80),
+        coverage: Some(RustCoverage {
+            lines: 80,
+            ..RustCoverage::default()
+        }),
         unused_deps: true,
         rustflags: None,
         test_leaks: Vec::new(),
@@ -3403,6 +3419,46 @@ group = "cargo"
             );
             assert_eq!(def.tools(), ["cargo-llvm-cov"], "{test}");
         }
+    }
+
+    #[test]
+    fn coverage_measures_the_configured_packages_and_files() {
+        for (runner, test) in [
+            ("nextest", "nextest --no-report PACKAGES --no-tests=pass"),
+            ("cargo", "--no-report PACKAGES"),
+        ] {
+            let steps = |keys: &str| -> Vec<String> {
+                let rust = format!("test = \"{runner}\"\n[rust.coverage]\nlines = 80\n{keys}");
+                let def = rust_def("rust.coverage", &rust);
+                def.steps.iter().map(Step::display).collect()
+            };
+            let expected = |packages: &str, ignored: &str| {
+                let test = test.replace("PACKAGES", packages);
+                let report = format!(
+                    "cargo llvm-cov report {packages} --locked --failure-mode all{ignored}"
+                );
+                [
+                    format!("cargo llvm-cov {test} --locked --all-features"),
+                    format!("{report} --lcov --output-path target/lcov.info"),
+                    format!("{report} --fail-under-lines 80"),
+                ]
+            };
+            let packages = "packages = [\"a\", \"b\"]\n";
+            let ignored = "ignore-filename-regex = \"/vendor/\"\n";
+            let flag = " --ignore-filename-regex /vendor/";
+            assert_eq!(steps(""), expected("--workspace", ""));
+            assert_eq!(steps(packages), expected("-p a -p b", ""));
+            assert_eq!(steps(ignored), expected("--workspace", flag));
+            assert_eq!(
+                steps(&format!("{packages}{ignored}")),
+                expected("-p a -p b", flag)
+            );
+        }
+        // The table with a threshold alone is the number.
+        assert_eq!(
+            rust_def("rust.coverage", "coverage = { lines = 80 }\n"),
+            rust_def("rust.coverage", "coverage = 80\n")
+        );
     }
 
     #[test]

@@ -3460,6 +3460,115 @@ fn leftovers_are_judged_for_each_runner_and_for_coverage() {
     }
 }
 
+/// `rust.coverage` at 90 with `keys` in its table, over a workspace of a root
+/// package `core`, with an untested file in `vendor/`, and an untested member
+/// `ffi`. The stub measures the files `measured` lists as `PACKAGE PATH COVERED
+/// LINES`, with the packages and exclusion of its command line, as
+/// cargo-llvm-cov does.
+fn coverage_fixture(keys: &str) -> Fixture {
+    let mut f = stub_suite_fixture(&format!(
+        "test = \"cargo\"\n[rust.coverage]\nlines = 90\n{keys}"
+    ));
+    f.repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"core\"\n[workspace]\nmembers = [\"ffi\"]\n",
+    );
+    f.repo
+        .write("ffi/Cargo.toml", "[package]\nname = \"ffi\"\n");
+    f.repo.write(
+        "measured",
+        "core src/lib.rs 19 20\ncore src/vendor/v.rs 0 20\nffi ffi/src/lib.rs 0 20\n",
+    );
+    f.repo.commit("feat: a workspace");
+    suite(
+        &f,
+        "[ \"$1 $2\" = 'llvm-cov report' ] || exit 0\n\
+         packages=' ' ignored='^$' floor=0\n\
+         while [ $# -gt 0 ]; do\n\
+         case $1 in\n\
+         --workspace) packages=' core ffi ' ;;\n\
+         -p) packages=\"$packages$2 \"; shift ;;\n\
+         --ignore-filename-regex) ignored=$2; shift ;;\n\
+         --fail-under-lines) floor=$2; shift ;;\n\
+         esac\n\
+         shift\n\
+         done\n\
+         awk -v packages=\"$packages\" -v ignored=\"$ignored\" -v floor=\"$floor\" '\n\
+         index(packages, \" \" $1 \" \") && $2 !~ ignored { covered += $3; lines += $4 }\n\
+         END { p = 100 * covered / lines; print \"TOTAL \" p \"%\"; exit p < floor }' measured",
+    );
+    f
+}
+
+#[test]
+fn coverage_leaves_out_an_excluded_file_and_an_unlisted_member() {
+    let packages = "packages = [\"core\"]\n";
+    let ignored = "ignore-filename-regex = \"/vendor/\"\n";
+    for (keys, percent, expected) in [
+        ("", "31.6667%", "fail"),
+        (packages, "47.5%", "fail"),
+        (ignored, "47.5%", "fail"),
+        (&format!("{packages}{ignored}"), "95%", "pass"),
+    ] {
+        let f = coverage_fixture(keys);
+        let out = run_in_temp(&f, &["--no-cache", "--check", "rust.coverage"]);
+        let result = result_of(&out, "rust.coverage");
+        assert_eq!(result["outcome"], expected, "{keys}: {}", stdout(&out));
+        if expected == "fail" {
+            let log = result["log"].as_str().unwrap();
+            assert!(log.contains(&format!("TOTAL {percent}")), "{keys}: {log}");
+        }
+    }
+}
+
+#[test]
+fn narrowing_coverage_misses_the_cache_and_is_reported() {
+    let mut f = coverage_fixture(
+        "packages = [\"core\", \"ffi\"]\nignore-filename-regex = \"/vendor/|^ffi/\"\n",
+    );
+    let args = ["--base", "master", "--check", "rust.coverage"];
+    for expected in ["pass", "cached"] {
+        let out = run_in_temp(&f, &args);
+        assert_eq!(outcome_of(&out, "rust.coverage"), expected);
+        assert!(!stdout(&out).contains("coverage-narrowed"));
+    }
+    f.repo.branch("feature");
+    let config = std::fs::read_to_string(f.repo.root().join("vibe-check.toml")).unwrap();
+    for (from, to) in [(", \"ffi\"", ""), ("|^ffi/", "|^ffi/|/gen/")] {
+        assert!(config.contains(from));
+        f.repo.write("vibe-check.toml", config.replace(from, to));
+        f.repo.commit("ci: measure less");
+        for expected in ["pass", "cached"] {
+            let out = run_in_temp(&f, &args);
+            assert_eq!(outcome_of(&out, "rust.coverage"), expected, "{to}");
+            let said = stdout(&out);
+            assert!(said.contains("coverage-narrowed"), "{said}");
+        }
+    }
+}
+
+#[test]
+fn a_coverage_package_that_is_not_a_member_is_a_usage_error() {
+    let f = coverage_fixture("packages = [\"core\", \"shop\"]\n");
+    // Whether or not the check was selected.
+    for args in [&[][..], &["--check", "repo.typos"]] {
+        let out = f.run(args);
+        assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+        let said = stderr(&out);
+        assert!(
+            said.contains("rust.coverage names the package `shop`"),
+            "{said}"
+        );
+    }
+
+    // A manifest that cannot be read does not say, and does not pass.
+    let f = coverage_fixture("packages = [\"core\"]\n");
+    f.repo.write("ffi/Cargo.toml", "[package");
+    let out = f.run(&["--check", "repo.typos"]);
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    assert!(stderr(&out).contains("ffi/Cargo.toml"), "{}", stderr(&out));
+}
+
 #[test]
 fn a_leftover_already_on_the_merge_base_can_be_baselined() {
     let mut f = stub_suite_fixture("test = \"cargo\"\ntest-leaks = [\"sift-*\"]\n");

@@ -561,6 +561,165 @@ impl JsonSchema for Powerset {
     }
 }
 
+/// `rust.coverage`: the threshold, and what it is measured over. A bare
+/// number is `lines` over the whole workspace.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RustCoverage {
+    /// Minimum line coverage percentage.
+    #[schemars(range(max = 100))]
+    pub lines: u8,
+    /// The workspace members whose tests run and whose files are measured, by
+    /// package name. Default: every member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<Vec<String>>,
+    /// Files left out: each whose path this POSIX extended regular expression
+    /// matches anywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_filename_regex: Option<String>,
+}
+
+/// `rust.coverage` as a number or a table.
+fn coverage<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<RustCoverage>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = RustCoverage;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a percentage, or a table with `lines`")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<RustCoverage, E> {
+            let lines = u8::try_from(v)
+                .map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(v), &self))?;
+            Ok(RustCoverage {
+                lines,
+                ..RustCoverage::default()
+            })
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<RustCoverage, A::Error> {
+            RustCoverage::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_any(Visitor).map(Some)
+}
+
+fn coverage_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let table = generator.subschema_for::<RustCoverage>();
+    schemars::json_schema!({
+        "description": "Opt-in: minimum line coverage percentage (`cargo llvm-cov`), alone or with what it is measured over.",
+        "anyOf": [
+            {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "The minimum percentage, over every file of every workspace member."
+            },
+            table
+        ]
+    })
+}
+
+/// Why llvm-cov could not be trusted to apply `pattern`, if so.
+///
+/// It takes a POSIX extended regular expression, and cargo-llvm-cov joins the
+/// pattern to its own exclusions (dependencies, `tests/`) in one expression.
+/// Where that does not compile, llvm-cov says nothing and leaves out no file
+/// at all, so files that are covered by being test code count, and the check
+/// can pass where it would have failed. What this accepts is a subset, without
+/// what the implementations differ over: `{}`, an escaped letter or digit,
+/// and anything other than printable ASCII.
+fn regex_problem(pattern: &str) -> Option<&'static str> {
+    #[derive(PartialEq)]
+    enum Last {
+        /// The start of the pattern, a group or an alternative.
+        Nothing,
+        /// Something a repetition can follow.
+        Atom,
+        /// `^`, `$` or a repetition, which none can.
+        Other,
+    }
+    if !pattern.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        return Some("holds a character other than printable ASCII; `.*` can stand for it");
+    }
+    let mut last = Last::Nothing;
+    let mut groups = 0_usize;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        last = match c {
+            '\\' if chars.next().is_some_and(|e| e.is_ascii_punctuation()) => Last::Atom,
+            '\\' => return Some("has a `\\` before something other than punctuation"),
+            '[' => {
+                let mut set = String::new();
+                loop {
+                    match chars.next() {
+                        Some(']') => break,
+                        Some(c) => set.push(c),
+                        None => return Some("has a `[` that is not closed"),
+                    }
+                }
+                if !bracket_is_plain(set.strip_prefix('^').unwrap_or(&set)) {
+                    return Some(
+                        "has a `[...]` that is empty, holds `[` or `\\`, or has a range that is \
+                         out of order or starts with `-`",
+                    );
+                }
+                Last::Atom
+            }
+            '(' => {
+                groups += 1;
+                Last::Nothing
+            }
+            ')' | '|' if last == Last::Nothing => {
+                return Some("has an empty group or alternative");
+            }
+            ')' if groups == 0 => return Some("has a `)` that closes nothing"),
+            ')' => {
+                groups -= 1;
+                Last::Atom
+            }
+            '|' => Last::Nothing,
+            '*' | '+' | '?' if last != Last::Atom => {
+                return Some("has a `*`, `+` or `?` with nothing before it to repeat");
+            }
+            '{' => return Some("has a `{`; write a repetition out, or the character as `\\{`"),
+            '*' | '+' | '?' | '^' | '$' => Last::Other,
+            _ => Last::Atom,
+        };
+    }
+    if groups > 0 {
+        Some("has a `(` that is not closed")
+    } else if last == Last::Nothing {
+        Some("is empty, or ends in an empty alternative")
+    } else {
+        None
+    }
+}
+
+/// Whether `set`, the inside of a `[...]`, holds only characters and ranges.
+///
+/// A `-` is itself only first or last, and never starts a range: llvm-cov takes
+/// a leading one as a character, then refuses the second `-` of `[--a]`.
+fn bracket_is_plain(set: &str) -> bool {
+    let set: Vec<char> = set.chars().collect();
+    let mut at = 0;
+    while let Some(&c) = set.get(at) {
+        let between = at > 0 && at + 1 < set.len();
+        if matches!(c, '[' | '\\') || (c == '-' && between) {
+            return false;
+        }
+        at += match set.get(at + 1..at + 3) {
+            Some(&['-', end]) if c == '-' || end < c || matches!(end, '[' | '\\') => {
+                return false;
+            }
+            Some(&['-', _]) => 3,
+            _ => 1,
+        };
+    }
+    !set.is_empty()
+}
+
 /// `[rust]`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -598,9 +757,15 @@ pub struct RustConfig {
     /// feature alone.
     #[serde(default)]
     pub powerset: Powerset,
-    /// Opt-in: minimum line coverage percentage (`cargo llvm-cov`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coverage: Option<u8>,
+    /// Opt-in: minimum line coverage percentage (`cargo llvm-cov`), alone or
+    /// with what it is measured over.
+    #[serde(
+        default,
+        deserialize_with = "coverage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(schema_with = "coverage_schema")]
+    pub coverage: Option<RustCoverage>,
     /// Opt-in: unused dependency detection.
     #[serde(default)]
     pub unused_deps: bool,
@@ -678,12 +843,36 @@ impl RustConfig {
         })
     }
 
+    /// The scopes listed, each spelling of a path once.
+    fn listed_scopes(&self) -> BTreeSet<Vec<Utf8Component<'_>>> {
+        let paths = self.scope.iter().map(|s| path_components(&s.path));
+        paths.collect()
+    }
+
+    fn validate_coverage(&self) -> Result<(), ConfigError> {
+        let Some(coverage) = &self.coverage else {
+            return Ok(());
+        };
+        let why = if coverage.lines > 100 {
+            format!("is {}, which is not a percentage", coverage.lines)
+        } else if coverage.packages.as_ref().is_some_and(Vec::is_empty) {
+            "has an empty `packages`; leave it out to measure every member".to_owned()
+        } else if coverage.packages.is_some() && self.listed_scopes().len() > 1 {
+            "has `packages`, which cannot say which rust.scope they are in, and there is more \
+             than one"
+                .to_owned()
+        } else if let Some(pattern) = &coverage.ignore_filename_regex
+            && let Some(problem) = regex_problem(pattern)
+        {
+            format!("has an `ignore-filename-regex` {pattern:?} that {problem}")
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::Invalid(format!("rust.coverage {why}")))
+    }
+
     fn validate_legs(&self) -> Result<(), ConfigError> {
-        let mut scopes: BTreeSet<_> = self
-            .scope
-            .iter()
-            .map(|s| path_components(&s.path))
-            .collect();
+        let mut scopes = self.listed_scopes();
         if scopes.is_empty() {
             scopes.insert(Vec::new());
         }
@@ -727,13 +916,7 @@ impl RustConfig {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
-        if let Some(percent) = self.coverage
-            && percent > 100
-        {
-            return Err(ConfigError::Invalid(format!(
-                "rust.coverage is {percent}, which is not a percentage"
-            )));
-        }
+        self.validate_coverage()?;
         // Cargo splits `RUSTFLAGS` at spaces, so an entry holding one would
         // reach rustc as something other than what the file says.
         for flag in self.rustflags.iter().flatten() {
@@ -2244,6 +2427,88 @@ until = 2027-01-15
         }
         let err = env("pass = [\"X\"]\npass-secrets = [\"X\"]\n").unwrap_err();
         assert!(err.contains("list it once"), "{err}");
+    }
+
+    #[test]
+    fn rust_coverage_takes_a_percentage_or_a_table() {
+        let parse = |rust: &str| {
+            Config::parse(&format!("version = 1\n[rust]\n{rust}\n"))
+                .map(|c| c.rust.unwrap().coverage)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(parse(""), Ok(None));
+        let whole = RustCoverage {
+            lines: 98,
+            ..RustCoverage::default()
+        };
+        assert_eq!(parse("coverage = 98"), Ok(Some(whole.clone())));
+        assert_eq!(parse("coverage = { lines = 98 }"), Ok(Some(whole)));
+        assert_eq!(
+            parse(
+                "[rust.coverage]\nlines = 98\npackages = [\"geo\"]\n\
+                 ignore-filename-regex = \"/vendor/\""
+            ),
+            Ok(Some(RustCoverage {
+                lines: 98,
+                packages: Some(vec!["geo".to_owned()]),
+                ignore_filename_regex: Some("/vendor/".to_owned()),
+            }))
+        );
+        let scopes = |second: &str| {
+            format!(
+                "coverage = {{ lines = 9, packages = [\"p\"] }}\n\
+                 [[rust.scope]]\npath = \"a\"\n[[rust.scope]]\npath = \"{second}\""
+            )
+        };
+        parse(&scopes("./a")).unwrap();
+        for (bad, why) in [
+            ("coverage = 101", "not a percentage"),
+            ("coverage = { lines = 101 }", "not a percentage"),
+            ("coverage = 300", "a percentage, or a table"),
+            ("coverage = -1", "a percentage, or a table"),
+            ("coverage = \"98\"", "a percentage, or a table"),
+            ("coverage = { packages = [\"p\"] }", "lines"),
+            ("coverage = { lines = 9, package = [\"p\"] }", "package"),
+            (
+                "coverage = { lines = 9, packages = [] }",
+                "empty `packages`",
+            ),
+            (&scopes("b"), "more than one"),
+            (
+                "coverage = { lines = 9, ignore-filename-regex = \"[\" }",
+                "not closed",
+            ),
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_filename_regex_is_one_llvm_cov_compiles() {
+        for good in [
+            "/vendor/",
+            "zz|/vendor/",
+            r"\.gen\.rs$",
+            "[^/]+_pb.rs$",
+            "(a|b)?c",
+            "[a-z_-]+",
+            "[-a]",
+            "[--]",
+            "[-a-c]",
+            "[+--]",
+            "^(/x)*",
+            "]",
+        ] {
+            assert_eq!(regex_problem(good), None, "{good}");
+        }
+        for bad in [
+            "", "[", "[]", "[^]", "[]a]", "[z-a]", "[a[]", r"[\d]", "[a-c-e]", "[--a]", "[^--a]",
+            "[---]", "(", ")", "()", "a|", "|a", "a||b", "(a|)", "*a", "^*a", "a**", "a+?",
+            "(?:a)", "a{2}", r"\d", r"\bv\b", "a\\", "\u{e9}", "a\nb",
+        ] {
+            assert!(regex_problem(bad).is_some(), "{bad}");
+        }
     }
 
     #[test]

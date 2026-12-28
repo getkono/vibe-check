@@ -1,5 +1,6 @@
 //! What the members of a Cargo workspace declare: a `rust-version`, for
-//! `rust.msrv`, and their features, for a `[[rust.leg]]` ([`check_legs`]).
+//! `rust.msrv`, their features, for a `[[rust.leg]]` ([`check_legs`]), and
+//! their names, for `rust.coverage` ([`check_coverage`]).
 //!
 //! `rust.msrv` builds every member at the `rust-version` it declares, and
 //! cargo-hack refuses `--rust-version` outright on a member that declares
@@ -142,15 +143,49 @@ pub fn exclude_without_rust_version(root: &Utf8Path) -> Result<Vec<String>, Stri
         .collect())
 }
 
-/// Why a feature leg cannot run.
+/// Why the packages or features the configuration names cannot be used.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum LegError {
+pub enum SelectionError {
     /// It names a package or feature that is not there.
     Unknown(String),
     /// Cargo would run it with other features than it names.
     Unapplied(String),
     /// The workspace's manifests could not be read, so nobody can tell.
     Unreadable(String),
+}
+
+/// The one of `members` that `key`, a part of the configuration, names.
+fn named<'a>(
+    members: &'a [Member],
+    key: &str,
+    package: &str,
+) -> Result<&'a Member, SelectionError> {
+    members.iter().find(|m| m.name == package).ok_or_else(|| {
+        SelectionError::Unknown(format!(
+            "{key} names the package `{package}`, which is neither the root package nor one in \
+             `workspace.members`"
+        ))
+    })
+}
+
+/// Check that each of `packages`, those `rust.coverage` measures, is a member
+/// of the workspace rooted at `root`, on the terms of [`check_legs`]. Without
+/// this, a name nothing has would fail the check only when it runs, or, as a
+/// pattern cargo's `-p` takes, measure something else.
+///
+/// # Errors
+///
+/// [`SelectionError::Unknown`] for a name that is not there, and
+/// [`SelectionError::Unreadable`] where the members cannot be read.
+pub fn check_coverage(root: &Utf8Path, packages: &[String]) -> Result<(), SelectionError> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    let members = members(root).map_err(SelectionError::Unreadable)?;
+    for package in packages {
+        named(&members, "rust.coverage", package)?;
+    }
+    Ok(())
 }
 
 /// Check that each of `legs` names members of the workspace rooted at
@@ -173,33 +208,27 @@ pub enum LegError {
 ///
 /// # Errors
 ///
-/// [`LegError::Unknown`] for a name that is not there,
-/// [`LegError::Unapplied`] for a leg cargo would run without its features, and
-/// [`LegError::Unreadable`] where the workspace's members cannot be read.
+/// [`SelectionError::Unknown`] for a name that is not there,
+/// [`SelectionError::Unapplied`] for a leg cargo would run without its features, and
+/// [`SelectionError::Unreadable`] where the workspace's members cannot be read.
 pub fn check_legs<'a>(
     root: &Utf8Path,
     legs: impl Iterator<Item = &'a RustLeg>,
-) -> Result<(), LegError> {
+) -> Result<(), SelectionError> {
     let mut legs = legs.peekable();
     if legs.peek().is_none() {
         return Ok(());
     }
-    let members = members(root).map_err(LegError::Unreadable)?;
-    let resolver = resolver(root).map_err(LegError::Unreadable)?;
+    let members = members(root).map_err(SelectionError::Unreadable)?;
+    let resolver = resolver(root).map_err(SelectionError::Unreadable)?;
     for leg in legs {
         let mut declared = BTreeSet::new();
         for package in &leg.packages {
-            let Some(member) = members.iter().find(|m| m.name == *package) else {
-                return Err(LegError::Unknown(format!(
-                    "rust.leg `{}` names the package `{package}`, which is neither the root \
-                     package nor one in `workspace.members`",
-                    leg.name
-                )));
-            };
+            let member = named(&members, &format!("rust.leg `{}`", leg.name), package)?;
             declared.extend(&member.features);
         }
         if let Some(feature) = leg.features.iter().find(|f| !declared.contains(f)) {
-            return Err(LegError::Unknown(format!(
+            return Err(SelectionError::Unknown(format!(
                 "rust.leg `{}` names the feature `{feature}`, which none of its packages ({}) \
                  declares",
                 leg.name,
@@ -207,7 +236,7 @@ pub fn check_legs<'a>(
             )));
         }
         if !leg.default_features && resolver != Resolver::PerPackage {
-            return Err(LegError::Unapplied(format!(
+            return Err(SelectionError::Unapplied(format!(
                 "rust.leg `{}` sets `default-features = false`, but this workspace uses cargo's \
                  feature resolver 1, which can leave features on that the leg turns off; set \
                  `resolver = \"2\"` in the root Cargo.toml",
@@ -217,7 +246,7 @@ pub fn check_legs<'a>(
         if let Resolver::RootOnly(taker) = &resolver
             && let Some(other) = leg.packages.iter().find(|p| *p != taker)
         {
-            return Err(LegError::Unapplied(format!(
+            return Err(SelectionError::Unapplied(format!(
                 "rust.leg `{}` names the package `{other}`, but this workspace uses cargo's \
                  feature resolver 1, which turns `--features` on for the root package \
                  (`{taker}`) alone; set `resolver = \"2\"` in the root Cargo.toml",
@@ -669,7 +698,7 @@ mod tests {
     }
 
     /// [`check_legs`] of a leg over `packages` with no features at all.
-    fn bare(root: &Utf8Path, packages: &[&str]) -> Result<(), LegError> {
+    fn bare(root: &Utf8Path, packages: &[&str]) -> Result<(), SelectionError> {
         let leg = RustLeg {
             default_features: false,
             ..leg(packages, &[])
@@ -716,7 +745,7 @@ mod tests {
             (&["a"], &["a/f"], "the feature `a/f`"),
         ] {
             match check(packages, features) {
-                Err(LegError::Unknown(why)) => assert!(why.contains(named), "{why}"),
+                Err(SelectionError::Unknown(why)) => assert!(why.contains(named), "{why}"),
                 other => panic!("{packages:?} {features:?}: {other:?}"),
             }
         }
@@ -724,10 +753,42 @@ mod tests {
         std::fs::write(root.join("crates/b/Cargo.toml"), "[package").unwrap();
         assert!(matches!(
             check(&["a"], &["f"]),
-            Err(LegError::Unreadable(_))
+            Err(SelectionError::Unreadable(_))
         ));
         // Without a leg nothing is read.
         assert_eq!(check_legs(root, std::iter::empty()), Ok(()));
+    }
+
+    #[test]
+    fn coverage_packages_are_members() {
+        let dir = tree(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"root\"\n[workspace]\nmembers = [\"a\"]\n",
+            ),
+            ("a/Cargo.toml", "[package]\nname = \"a\"\n"),
+        ]);
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let check = |packages: &[&str]| {
+            let owned: Vec<String> = packages.iter().map(|&p| p.to_owned()).collect();
+            check_coverage(root, &owned)
+        };
+        assert_eq!(check(&["root", "a"]), Ok(()));
+        for bad in ["b", "*", "a@1.0.0", ""] {
+            match check(&["a", bad]) {
+                Err(SelectionError::Unknown(why)) => {
+                    assert!(why.contains(&format!("the package `{bad}`")), "{why}");
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        std::fs::write(root.join("a/Cargo.toml"), "[package").unwrap();
+        assert!(matches!(
+            check(&["root"]),
+            Err(SelectionError::Unreadable(_))
+        ));
+        // Without a list nothing is read.
+        assert_eq!(check(&[]), Ok(()));
     }
 
     #[test]
@@ -780,7 +841,7 @@ mod tests {
                 for packages in [&["a"][..], &["root", "a"]] {
                     match check(packages) {
                         Ok(()) => assert!(applies, "{manifest}"),
-                        Err(LegError::Unapplied(why)) => {
+                        Err(SelectionError::Unapplied(why)) => {
                             assert!(!applies, "{manifest}");
                             assert!(why.contains("the package `a`"), "{why}");
                         }
@@ -800,7 +861,7 @@ mod tests {
         // Such a workspace has resolver 1 unless it names another, whatever
         // its members' edition.
         match bare(root, &["a"]) {
-            Err(LegError::Unapplied(why)) => {
+            Err(SelectionError::Unapplied(why)) => {
                 assert!(why.contains("`default-features = false`"), "{why}");
                 assert!(why.contains("resolver 1"), "{why}");
             }

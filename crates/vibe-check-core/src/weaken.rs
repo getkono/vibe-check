@@ -5,13 +5,14 @@
 //! repository changes its mind — but it is never silent: every check disabled,
 //! waiver added, baseline widened, ecosystem ignored, compiler flag dropped
 //! (`rust.rustflags`), leftover pattern dropped (`rust.test-leaks`), platform
-//! dropped (`platforms` of a `[[repo.command]]`) or host variable passed
-//! through (`[env]`) is listed in the report.
+//! dropped (`platforms` of a `[[repo.command]]`), package or file left out of
+//! `rust.coverage` or host variable passed through (`[env]`) is listed in the
+//! report.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalogue::{self, RUSTFLAGS};
-use crate::config::{Config, leak_covers};
+use crate::config::{Config, RustCoverage, leak_covers};
 use crate::result::Weakening;
 
 fn weakening(kind: &str, detail: String) -> Weakening {
@@ -58,6 +59,30 @@ fn loosens(base: Option<&[String]>, head: Option<&[String]>) -> bool {
         }
     }
     kept.peek().is_some()
+}
+
+/// What `rust.coverage` measures at `head` that is less than, or may be less
+/// than, at `base`. Which of two patterns matches more files is not judged, so
+/// any pattern but the merge base's own counts.
+fn coverage_narrowed(base: &RustCoverage, head: &RustCoverage) -> Vec<String> {
+    fn line(key: &str, base: Option<&impl std::fmt::Debug>, head: &impl std::fmt::Debug) -> String {
+        let base = base.map_or_else(|| "unset".to_owned(), |base| format!("`{base:?}`"));
+        format!("`rust.coverage.{key}` is {base} on the merge base and `{head:?}` here")
+    }
+    let mut out = Vec::new();
+    let old = base.packages.as_ref();
+    if let Some(new) = &head.packages
+        && old.is_none_or(|old| old.iter().any(|p| !new.contains(p)))
+    {
+        out.push(line("packages", old, new));
+    }
+    let old = base.ignore_filename_regex.as_ref();
+    if let Some(new) = &head.ignore_filename_regex
+        && old != Some(new)
+    {
+        out.push(line("ignore-filename-regex", old, new));
+    }
+    out
 }
 
 /// Each check `config` runs, by instance id, with the `rust.rustflags` it is
@@ -120,17 +145,30 @@ pub fn compare(base: &Config, head: &Config) -> Vec<Weakening> {
         }
     }
 
+    let coverage = |config: &Config| config.rust.as_ref().and_then(|r| r.coverage.clone());
+    if let (Some(old), Some(new)) = (coverage(base), coverage(head)) {
+        for detail in coverage_narrowed(&old, &new) {
+            out.push(weakening("coverage-narrowed", detail));
+        }
+    }
+
     // Built without the compiler flags, compared above: they are in every
-    // Rust check's steps, and would list each check as changed.
-    let unflagged = |config: &Config| {
+    // Rust check's steps, and would list each check as changed. And without
+    // what coverage is measured over, also compared above, where measuring
+    // more is told from measuring less.
+    let stripped = |config: &Config| {
         let mut config = config.clone();
         if let Some(rust) = &mut config.rust {
             rust.rustflags = None;
+            if let Some(coverage) = &mut rust.coverage {
+                coverage.packages = None;
+                coverage.ignore_filename_regex = None;
+            }
         }
         catalogue::build(&config)
     };
-    let base_defs = unflagged(base);
-    let head_defs = unflagged(head);
+    let base_defs = stripped(base);
+    let head_defs = stripped(head);
     for def in &head_defs {
         if let Some(old) = base_defs
             .iter()
@@ -533,6 +571,63 @@ mod tests {
                 "version = 1\n[rust]\ntest = \"none\"\n"
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn measuring_coverage_over_less_is_surfaced() {
+        let with =
+            |keys: &str| format!("version = 1\n[rust]\n[rust.coverage]\nlines = 80\n{keys}\n");
+        let packages = |names: &[&str]| with(&format!("packages = {names:?}"));
+        let ignored = |pattern: &str| with(&format!("ignore-filename-regex = \"{pattern}\""));
+        let whole = "version = 1\n[rust]\ncoverage = 80\n".to_owned();
+        let (a, both) = (packages(&["a"]), packages(&["a", "b"]));
+        for (base, head) in [
+            (&whole, &a),
+            (&both, &a),
+            // As many, but not the same ones.
+            (&a, &packages(&["b"])),
+            (&whole, &ignored("/vendor/")),
+            (&ignored("/vendor/"), &ignored("/vendor/|/gen/")),
+            // Whether this one matches less is not judged.
+            (&ignored("/vendor/|/gen/"), &ignored("/vendor/")),
+        ] {
+            assert_eq!(kinds(base, head), ["coverage-narrowed"], "{base}\n{head}");
+        }
+        for (base, head) in [
+            (&whole, &with("")),
+            (&a, &whole),
+            (&a, &both),
+            (&both, &packages(&["b", "a"])),
+            (&ignored("/vendor/"), &whole),
+        ] {
+            assert!(kinds(base, head).is_empty(), "{base}\n{head}");
+        }
+        assert!(
+            kinds("version = 1\n[rust]\n", &a).is_empty(),
+            "a new check checks more"
+        );
+        assert_eq!(
+            kinds(&a, "version = 1\n[rust]\n"),
+            ["check-disabled"],
+            "a check that is gone is not also narrowed"
+        );
+        let narrow = with("packages = [\"a\"]\nignore-filename-regex = \"/vendor/\"");
+        assert_eq!(
+            details(&both, &narrow)
+                .into_iter()
+                .map(|d| d.1)
+                .collect::<Vec<_>>(),
+            [
+                "`rust.coverage.packages` is `[\"a\", \"b\"]` on the merge base and `[\"a\"]` here",
+                "`rust.coverage.ignore-filename-regex` is unset on the merge base and \
+                 `\"/vendor/\"` here",
+            ]
+        );
+        assert_eq!(
+            kinds(&a, &a.replace("80", "70")),
+            ["check-changed"],
+            "the threshold is compared as before"
         );
     }
 
