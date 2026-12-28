@@ -622,7 +622,8 @@ pub fn child_env(
 /// hold it already.
 ///
 /// # Errors
-/// Where `dir` holds the character that separates directories in `PATH`.
+/// Where `dir` holds a character no directory in `PATH` can: on Unix the
+/// separator, and on Windows, which quotes a separator, a quote.
 fn path_ending_in(path: Option<&str>, dir: &Utf8Path) -> Result<String, String> {
     if let Some(path) = path
         && std::env::split_paths(path).any(|held| held == dir.as_std_path())
@@ -630,9 +631,17 @@ fn path_ending_in(path: Option<&str>, dir: &Utf8Path) -> Result<String, String> 
         return Ok(path.to_owned());
     }
     // Joined alone, so that an error is about `dir` and `path` stays as it is.
-    std::env::join_paths([dir]).map_err(|e| format!("`{dir}` cannot be put on `PATH`: {e}"))?;
+    // What was joined is what goes in: Windows quotes a separator in it.
+    let refused = |e: String| format!("`{dir}` cannot be put on `PATH`: {e}");
+    let entry = std::env::join_paths([dir])
+        .map_err(|e| refused(e.to_string()))?
+        .into_string()
+        .map_err(|_| refused("it is not valid Unicode".to_owned()))?;
     let separator = if cfg!(windows) { ';' } else { ':' };
-    Ok(path.map_or_else(|| dir.to_string(), |path| format!("{path}{separator}{dir}")))
+    Ok(match path {
+        Some(path) => format!("{path}{separator}{entry}"),
+        None => entry,
+    })
 }
 
 /// How long git may take to say whether the host signs.
@@ -1008,6 +1017,17 @@ mod tests {
         }
         let refused = path_ending_in(Some("/a"), Utf8Path::new("/c:d/bin"));
         assert!(refused.unwrap_err().contains("`/c:d/bin`"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_holding_the_separator_is_added_to_a_path_as_one() {
+        let dir = Utf8Path::new(r"C:\c;d\bin");
+        let path = path_ending_in(Some(r"C:\a"), dir).unwrap();
+        assert_eq!(path, r#"C:\a;"C:\c;d\bin""#);
+        // Found there, so not added again.
+        assert_eq!(path_ending_in(Some(&path), dir).as_ref(), Ok(&path));
+        assert!(path_ending_in(None, Utf8Path::new("C:\\c\"d")).is_err());
     }
 
     #[test]
