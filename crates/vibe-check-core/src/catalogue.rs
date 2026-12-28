@@ -35,6 +35,10 @@ pub enum Arg {
     Head,
     /// `BASE..HEAD` as one argument.
     Range,
+    /// A file holding the diff of the Rust files between the merge base and
+    /// the tree the check runs in, in the paths of the scope's Cargo
+    /// workspace. Where that diff is empty, the check passes and runs no step.
+    Diff,
     /// Every tracked file the check's inputs select, as separate arguments.
     Files,
     /// `--exclude NAME` for each member of the scope's Cargo workspace that
@@ -61,6 +65,7 @@ impl fmt::Display for Arg {
             Self::Base => f.write_str("{base}"),
             Self::Head => f.write_str("{head}"),
             Self::Range => f.write_str("{base}..{head}"),
+            Self::Diff => f.write_str("{diff}"),
             Self::Files => f.write_str("{files}"),
             Self::ExcludeWithoutRustVersion => f.write_str("{exclude-without-rust-version}"),
             Self::Members(select) => select.fmt(f),
@@ -291,6 +296,8 @@ pub enum OutputFormat {
     CargoJson,
     /// Failed tests in cargo-nextest's or libtest's human output.
     RustTests,
+    /// cargo-mutants' `MISSED` and `TIMEOUT` lines.
+    CargoMutants,
     /// cargo-deny's `--format json` diagnostics, one object per stderr line.
     CargoDeny,
     /// taplo's `the file is not properly formatted path="…"` log lines.
@@ -330,6 +337,7 @@ impl OutputFormat {
             Self::Sarif => "sarif",
             Self::CargoJson => "cargo-json",
             Self::RustTests => "rust-tests",
+            Self::CargoMutants => "cargo-mutants",
             Self::CargoDeny => "cargo-deny",
             Self::Taplo => "taplo",
             Self::Convco => "convco",
@@ -552,6 +560,16 @@ pub const JS_INSTALL: &str = "js-install";
 /// The tool-map id of cross, which runs cargo in a container.
 pub const CROSS_TOOL: &str = "cross";
 
+/// The tool-map id of cargo-mutants, whose exit status says whether it tested
+/// any mutant.
+pub const MUTANTS_TOOL: &str = "cargo-mutants";
+
+/// The time limit of `rust.mutants`, in seconds: it builds and runs the tests
+/// once for each mutant, so the limit of the other checks is too short. It is
+/// below the six hours after which GitHub ends a job, so that a run that takes
+/// too long is reported by vibe-check, beside every other result.
+const MUTANTS_TIME_LIMIT: u64 = 5 * 3600;
+
 /// Where `rust.coverage` writes its lcov report, relative to the scope it
 /// runs in. dist/run.sh reads the same path for the action's output.
 const COVERAGE_LCOV: &str = "target/lcov.info";
@@ -588,6 +606,11 @@ pub struct CheckDef {
     pub exclusive: Option<String>,
     /// Whether the check cannot run without a merge base.
     pub needs_base: bool,
+    /// The time limit of each step, in seconds, for a check that needs more
+    /// than the run's own. Left out of the serialized form when `None`, so
+    /// adding it moved no other check's cache key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_limit: Option<u64>,
     /// Instance ids that must pass first (an install step).
     pub requires: Vec<String>,
     /// File names the tool reads its project from, looking in the directory
@@ -814,15 +837,16 @@ impl CheckDef {
         def
     }
 
-    /// Whether a step is given the merge base ([`Arg::Base`]), so that the
-    /// result depends on which commit that is.
+    /// Whether a step is given the merge base ([`Arg::Base`]), or the diff
+    /// from it ([`Arg::Diff`]), so that the result depends on which commit
+    /// that is.
     #[must_use]
     pub fn is_given_base(&self) -> bool {
         self.steps
             .iter()
             .chain(&self.fix)
             .chain(&self.solution_steps)
-            .any(|step| step.args.contains(&Arg::Base))
+            .any(|step| step.args.contains(&Arg::Base) || step.args.contains(&Arg::Diff))
     }
 
     /// Whether the check runs on `os`, named as [`std::env::consts::OS`]
@@ -894,6 +918,7 @@ impl Builder {
             baseline_default: false,
             exclusive: None,
             needs_base: false,
+            time_limit: None,
             requires: Vec::new(),
             project_files: Vec::new(),
             solution_steps: Vec::new(),
@@ -1059,6 +1084,50 @@ fn add_msrv_tests(b: &mut Builder, test: &MsrvTest, features: Features) {
             },
         );
     }
+}
+
+/// `rust.mutants`: cargo-mutants over the Rust lines changed since the merge
+/// base.
+///
+/// - cargo-mutants reads the workspace with plain `cargo metadata`, which
+///   rewrites a stale `Cargo.lock`, so `cargo fetch --locked` runs first.
+/// - Replacing a function's body leaves its arguments unused. Where warnings
+///   are denied, that mutant does not compile, and cargo-mutants counts it as
+///   neither missed nor caught: the check would pass without testing it. So
+///   `rust.rustflags` is not applied, and `--cap-lints` covers the caller's
+///   `RUSTFLAGS` and a `deny` in the source.
+/// - It mutates copies of the tree, each with a `target` of its own, so it
+///   does not hold up the checks that share the scope's: for its whole run,
+///   often hours, they would wait. A `CARGO_TARGET_DIR` the caller sets would
+///   undo that, and waiting for another build there could pass for a test that
+///   hangs, so the step sets its own, which cargo reads relative to the copy.
+/// - `.cargo/mutants.toml` chooses the test runner. cargo-nextest is there for
+///   it to name where `rust.test` uses it.
+/// - The logs and the diff of each mutant stay in `target/mutants.out`.
+fn add_mutants(b: &mut Builder, test: RustTest, features: &[&str]) {
+    let mut mutate = Step::new(
+        MUTANTS_TOOL,
+        "cargo",
+        &["mutants", "--workspace", "--in-diff"],
+    )
+    .arg(Arg::Diff)
+    .lits(&["--cap-lints=true", "--annotations=none", "--no-times"])
+    .lits(&["--output", "target"])
+    .lits(features)
+    .env("CARGO_TARGET_DIR", "target");
+    if test == RustTest::Nextest {
+        mutate = mutate.with("cargo-nextest");
+    }
+    let def = b.add(
+        "rust.mutants",
+        "a test fails for each mutation of the changed lines",
+        vec![Step::cargo("cargo", &["fetch"]), mutate],
+        all_files(),
+    );
+    def.output = OutputFormat::CargoMutants;
+    def.needs_base = true;
+    def.time_limit = Some(MUTANTS_TIME_LIMIT);
+    def.private_temp = true;
 }
 
 /// `rust.targets#TRIPLE`: `cargo check` of each member's library and binaries
@@ -1441,6 +1510,9 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             );
             def.exclusive = Some("cargo".to_owned());
         }
+        if rust.mutants {
+            add_mutants(&mut b, rust.test, features);
+        }
         if rust.unused_deps {
             b.add(
                 "rust.unused-deps",
@@ -1450,7 +1522,9 @@ fn build_rust(config: &Config, defs: &mut Vec<CheckDef>) {
             );
         }
         for def in &mut b.defs {
-            set_rustflags(config, def);
+            if def.check != "rust.mutants" {
+                set_rustflags(config, def);
+            }
             if def.output == OutputFormat::RustTests || def.check == "rust.coverage" {
                 def.private_temp = true;
                 def.test_leaks.clone_from(&rust.test_leaks);
@@ -2103,6 +2177,7 @@ pub fn every_variant() -> Vec<CheckDef> {
             triple: "<triple>".to_owned(),
             tool,
         }]),
+        mutants: true,
         unused_deps: true,
         rustflags: None,
         test_leaks: Vec::new(),
@@ -2215,6 +2290,7 @@ pub fn known_check_ids() -> Vec<&'static str> {
         "rust.msrv",
         "rust.msrv-fresh",
         "rust.msrv-test",
+        "rust.mutants",
         "rust.powerset",
         "rust.semver",
         "rust.test",
@@ -2236,6 +2312,7 @@ msrv = "both"
 semver = true
 powerset = true
 coverage = 80
+mutants = true
 unused-deps = true
 [rust.msrv-test]
 [js]
@@ -2588,7 +2665,7 @@ group = "cargo"
             build(
                 &Config::parse(&format!(
                     "version = 1\n[rust]\nmsrv = \"both\"\nsemver = true\npowerset = true\n\
-                     coverage = 80\nunused-deps = true\n{flags}\
+                     coverage = 80\nmutants = true\nunused-deps = true\n{flags}\
                      [[rust.scope]]\npath = \"a\"\n[[rust.scope]]\npath = \"b\"\n[go]\n[repo]\n\
                      [[repo.freshness]]\nname = \"gen\"\ncommand = [\"gen\"]\n\
                      [[repo.command]]\nname = \"plain\"\ncommand = [\"gate\"]\n\
@@ -2599,7 +2676,8 @@ group = "cargo"
             )
         };
         for def in build("rustflags = [\"-D\", \"warnings\"]\n") {
-            let given = def.ecosystem == Ecosystem::Rust || def.check == "repo.command.lean";
+            let given = def.ecosystem == Ecosystem::Rust && def.check != "rust.mutants"
+                || def.check == "repo.command.lean";
             for step in def.steps.iter().chain(&def.fix) {
                 assert_eq!(
                     step.env.get(RUSTFLAGS).map(String::as_str),
@@ -2801,6 +2879,38 @@ group = "cargo"
                      {{members: {shown}, without geojson,h3}} --message-format=json"
                 )
             );
+        }
+    }
+
+    #[test]
+    fn mutants_tests_the_changed_lines_of_the_whole_workspace() {
+        for (features, flag) in [("all", " --all-features"), ("default", "")] {
+            for (runner, tools) in [
+                ("nextest", vec!["cargo", "cargo-mutants", "cargo-nextest"]),
+                ("cargo", vec!["cargo", "cargo-mutants"]),
+            ] {
+                let keys = format!("test = \"{runner}\"\nrustflags = [\"-Dwarnings\"]\n");
+                let without = rust_with(features, &keys);
+                let mut with = rust_with(features, &format!("{keys}mutants = true\n"));
+                let def = with.remove("rust.mutants").unwrap();
+                let shown: Vec<String> = def.steps.iter().map(Step::display).collect();
+                assert_eq!(
+                    shown,
+                    [
+                        "cargo fetch --locked".to_owned(),
+                        format!(
+                            "cargo mutants --workspace --in-diff {{diff}} --cap-lints=true \
+                             --annotations=none --no-times --output target{flag}"
+                        ),
+                    ]
+                );
+                assert_eq!(def.tools(), tools);
+                assert!(def.needs_base && def.is_given_base());
+                assert_eq!(def.inputs, Inputs::Repository);
+                assert_eq!(def.exclusive, None, "no other check waits for it");
+                assert!(def.steps.iter().all(|s| !s.env.contains_key(RUSTFLAGS)));
+                assert_eq!(with, without, "it changes no other check");
+            }
         }
     }
 
@@ -3056,7 +3166,7 @@ group = "cargo"
     fn every_rust_check_covers_every_workspace_member() {
         let config = Config::parse(
             "version = 1\n[rust]\nmsrv = true\nsemver = true\npowerset = true\n\
-             coverage = 80\nunused-deps = true\n\
+             coverage = 80\nmutants = true\nunused-deps = true\n\
              targets = [\"wasm32-unknown-unknown\"]\n",
         )
         .unwrap();
@@ -3094,7 +3204,7 @@ group = "cargo"
         build(
             &Config::parse(&format!(
                 "version = 1\n[rust]\ntest = \"{test}\"\nmsrv = \"both\"\nsemver = true\n\
-                 powerset = true\ncoverage = 80\nunused-deps = true\n\
+                 powerset = true\ncoverage = 80\nmutants = true\nunused-deps = true\n\
                  targets = [\"wasm32-unknown-unknown\", \
                  {{ triple = \"aarch64-unknown-linux-musl\", tool = \"cross\" }}]\n"
             ))
@@ -3107,7 +3217,7 @@ group = "cargo"
 
     /// The tools that can rewrite the lockfile whatever they are given: their
     /// check runs `cargo fetch --locked` before them.
-    const NO_LOCKED_FLAG: [&str; 2] = ["cargo-semver-checks", CROSS_TOOL];
+    const NO_LOCKED_FLAG: [&str; 3] = ["cargo-semver-checks", CROSS_TOOL, MUTANTS_TOOL];
 
     #[test]
     fn no_cargo_step_can_rewrite_the_lockfile() {
@@ -3125,6 +3235,7 @@ group = "cargo"
                 "rust.semver",
                 "rust.powerset",
                 "rust.coverage",
+                "rust.mutants",
                 "rust.targets#wasm32-unknown-unknown",
                 "rust.targets#aarch64-unknown-linux-musl",
                 "rust.unused-deps",

@@ -944,6 +944,9 @@ pub struct RustConfig {
     )]
     #[schemars(schema_with = "coverage_schema")]
     pub coverage: Option<RustCoverage>,
+    /// Opt-in: `cargo mutants` over the lines changed since the merge base.
+    #[serde(default)]
+    pub mutants: bool,
     /// Opt-in: other target triples to check the workspace for, each a triple
     /// or a table.
     #[serde(

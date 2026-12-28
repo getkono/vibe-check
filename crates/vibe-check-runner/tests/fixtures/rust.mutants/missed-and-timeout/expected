@@ -1,0 +1,6 @@
+src/lib.rs:6 [missed] no test fails with this mutation: replace missed -> bool with true
+src/lib.rs:6 [missed] no test fails with this mutation: replace missed -> bool with false
+src/lib.rs:6 [missed] no test fails with this mutation: replace > with == in missed
+src/lib.rs:6 [missed] no test fails with this mutation: replace > with < in missed
+src/lib.rs:6 [missed] no test fails with this mutation: replace > with >= in missed
+src/lib.rs:11 [timeout] the tests time out with this mutation: replace += with *= in spin

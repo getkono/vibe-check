@@ -4302,3 +4302,164 @@ fn a_target_that_is_not_one_is_a_usage_error() {
         assert!(stderr(&out).contains(why), "{targets}: {}", stderr(&out));
     }
 }
+
+/// A branch off `master` in a workspace whose member `m` is the scope, checked
+/// for `mutants`. The stub cargo-mutants logs its arguments and what it sees of
+/// the environment, keeps the diff it was given, and then runs `result`.
+fn mutants_fixture(result: &str) -> Fixture {
+    let repo = TYPOS_ONLY.replacen('\n', "\nignore-paths = [\"ws\"]\n", 1);
+    let mut f = Fixture::new(&format!(
+        "{repo}[rust]\nfmt = false\nclippy = false\ntest = \"none\"\ndocs = false\n\
+         deny = false\nadvisories = false\nmutants = true\nrustflags = [\"-D\", \"warnings\"]\n\
+         [[rust.scope]]\npath = \"ws/m\"\n"
+    ));
+    f.repo.write(".gitignore", "target\n");
+    f.repo.write(
+        "ws/Cargo.toml",
+        "[workspace]\nmembers = [\"m\", \"n\"]\nresolver = \"2\"\n",
+    );
+    for name in ["m", "n"] {
+        f.repo.write(
+            format!("ws/{name}/Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        f.repo
+            .write(format!("ws/{name}/src/lib.rs"), "pub fn f() {}\n");
+    }
+    f.repo.commit("feat: a workspace");
+    f.repo.branch("feature");
+    f.stubs.add(
+        "cargo",
+        &format!(
+            "here=$(dirname \"$0\")\n\
+             [ \"$1\" = locate-project ] && PATH=\"{}:$PATH\" exec {} \"$@\"\n\
+             [ \"$1\" = --version ] && echo 'cargo 0.0.0-stub' && exit 0\n\
+             echo \"$1\" >> \"$here/cargo.log\"\n\
+             [ \"$1\" = mutants ] || exit 0\n\
+             echo \"RUSTFLAGS=[$RUSTFLAGS] CARGO_TARGET_DIR=[$CARGO_TARGET_DIR]\" > \"$here/env\"\n\
+             cp \"$4\" \"$here/diff\"\n{result}",
+            Utf8Path::new(env!("CARGO")).parent().unwrap(),
+            env!("CARGO"),
+        ),
+    );
+    f.stubs
+        .add("cargo-mutants", "echo 'cargo-mutants 0.0.0-stub'");
+    f
+}
+
+const MUTANTS: &str = "rust.mutants@ws/m";
+
+fn run_mutants(f: &Fixture, base: &str) -> Output {
+    let args = ["--base", base, "--format", "json", "--check", MUTANTS];
+    f.run_with(&args, &[("CI", "true"), ("RUSTFLAGS", "--cfg theirs")])
+}
+
+/// What the stub cargo ran, but for the queries that build nothing.
+fn cargo_log(f: &Fixture) -> Vec<String> {
+    std::fs::read_to_string(f.stubs.dir().join("cargo.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_mutant_the_tests_miss_or_time_out_on_is_a_finding_on_its_line() {
+    let mut f = mutants_fixture(
+        "echo 'MISSED   m/src/lib.rs:2:20: replace > with < in g'\n\
+         echo 'TIMEOUT  n/src/lib.rs:1:1: replace f with ()'\nexit 3",
+    );
+    f.repo.write(
+        "ws/m/src/lib.rs",
+        "pub fn f() {}\npub fn g(a: u8) -> bool { a > 1 }\n",
+    );
+    f.repo.write("outside.rs", "fn not_of_the_workspace() {}\n");
+    f.repo.commit("feat: a change");
+    let out = run_mutants(&f, "master");
+    assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+    let result = result_of(&out, MUTANTS);
+    assert_eq!(result["outcome"], "fail", "{result}");
+    let found: Vec<String> = result["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| format!("{}:{} {}", f["path"], f["line"], f["rule"]))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "\"ws/m/src/lib.rs\":2 \"missed\"",
+            "\"ws/n/src/lib.rs\":1 \"timeout\""
+        ]
+    );
+    assert_eq!(cargo_log(&f), ["fetch", "mutants"]);
+
+    // The paths of the diff are the workspace's, which is above the scope.
+    let diff = std::fs::read_to_string(f.stubs.dir().join("diff")).unwrap();
+    assert!(diff.contains("+++ b/m/src/lib.rs\n"), "{diff}");
+    assert!(
+        diff.contains("+pub fn g(a: u8) -> bool { a > 1 }"),
+        "{diff}"
+    );
+    assert!(!diff.contains("not_of_the_workspace"), "{diff}");
+    // The caller's flags are capped; the configured ones are not applied.
+    let env = std::fs::read_to_string(f.stubs.dir().join("env")).unwrap();
+    assert_eq!(env, "RUSTFLAGS=[--cfg theirs] CARGO_TARGET_DIR=[target]\n");
+}
+
+#[test]
+fn a_change_to_no_rust_file_passes_without_building() {
+    let mut f = mutants_fixture("exit 1");
+    f.repo.write("ws/m/README.md", "words\n");
+    f.repo.commit("docs: words");
+    let result = result_of(&run_mutants(&f, "master"), MUTANTS);
+    assert_eq!(result["outcome"], "pass", "{result}");
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.contains("no Rust file changed"), "{summary}");
+    assert!(cargo_log(&f).is_empty(), "{:?}", cargo_log(&f));
+
+    // A new file counts before it is committed.
+    f.repo.write("ws/m/src/new.rs", "pub fn new() {}\n");
+    let result = result_of(&run_mutants(&f, "master"), MUTANTS);
+    assert_eq!(result["outcome"], "error", "{result}");
+}
+
+#[test]
+fn mutants_without_a_merge_base_is_an_error_in_ci() {
+    let f = mutants_fixture("exit 0");
+    f.repo.checkout("master");
+    let args = ["--no-cache", "--format", "json", "--check", MUTANTS];
+    let result = result_of(&f.run_ci(&args), MUTANTS);
+    assert_eq!(result["outcome"], "error", "{result}");
+    assert!(cargo_log(&f).is_empty());
+}
+
+#[test]
+fn a_mutation_run_that_tested_nothing_is_an_error() {
+    for (exit, why) in [
+        (1, "failed before it tested every mutant"),
+        (4, "do not build or pass without a mutation"),
+        (5, "failed before it tested every mutant"),
+    ] {
+        let mut f = mutants_fixture(&format!("exit {exit}"));
+        f.repo.write("ws/m/src/lib.rs", "pub fn g() {}\n");
+        f.repo.commit("feat: a change");
+        let result = result_of(&run_mutants(&f, "master"), MUTANTS);
+        assert_eq!(result["outcome"], "error", "{exit}: {result}");
+        let summary = result["summary"].as_str().unwrap();
+        assert!(summary.contains(why), "{exit}: {summary}");
+    }
+}
+
+#[test]
+fn a_mutation_run_is_repeated_when_only_the_merge_base_differs() {
+    let mut f = mutants_fixture("exit 0");
+    f.repo.write("ws/m/src/lib.rs", "pub fn g() {}\n");
+    let nearer = f.repo.commit("feat: a change");
+    f.repo.write("ws/n/src/lib.rs", "pub fn g() {}\n");
+    f.repo.commit("feat: another");
+    let outcome = |base: &str| outcome_of(&run_mutants(&f, base), MUTANTS);
+    assert_eq!(outcome(&nearer), "pass");
+    assert_eq!(outcome(&nearer), "cached");
+    assert_eq!(outcome("master"), "pass");
+}

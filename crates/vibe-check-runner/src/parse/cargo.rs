@@ -6,7 +6,7 @@ use camino::Utf8Path;
 use serde_json::Value;
 use vibe_check_core::result::{Finding, fingerprint};
 
-use super::{Ctx, Sink, strip_ansi};
+use super::{Ctx, Sink, located_line, strip_ansi};
 use crate::exec::ProcessOutput;
 
 /// The JSON objects among `text`'s lines; anything else is skipped.
@@ -378,6 +378,43 @@ pub(crate) fn failed_tests(ctx: &Ctx<'_>, stdout: &str, stderr: &str) -> Vec<Fin
         }
     }
     sink.into_findings()
+}
+
+/// The mutants no test failed for, and those the tests timed out on, from
+/// cargo-mutants' lines under `--no-times`:
+/// `MISSED   src/lib.rs:6:7: replace > with < in f`. The rule says which.
+pub(crate) fn mutants(ctx: &Ctx<'_>, stdout: &str) -> Vec<Finding> {
+    let mut sink = Sink::new();
+    for line in strip_ansi(stdout).lines() {
+        let Some((status, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let (rule, why) = match status {
+            "MISSED" => ("missed", "no test fails with this mutation"),
+            "TIMEOUT" => ("timeout", "the tests time out with this mutation"),
+            _ => continue,
+        };
+        let Some((path, line, mutation)) = located_line(rest.trim_start()) else {
+            continue;
+        };
+        let message = format!("{why}: {mutation}");
+        if !sink.push(ctx.finding(Some(path), Some(line), Some(rule.to_owned()), message)) {
+            break;
+        }
+    }
+    sink.into_findings()
+}
+
+/// Why a run of cargo-mutants did not test the mutants, if so. It exits 0 where the
+/// tests caught every mutant, 2 where they missed one and 3 where they timed
+/// out on one. Any other status, such as 4 where the tests fail without a
+/// mutation or 5 where the diff is not of this tree, says nothing about them.
+pub(crate) fn mutants_not_tested(output: &ProcessOutput) -> Option<&'static str> {
+    match output.exit_code {
+        Some(0 | 2 | 3) => None,
+        Some(4) => Some("the tests do not build or pass without a mutation"),
+        _ => Some("cargo-mutants failed before it tested every mutant"),
+    }
 }
 
 /// cargo-deny's `--format json` diagnostics of severity `error`.
@@ -786,6 +823,31 @@ mod tests {
             ["Warning: unstable features are only available in nightly channel. (nightly-only)"]
         );
         assert!(rustfmt_ignored("Diff in src/lib.rs at line 1:\n").is_empty());
+    }
+
+    #[test]
+    fn each_mutant_the_tests_did_not_catch_is_a_finding() {
+        let stdout = "Found 3 mutants to test\n\
+                      ok       Unmutated baseline\n\
+                      MISSED   src/a b.rs:6:7: replace > with < in f\n\
+                      CAUGHT   src/lib.rs:7:1: replace g with ()\n\
+                      TIMEOUT  src/lib.rs:11:11: replace += with *= in <impl S for T>::h\n\
+                      3 mutants tested: 1 missed, 1 caught, 1 timeouts\n";
+        let found: Vec<String> = mutants(&ctx(), stdout)
+            .into_iter()
+            .map(|f| {
+                let (path, line, rule) = (f.path.unwrap(), f.line.unwrap(), f.rule.unwrap());
+                format!("{path}:{line} [{rule}] {}", f.message)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "src/a b.rs:6 [missed] no test fails with this mutation: replace > with < in f",
+                "src/lib.rs:11 [timeout] the tests time out with this mutation: \
+                 replace += with *= in <impl S for T>::h",
+            ]
+        );
     }
 
     #[test]

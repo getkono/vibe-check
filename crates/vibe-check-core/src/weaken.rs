@@ -590,6 +590,21 @@ mod tests {
     }
 
     #[test]
+    fn turning_mutation_testing_off_is_surfaced() {
+        let with = |rust: &str| format!("version = 1\n[rust]\n{rust}");
+        for off in ["", "mutants = false\n"] {
+            assert_eq!(
+                details(&with("mutants = true\n"), &with(off)),
+                [(
+                    "check-disabled".to_owned(),
+                    "`rust.mutants` runs on the merge base and not here".to_owned()
+                )]
+            );
+        }
+        assert!(kinds(&with(""), &with("mutants = true\n")).is_empty());
+    }
+
+    #[test]
     fn narrowing_the_leftover_patterns_is_surfaced_once() {
         let with = |rust: &str| format!("version = 1\n[rust]\ncoverage = 80\n{rust}\n");
         let list = |patterns: &[&str]| with(&format!("test-leaks = {patterns:?}"));

@@ -174,7 +174,7 @@ Every key is optional once the section exists.
 | `rust.fmt` | bool or `"nightly"` | `true` | `rust.fmt`: `cargo fmt --check` on the scope's toolchain; `false` turns it off. `"nightly"` runs `cargo +nightly fmt --check` instead, for a `rustfmt.toml` that sets nightly-only options: rustup's current nightly is installed with rustfmt once before checks start (a failed install is an error), and its rustfmt version is part of the cache key. On any toolchain, a rustfmt warning that it ignored a configured option (nightly-only on another toolchain, or unknown) makes the check an error, never a pass. |
 | `rust.clippy` | bool | `true` | `rust.clippy`: clippy with warnings denied. |
 | `rust.test` | `"nextest"`, `"cargo"`, `"none"` | `"nextest"` | `rust.test`: `cargo nextest run` plus doctests, or `cargo test`, or no tests. With nextest, doctests are a second step, `cargo test --doc`. It is left out when `cargo metadata` shows that none of the packages has a library that can have doctests, such as a workspace of binaries, because cargo refuses to run it there, and the result says so. |
-| `rust.features` | `"all"`, `"default"` | `"all"` | Feature set for clippy, tests, docs, MSRV and coverage: `--all-features`, or the default set. |
+| `rust.features` | `"all"`, `"default"` | `"all"` | Feature set for clippy, tests, docs, MSRV, coverage and mutation testing: `--all-features`, or the default set. |
 | `rust.docs` | bool | `true` | `rust.docs`: rustdoc with warnings denied. |
 | `rust.deny` | bool | `true` | `rust.deny`: `cargo deny --workspace check bans licenses sources`. |
 | `rust.advisories` | bool | `true` | `rust.advisories`: `cargo deny --workspace check advisories`. Baselined by default. |
@@ -184,8 +184,9 @@ Every key is optional once the section exists.
 | `rust.powerset` | bool or `"each-feature"` | `false` | `rust.powerset`: every feature combination builds (`cargo hack check --feature-powerset`), libraries and binaries only. `"each-feature"` instead builds with no features, with each feature alone, and with all of them (`cargo hack check --each-feature`). The full powerset doubles with every feature, and this grows by one build for each. Dev-dependencies stay in resolution (no `--no-dev-deps`, which rewrites `Cargo.toml` while the check runs); under feature resolver 2, the default from edition 2021, they enable no feature in these builds. |
 | `rust.coverage` | integer 0–100, or a table | unset | `rust.coverage`: fail below this line coverage percentage, measured over the tests `rust.test` runs, with `rust.features`: `cargo llvm-cov nextest` when `rust.test = "nextest"` (doctests are not measured), otherwise `cargo llvm-cov`, with `--no-report`. Two `cargo llvm-cov report` steps follow: the first writes an lcov report to `target/lcov.info` in the scope, which the GitHub Action publishes as its `coverage-lcov` output ([CI](ci.md)); the second prints the coverage summary and applies the threshold, so a failure's log shows the measured percentage. Both pass `--failure-mode all`, so a profile a killed process left half-written does not fail the check while another merges. Unset means no coverage check. The table form measures chosen packages or leaves files out; see [Coverage](#coverage). |
 | `rust.targets` | list of strings or tables | unset | `rust.targets#TRIPLE`, for each: the workspace compiles for another target triple (`cargo check --release --target TRIPLE`); see [Other targets](#other-targets). |
+| `rust.mutants` | bool | `false` | `rust.mutants`: a test fails for each mutation of the Rust lines changed since the merge base (`cargo mutants --in-diff`); see [Mutation testing](#mutation-testing). |
 | `rust.unused-deps` | bool | `false` | `rust.unused-deps`: unused dependencies (`cargo shear`). |
-| `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
+| `rust.rustflags` | list of strings | unset | Compiler flags for every Rust check but `rust.mutants` and every `cargo`-group command, such as `["-D", "warnings"]`; see [Compiler flags](#compiler-flags). |
 | `rust.test-leaks` | list of strings | `[]` | Name patterns, such as `["myapp-*"]`, for what tests must not leave in their temporary directory; see [Temporary files](#temporary-files). |
 | `rust.leg` | array of tables | `[]` | Extra feature sets for chosen packages, tested, linted or built as benches on top of `rust.features`; see [Feature legs](#feature-legs). |
 | `rust.scope` | array of tables | the root | Directories checked as separate workspaces; see [Scopes](#scopes). |
@@ -201,7 +202,8 @@ directory out, list it in the workspace's `exclude`, or give each workspace its
 own `rust.scope`.
 
 Every Rust check except `rust.fmt` runs cargo with `--locked` (`rust.semver`
-runs `cargo fetch --locked` first, as cargo-semver-checks takes no such flag),
+and `rust.mutants` run `cargo fetch --locked` first, as their tools read the
+workspace without it),
 so a check never rewrites `Cargo.lock`. A lockfile that does not match the
 manifests fails the check, and so does a missing one: run
 `cargo update --workspace` (`cargo generate-lockfile` where there is none) and
@@ -374,6 +376,59 @@ A `packages` that leaves out a package the merge base measures is reported as
 [weakening](#rules). So is adding or changing `ignore-filename-regex`, whether or
 not the new pattern matches more.
 
+### Mutation testing
+
+Coverage says that a test ran a line, not that it would notice the line being
+wrong. `rust.mutants` changes the code a pull request touches, one small
+mutation at a time (`>` to `<`, a function's body to a default value), and runs
+the tests on each:
+
+```toml
+[rust]
+mutants = true
+```
+
+It runs [cargo-mutants](https://mutants.rs) over every workspace member with
+`rust.features`. Only mutations on or beside a line that differs from the merge
+base are tested; edits you have not committed and new files that are not ignored
+count too.
+
+- A mutation no test fails for is a finding with the rule `missed`, on its file
+  and line. One the tests time out on, usually an endless loop, has the rule
+  `timeout`. Both fail the check. A mutation that does not compile counts as
+  neither.
+- With no change to a Rust file in the workspace, the check passes and builds
+  nothing. A change inside a submodule is not seen.
+- Without a merge base the check is an error in CI and is skipped locally. The
+  merge base is part of the result-cache key.
+- It is an error, not a finding, when the tests do not pass without a mutation.
+- `.cargo/mutants.toml` at the workspace root applies, such as `exclude_re` for
+  a mutation no test can catch. A change to that file runs the check again but
+  is not reported as weakening.
+- cargo-mutants runs `cargo test`, doctests included, whatever `rust.test` is.
+  Set `test_tool = "nextest"` in `.cargo/mutants.toml` for tests that need
+  cargo-nextest, which vibe-check provides when `rust.test = "nextest"`.
+- [`rust.rustflags`](#compiler-flags) does not apply. A mutation often leaves a
+  variable unused, and where warnings are denied it would then not compile, and
+  go untested. For the same reason lints are capped to warnings
+  (`--cap-lints=true`), which covers an inherited `RUSTFLAGS` and a
+  `#![deny(warnings)]`. cargo-mutants adds that to the inherited `RUSTFLAGS`,
+  so cargo ignores the flags in `.cargo/config.toml`: a `--cfg` your code needs
+  has to be in the `RUSTFLAGS` of the job's environment.
+- Each step may take five hours, where other checks have one. That is below the
+  six hours after which GitHub ends a job. A job with a lower `timeout-minutes`
+  ends sooner. A run that reaches the limit is an error.
+- It runs beside the other Rust checks rather than in turn with them. It builds
+  in copies of the tree, in the check's own
+  [temporary directory](#temporary-files), so that needs room for a build of the
+  workspace. The logs and the diff of each mutation are left in
+  `target/mutants.out` in the scope. No tracked file is written.
+- cargo-mutants releases builds of itself for x86_64 machines only, so the check
+  is an error on Linux on ARM unless the repository's mise configuration
+  provides it another way.
+
+Turning it off relative to the merge base is reported as [weakening](#rules).
+
 ### Feature legs
 
 Some features must be tested but never be on by default, such as one that
@@ -469,8 +524,8 @@ Removing a leg, a package, feature or check from one, or its
 
 ### Temporary files
 
-`rust.test`, `rust.msrv-test` and `rust.coverage` each run with a temporary directory of their
-own: vibe-check creates it inside the caller's, points `TMPDIR`, `TMP` and
+`rust.test`, `rust.msrv-test`, `rust.coverage` and `rust.mutants` each run with a
+temporary directory of their own: vibe-check creates it inside the caller's, points `TMPDIR`, `TMP` and
 `TEMP` at it, and removes it when the check ends, whether it passed or not. So
 what a test forgets to delete does not pile up on the machine.
 
@@ -502,6 +557,8 @@ machine cannot fail it.
   an error. `*` also matches what cargo and other tools leave there.
 - The patterns apply to `rust.test` with either runner, to `rust.msrv-test` and
   to `rust.coverage`, in every scope, and are part of their result-cache key.
+  They do not apply to `rust.mutants`, where a mutation can break a test's
+  cleanup.
 - Tests that failed are reported as they are, without looking for leftovers.
 - Beside the key, it is an error to set or unset (`TMPDIR = false`) `TMPDIR`,
   `TMP` or `TEMP` in mise's `[env]`, or to set one with `force = true` in the
@@ -527,7 +584,8 @@ rustflags = ["-D", "warnings"]
 
 - Each entry is one argument. An empty entry, or one holding a space, is an
   error.
-- The flags apply to every Rust check in every scope, to the merge-base run of
+- The flags apply to every Rust check in every scope but
+  [`rust.mutants`](#mutation-testing), to the merge-base run of
   a [baseline](#baselines), and to each [`[[repo.command]]`](#repocommand) with
   `group = "cargo"`, so cargo builds the dependencies once for all of them.
   Other commands, and `[[repo.freshness]]` commands, do not get them.
