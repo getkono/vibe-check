@@ -3276,6 +3276,17 @@ mod tests {
         repo
     }
 
+    #[test]
+    fn cargos_home_is_the_declared_one_over_the_one_given() {
+        let set = |home: &str| BTreeMap::from([("CARGO_HOME".to_owned(), home.to_owned())]);
+        let envs = MiseEnvs {
+            host: set("/given"),
+            ..MiseEnvs::default()
+        };
+        assert_eq!(envs.cargo_home(&BTreeMap::new()), Some("/given".into()));
+        assert_eq!(envs.cargo_home(&set("/declared")), Some("/declared".into()));
+    }
+
     /// What each tool-map entry's version command prints, and the version
     /// in it. Copied from the real tools; none is run here.
     const VERSION_OUTPUTS: &[(&str, &str, &str)] = &[
