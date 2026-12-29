@@ -168,6 +168,14 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup show
+      # The `quality` job's dependencies, so the build below compiles only this
+      # workspace's crates instead of about 35 seconds of dependencies. Restore
+      # only: `quality` owns the entry, and target/ here also holds everything
+      # vibe-check's own checks build.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: quality
+          save-if: false
       # Built into target/ so the checks after it reuse the compiled
       # dependencies, then copied out: the action restores its cache over
       # target/, which would otherwise swap this binary for one built from an
@@ -182,6 +190,10 @@ jobs:
       # `$/` is the form zizmor's self-repository audit asks for; the pinned
       # actionlint rejects it, so the workspace-relative path stays.
       - uses: ./ # zizmor: ignore[self-repository]
+        env:
+          # Incremental state is a large share of the cached target/ and saves
+          # little here. vibe-check.toml passes this on to the checks.
+          CARGO_INCREMENTAL: "0"
         with:
           # A pull request's base comes from GITHUB_BASE_REF. A merge group
           # and a push to master have none, and both are measured against

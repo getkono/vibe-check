@@ -2,6 +2,15 @@
 version      = 1
 ignore-paths = ["crates/vibe-check-runner/tests/fixtures", "crates/vibe-check-testkit/fixtures"]
 
+# Each entry is over 1 GB of a 10 GB budget, and only its own pull request
+# could restore one saved there.
+[cache]
+save-dependencies = "default-branch"
+
+# ci.yml turns incremental compilation off, which keeps it out of the cache.
+[env]
+pass = ["CARGO_INCREMENTAL"]
+
 [rust]
 fmt         = true
 clippy      = true
