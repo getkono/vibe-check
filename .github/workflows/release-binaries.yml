@@ -395,12 +395,14 @@ jobs:
           set -euo pipefail
           alias="v${VERSION%%.*}"
           if gh api "repos/${GH_REPO}/git/ref/tags/${alias}" >/dev/null 2>&1; then
+            # awk reads to the end: an early `exit` closes the pipe while base64
+            # is still writing, and pipefail turns that into a failed step.
             previous="$(gh api "repos/${GH_REPO}/contents/Cargo.toml?ref=refs/tags/${alias}" --jq .content \
               | base64 -d \
               | awk '
                   /^\[workspace\.package\]/ { p = 1; next }
                   /^\[/                       { p = 0 }
-                  p && /^version[[:space:]]*=/ { split($0, q, "\""); print q[2]; exit }
+                  p && !done && /^version[[:space:]]*=/ { split($0, q, "\""); print q[2]; done = 1 }
                 ')"
             newest="$(printf '%s\n%s\n' "$previous" "$VERSION" | sort -V | tail -1)"
             if [ -z "$previous" ] || [ "$previous" = "$VERSION" ] || [ "$newest" != "$VERSION" ]; then
